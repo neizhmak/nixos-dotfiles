@@ -1,0 +1,615 @@
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#pragma GCC diagnostic ignored "-Wnonnull-compare"
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <cjson/cJSON.h>
+
+#define SYNC_INTERVAL_SEC 20
+
+static __thread int in_sync = 0;
+static time_t last_sync_time = 0;
+
+static int (*real_open)(const char *path, int flags, ...) = NULL;
+static int (*real_openat)(int dirfd, const char *path, int flags, ...) = NULL;
+
+static int is_worker_or_daemon_process(void) {
+    if (getenv("PRIME_AGENT_INTERNAL_DAEMON_WORKER_TOKEN") != NULL) return 1;
+    char cmd[2048];
+    FILE *f = fopen("/proc/self/cmdline", "rb");
+    if (!f) return 0;
+    size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
+    fclose(f);
+    if (n == 0) return 0;
+    cmd[n] = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (strcmp(cmd + i, "worker") == 0 ||
+            strstr(cmd + i, "worker-") != NULL) {
+            return 1;
+        }
+        i += strlen(cmd + i) + 1;
+    }
+    return 0;
+}
+
+static int is_prime_agent_process(void) {
+    char exe[1024];
+    memset(exe, 0, sizeof(exe));
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (len > 0) {
+        exe[len] = 0;
+        if (strstr(exe, "prime-agent") != NULL) {
+            if (is_worker_or_daemon_process()) return 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void get_agent_dir(char *out, size_t maxlen) {
+    const char *env_dir = getenv("PRIME_AGENT_CODING_AGENT_DIR");
+    if (env_dir && env_dir[0]) {
+        snprintf(out, maxlen, "%s", env_dir);
+        return;
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(out, maxlen, "%s/.prime/agent", home);
+        return;
+    }
+    snprintf(out, maxlen, "/home/nixos/.prime/agent");
+}
+
+static char *read_file_to_string(const char *path, size_t max_bytes) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long sz = ftell(f);
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    if (sz <= 0 || (size_t)sz > max_bytes) {
+        fclose(f);
+        return NULL;
+    }
+    char *buf = malloc(sz + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t read_bytes = fread(buf, 1, sz, f);
+    buf[read_bytes] = '\0';
+    fclose(f);
+    return buf;
+}
+
+static void parse_host_port(const char *baseUrl, char *host_out, size_t host_len, int *port_out) {
+    snprintf(host_out, host_len, "127.0.0.1");
+    *port_out = 8317;
+
+    const char *p = baseUrl;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    else if (strncmp(p, "https://", 8) == 0) p += 8;
+
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", p);
+    char *slash = strchr(tmp, '/');
+    if (slash) *slash = '\0';
+
+    char *colon = strchr(tmp, ':');
+    if (colon) {
+        *colon = '\0';
+        *port_out = atoi(colon + 1);
+    }
+    if (strcmp(tmp, "localhost") == 0) {
+        snprintf(host_out, host_len, "127.0.0.1");
+    } else if (tmp[0] != '\0') {
+        snprintf(host_out, host_len, "%s", tmp);
+    }
+}
+
+static void sync_models_if_needed(void) {
+    if (in_sync) return;
+    time_t now = time(NULL);
+    if (now - last_sync_time < SYNC_INTERVAL_SEC) return;
+    last_sync_time = now;
+
+    in_sync = 1;
+
+    char agent_dir[1024];
+    get_agent_dir(agent_dir, sizeof(agent_dir));
+
+    char cfg_path[1024];
+    snprintf(cfg_path, sizeof(cfg_path), "%s/cliproxyapi.json", agent_dir);
+
+    char baseUrl[512] = "http://127.0.0.1:8317";
+    char apiKey[256] = "123456";
+    char providerId[128] = "cliproxyapi";
+    char providerName[128] = "CLIProxyAPI";
+    char apiProtocol[64] = "openai-completions";
+
+    char *cfg_str = read_file_to_string(cfg_path, 65536);
+    if (cfg_str) {
+        cJSON *cfg_json = cJSON_Parse(cfg_str);
+        free(cfg_str);
+        if (cfg_json) {
+            cJSON *pause_item = cJSON_GetObjectItemCaseSensitive(cfg_json, "pause");
+            if (pause_item && cJSON_IsTrue(pause_item)) {
+                cJSON_Delete(cfg_json);
+                in_sync = 0;
+                return;
+            }
+            cJSON *b = cJSON_GetObjectItemCaseSensitive(cfg_json, "baseUrl");
+            if (b && cJSON_IsString(b) && b->valuestring[0]) {
+                snprintf(baseUrl, sizeof(baseUrl), "%s", b->valuestring);
+            }
+            cJSON *k = cJSON_GetObjectItemCaseSensitive(cfg_json, "apiKey");
+            if (k && cJSON_IsString(k) && k->valuestring[0]) {
+                snprintf(apiKey, sizeof(apiKey), "%s", k->valuestring);
+            }
+            cJSON *pid = cJSON_GetObjectItemCaseSensitive(cfg_json, "providerId");
+            if (pid && cJSON_IsString(pid) && pid->valuestring[0]) {
+                snprintf(providerId, sizeof(providerId), "%s", pid->valuestring);
+            }
+            cJSON *pn = cJSON_GetObjectItemCaseSensitive(cfg_json, "providerName");
+            if (pn && cJSON_IsString(pn) && pn->valuestring[0]) {
+                snprintf(providerName, sizeof(providerName), "%s", pn->valuestring);
+            }
+            cJSON *ap = cJSON_GetObjectItemCaseSensitive(cfg_json, "api");
+            if (ap && cJSON_IsString(ap) && ap->valuestring[0]) {
+                snprintf(apiProtocol, sizeof(apiProtocol), "%s", ap->valuestring);
+            }
+            cJSON_Delete(cfg_json);
+        }
+    }
+
+    char host[512];
+    int port = 8317;
+    parse_host_port(baseUrl, host, sizeof(host), &port);
+
+    char baseUrl_v1[512];
+    snprintf(baseUrl_v1, sizeof(baseUrl_v1), "%s", baseUrl);
+    size_t blen = strlen(baseUrl_v1);
+    while (blen > 0 && baseUrl_v1[blen - 1] == '/') {
+        baseUrl_v1[blen - 1] = '\0';
+        blen--;
+    }
+    if (blen < 3 || strcmp(baseUrl_v1 + blen - 3, "/v1") != 0) {
+        snprintf(baseUrl_v1 + blen, sizeof(baseUrl_v1) - blen, "/v1");
+    }
+
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) {
+        in_sync = 0;
+        return;
+    }
+
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+
+    struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
+    serv_addr.sin_family = AF_INET;
+    serv_addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &serv_addr.sin_addr) <= 0) {
+        close(sock);
+        in_sync = 0;
+        return;
+    }
+
+    int res = connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr));
+    if (res < 0 && errno != EINPROGRESS) {
+        close(sock);
+        in_sync = 0;
+        return;
+    }
+
+    if (res < 0 && errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLOUT;
+        int poll_res = poll(&pfd, 1, 350);
+        if (poll_res <= 0) {
+            close(sock);
+            in_sync = 0;
+            return;
+        }
+        int err = 0;
+        socklen_t len = sizeof(err);
+        if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err != 0) {
+            close(sock);
+            in_sync = 0;
+            return;
+        }
+    }
+
+    fcntl(sock, F_SETFL, flags >= 0 ? flags : 0);
+
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, sizeof(tv));
+
+    char req[1024];
+    snprintf(req, sizeof(req),
+        "GET /v1/models?client_version=pi HTTP/1.0\r\n"
+        "Host: %s:%d\r\n"
+        "Authorization: Bearer %s\r\n"
+        "Connection: close\r\n\r\n",
+        host, port, apiKey);
+
+    ssize_t sent = send(sock, req, strlen(req), 0);
+    if (sent != (ssize_t)strlen(req)) {
+        close(sock);
+        in_sync = 0;
+        return;
+    }
+
+    size_t cap = 2 * 1024 * 1024;
+    char *resp = malloc(cap);
+    if (!resp) {
+        close(sock);
+        in_sync = 0;
+        return;
+    }
+
+    size_t total_recv = 0;
+    while (total_recv + 1 < cap) {
+        ssize_t n = recv(sock, resp + total_recv, cap - total_recv - 1, 0);
+        if (n <= 0) break;
+        total_recv += n;
+    }
+    resp[total_recv] = '\0';
+    close(sock);
+
+    if (total_recv == 0) {
+        free(resp);
+        in_sync = 0;
+        return;
+    }
+
+    char *body = strstr(resp, "\r\n\r\n");
+    if (!body) body = strstr(resp, "\n\n");
+    if (body) {
+        if (body[0] == '\r') body += 4;
+        else body += 2;
+    } else {
+        body = resp;
+    }
+
+    cJSON *api_json = cJSON_Parse(body);
+    free(resp);
+    if (!api_json) {
+        in_sync = 0;
+        return;
+    }
+
+    cJSON *models_arr = cJSON_GetObjectItemCaseSensitive(api_json, "models");
+    if (!models_arr) models_arr = cJSON_GetObjectItemCaseSensitive(api_json, "data");
+    if (!models_arr || !cJSON_IsArray(models_arr)) {
+        cJSON_Delete(api_json);
+        in_sync = 0;
+        return;
+    }
+
+    cJSON *prime_models = cJSON_CreateArray();
+    cJSON *item = NULL;
+    cJSON_ArrayForEach(item, models_arr) {
+        const char *id = NULL;
+        const char *name = NULL;
+        int context_window = 272000;
+        int max_tokens = 128000;
+        cJSON *input_arr = NULL;
+
+        cJSON *vis_obj = cJSON_GetObjectItemCaseSensitive(item, "visibility");
+        if (vis_obj && cJSON_IsString(vis_obj) && vis_obj->valuestring && strcasecmp(vis_obj->valuestring, "hide") == 0) {
+            continue;
+        }
+
+        cJSON *id_obj = cJSON_GetObjectItemCaseSensitive(item, "id");
+        if (!id_obj) id_obj = cJSON_GetObjectItemCaseSensitive(item, "slug");
+        if (id_obj && cJSON_IsString(id_obj) && id_obj->valuestring[0]) {
+            id = id_obj->valuestring;
+        }
+        if (!id) continue;
+
+        cJSON *name_obj = cJSON_GetObjectItemCaseSensitive(item, "display_name");
+        if (!name_obj) name_obj = cJSON_GetObjectItemCaseSensitive(item, "name");
+        if (name_obj && cJSON_IsString(name_obj) && name_obj->valuestring[0]) {
+            name = name_obj->valuestring;
+        } else {
+            name = id;
+        }
+
+        cJSON *cw_obj = cJSON_GetObjectItemCaseSensitive(item, "context_window");
+        if (!cw_obj) cw_obj = cJSON_GetObjectItemCaseSensitive(item, "max_context_window");
+        if (!cw_obj) cw_obj = cJSON_GetObjectItemCaseSensitive(item, "contextWindow");
+        if (cw_obj && cJSON_IsNumber(cw_obj) && cw_obj->valueint > 0) {
+            context_window = cw_obj->valueint;
+        }
+
+        cJSON *mt_obj = cJSON_GetObjectItemCaseSensitive(item, "max_tokens");
+        if (!mt_obj) mt_obj = cJSON_GetObjectItemCaseSensitive(item, "max_output_tokens");
+        if (!mt_obj) mt_obj = cJSON_GetObjectItemCaseSensitive(item, "max_completion_tokens");
+        if (!mt_obj) mt_obj = cJSON_GetObjectItemCaseSensitive(item, "maxTokens");
+        if (mt_obj && cJSON_IsNumber(mt_obj) && mt_obj->valueint > 0) {
+            max_tokens = mt_obj->valueint;
+        }
+
+        input_arr = cJSON_GetObjectItemCaseSensitive(item, "input_modalities");
+        if (!input_arr) input_arr = cJSON_GetObjectItemCaseSensitive(item, "input");
+
+        cJSON *levels_arr = cJSON_GetObjectItemCaseSensitive(item, "supported_reasoning_levels");
+        if (!levels_arr) levels_arr = cJSON_GetObjectItemCaseSensitive(item, "supportedReasoningLevels");
+
+        int has_none = 0;
+        int has_minimal = 0;
+        int has_low = 0;
+        int has_medium = 0;
+        int has_high = 0;
+        int has_xhigh = 0;
+        int has_max = 0;
+        int has_ultra = 0;
+        int total_efforts = 0;
+
+        if (levels_arr && cJSON_IsArray(levels_arr)) {
+            cJSON *lvl_item = NULL;
+            cJSON_ArrayForEach(lvl_item, levels_arr) {
+                const char *effort = NULL;
+                if (cJSON_IsString(lvl_item) && lvl_item->valuestring && lvl_item->valuestring[0]) {
+                    effort = lvl_item->valuestring;
+                } else if (cJSON_IsObject(lvl_item)) {
+                    cJSON *eff_obj = cJSON_GetObjectItemCaseSensitive(lvl_item, "effort");
+                    if (eff_obj && cJSON_IsString(eff_obj) && eff_obj->valuestring && eff_obj->valuestring[0]) {
+                        effort = eff_obj->valuestring;
+                    }
+                }
+                if (effort) {
+                    if (strcasecmp(effort, "none") == 0) has_none = 1;
+                    else if (strcasecmp(effort, "minimal") == 0) has_minimal = 1;
+                    else if (strcasecmp(effort, "low") == 0) has_low = 1;
+                    else if (strcasecmp(effort, "medium") == 0) has_medium = 1;
+                    else if (strcasecmp(effort, "high") == 0) has_high = 1;
+                    else if (strcasecmp(effort, "xhigh") == 0) has_xhigh = 1;
+                    else if (strcasecmp(effort, "max") == 0) has_max = 1;
+                    else if (strcasecmp(effort, "ultra") == 0) has_ultra = 1;
+                    total_efforts++;
+                }
+            }
+        }
+
+        int reasoning = (total_efforts > 0 && (has_minimal || has_low || has_medium || has_high || has_xhigh || has_max || has_ultra));
+        if (!reasoning && levels_arr == NULL) {
+            cJSON *reas_obj = cJSON_GetObjectItemCaseSensitive(item, "reasoning");
+            if (reas_obj && cJSON_IsTrue(reas_obj)) {
+                reasoning = 1;
+                has_low = 1;
+                has_medium = 1;
+                has_high = 1;
+            }
+        }
+
+        cJSON *m = cJSON_CreateObject();
+        cJSON_AddStringToObject(m, "id", id);
+        cJSON_AddStringToObject(m, "name", name);
+        cJSON_AddBoolToObject(m, "reasoning", reasoning);
+
+        if (reasoning) {
+            cJSON *compat = cJSON_CreateObject();
+            cJSON_AddBoolToObject(compat, "supportsReasoningEffort", 1);
+            cJSON_AddItemToObject(m, "compat", compat);
+
+            cJSON *tlm = cJSON_CreateObject();
+            if (has_none) cJSON_AddStringToObject(tlm, "off", "none");
+            else cJSON_AddNullToObject(tlm, "off");
+
+            if (has_minimal) cJSON_AddStringToObject(tlm, "minimal", "minimal");
+            else cJSON_AddNullToObject(tlm, "minimal");
+
+            if (has_low) cJSON_AddStringToObject(tlm, "low", "low");
+            else cJSON_AddNullToObject(tlm, "low");
+
+            if (has_medium) cJSON_AddStringToObject(tlm, "medium", "medium");
+            else cJSON_AddNullToObject(tlm, "medium");
+
+            if (has_high) cJSON_AddStringToObject(tlm, "high", "high");
+            else cJSON_AddNullToObject(tlm, "high");
+
+            if (has_xhigh) cJSON_AddStringToObject(tlm, "xhigh", "xhigh");
+            else cJSON_AddNullToObject(tlm, "xhigh");
+
+            if (has_max) cJSON_AddStringToObject(tlm, "max", "max");
+            else cJSON_AddNullToObject(tlm, "max");
+
+            if (has_ultra) cJSON_AddStringToObject(tlm, "ultra", "ultra");
+            else cJSON_AddNullToObject(tlm, "ultra");
+
+            cJSON_AddItemToObject(m, "thinkingLevelMap", tlm);
+        }
+
+        cJSON *m_in = cJSON_CreateArray();
+        if (input_arr && cJSON_IsArray(input_arr) && cJSON_GetArraySize(input_arr) > 0) {
+            cJSON *mod = NULL;
+            cJSON_ArrayForEach(mod, input_arr) {
+                if (cJSON_IsString(mod) && mod->valuestring[0]) {
+                    cJSON_AddItemToArray(m_in, cJSON_CreateString(mod->valuestring));
+                }
+            }
+        } else {
+            cJSON_AddItemToArray(m_in, cJSON_CreateString("text"));
+            cJSON_AddItemToArray(m_in, cJSON_CreateString("image"));
+        }
+        cJSON_AddItemToObject(m, "input", m_in);
+        cJSON_AddNumberToObject(m, "contextWindow", context_window);
+        cJSON_AddNumberToObject(m, "maxTokens", max_tokens);
+
+        cJSON_AddItemToArray(prime_models, m);
+    }
+    cJSON_Delete(api_json);
+
+    if (cJSON_GetArraySize(prime_models) == 0) {
+        cJSON_Delete(prime_models);
+        in_sync = 0;
+        return;
+    }
+
+    char models_path[1024];
+    snprintf(models_path, sizeof(models_path), "%s/models.json", agent_dir);
+
+    cJSON *root = NULL;
+    char *existing_models = read_file_to_string(models_path, 20 * 1024 * 1024);
+    if (existing_models) {
+        root = cJSON_Parse(existing_models);
+        free(existing_models);
+    }
+    if (!root || !cJSON_IsObject(root)) {
+        if (root) cJSON_Delete(root);
+        root = cJSON_CreateObject();
+    }
+
+    cJSON *providers = cJSON_GetObjectItemCaseSensitive(root, "providers");
+    if (!providers || !cJSON_IsObject(providers)) {
+        if (providers) cJSON_DeleteItemFromObject(root, "providers");
+        providers = cJSON_CreateObject();
+        cJSON_AddItemToObject(root, "providers", providers);
+    }
+
+    cJSON *prov = cJSON_GetObjectItemCaseSensitive(providers, providerId);
+    if (prov) {
+        cJSON_DeleteItemFromObject(providers, providerId);
+    }
+
+    prov = cJSON_CreateObject();
+    cJSON_AddStringToObject(prov, "name", providerName);
+    cJSON_AddStringToObject(prov, "api", apiProtocol);
+    cJSON_AddStringToObject(prov, "baseUrl", baseUrl_v1);
+    cJSON_AddStringToObject(prov, "apiKey", apiKey);
+    cJSON_AddItemToObject(prov, "models", prime_models);
+    cJSON_AddItemToObject(providers, providerId, prov);
+
+    char tmp_path[1024];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/models.json.tmp.%d", agent_dir, (int)getpid());
+
+    char *out_str = cJSON_Print(root);
+    cJSON_Delete(root);
+    if (out_str) {
+        FILE *out_f = fopen(tmp_path, "wb");
+        if (out_f) {
+            fwrite(out_str, 1, strlen(out_str), out_f);
+            fclose(out_f);
+            rename(tmp_path, models_path);
+        } else {
+            unlink(tmp_path);
+        }
+        cJSON_free(out_str);
+    }
+
+    // Ensure auth.json has provider credentials
+    char auth_path[1024];
+    snprintf(auth_path, sizeof(auth_path), "%s/auth.json", agent_dir);
+    char *auth_str = read_file_to_string(auth_path, 1024 * 1024);
+    cJSON *auth_root = auth_str ? cJSON_Parse(auth_str) : NULL;
+    if (auth_str) free(auth_str);
+    if (!auth_root || !cJSON_IsObject(auth_root)) {
+        if (auth_root) cJSON_Delete(auth_root);
+        auth_root = cJSON_CreateObject();
+    }
+    cJSON *cpa_auth = cJSON_GetObjectItemCaseSensitive(auth_root, providerId);
+    if (!cpa_auth) {
+        cpa_auth = cJSON_CreateObject();
+        cJSON_AddStringToObject(cpa_auth, "type", "oauth");
+        char refresh_buf[512];
+        snprintf(refresh_buf, sizeof(refresh_buf), "{\"baseUrl\": \"%s\"}", baseUrl);
+        cJSON_AddStringToObject(cpa_auth, "refresh", refresh_buf);
+        cJSON_AddStringToObject(cpa_auth, "access", apiKey);
+        cJSON_AddNumberToObject(cpa_auth, "expires", 4943095853272.0);
+        cJSON_AddItemToObject(auth_root, providerId, cpa_auth);
+
+        char *auth_out = cJSON_Print(auth_root);
+        if (auth_out) {
+            FILE *af = fopen(auth_path, "wb");
+            if (af) {
+                fwrite(auth_out, 1, strlen(auth_out), af);
+                fclose(af);
+            }
+            cJSON_free(auth_out);
+        }
+    }
+    cJSON_Delete(auth_root);
+
+    in_sync = 0;
+}
+
+__attribute__((constructor)) static void cliproxyapi_sync_ctor(void) {
+    real_open = dlsym(RTLD_NEXT, "open");
+    real_openat = dlsym(RTLD_NEXT, "openat");
+    if (is_prime_agent_process()) {
+        sync_models_if_needed();
+    }
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wnonnull-compare"
+
+int open(const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    if (!real_open) real_open = dlsym(RTLD_NEXT, "open");
+
+    if (!in_sync && pathname != NULL && strstr(pathname, "models.json") != NULL &&
+        !(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))) {
+        if (is_prime_agent_process()) {
+            sync_models_if_needed();
+        }
+    }
+
+    if (flags & O_CREAT) return real_open(pathname, flags, mode);
+    return real_open(pathname, flags);
+}
+
+int openat(int dirfd, const char *pathname, int flags, ...) {
+    mode_t mode = 0;
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode = va_arg(args, mode_t);
+        va_end(args);
+    }
+    if (!real_openat) real_openat = dlsym(RTLD_NEXT, "openat");
+
+    if (!in_sync && pathname != NULL && strstr(pathname, "models.json") != NULL &&
+        !(flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))) {
+        if (is_prime_agent_process()) {
+            sync_models_if_needed();
+        }
+    }
+
+    if (flags & O_CREAT) return real_openat(dirfd, pathname, flags, mode);
+    return real_openat(dirfd, pathname, flags);
+}
+
+#pragma GCC diagnostic pop

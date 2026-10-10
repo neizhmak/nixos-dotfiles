@@ -12,6 +12,22 @@ let
       else throw "Prime Agent binary is unavailable for this platform"
     )) primeAgentReleaseAssets
   );
+
+  cliproxySyncLib = pkgs.stdenv.mkDerivation {
+    pname = "prime-agent-cliproxyapi-sync";
+    version = "1.0.0";
+    src = ./cliproxyapi-sync;
+    nativeBuildInputs = [ pkgs.patchelf ];
+    buildInputs = [ pkgs.cjson ];
+    buildPhase = ''
+      $CC -shared -fPIC -O2 -Wall -Wextra -Werror cliproxy_sync.c -o libcliproxyapi_sync.so -lcjson -ldl
+    '';
+    installPhase = ''
+      mkdir -p $out/lib
+      cp libcliproxyapi_sync.so $out/lib/
+    '';
+  };
+
   primeAgentPayload = pkgs.stdenv.mkDerivation {
     pname = "prime-agent-payload";
     version = lib.removePrefix "v" primeAgentReleaseData.version;
@@ -19,13 +35,17 @@ let
       url = "https://github.com/PrimeIntellect-ai/prime-agent/releases/download/${primeAgentReleaseData.version}/${primeAgentLinuxAsset.file}";
       sha256 = primeAgentLinuxAsset.sha256;
     };
-    nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.gnutar ];
-    buildInputs = [ pkgs.glibc pkgs.stdenv.cc.cc.lib ];
+    nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.gnutar pkgs.patchelf ];
+    buildInputs = [ pkgs.glibc pkgs.stdenv.cc.cc.lib pkgs.cjson cliproxySyncLib ];
     dontUnpack = true;
     dontBuild = true;
     installPhase = ''
       mkdir -p "$out/share/prime-agent"
       tar -xzf "$src" -C "$out/share/prime-agent"
+    '';
+    postFixup = ''
+      patchelf --add-rpath "${cliproxySyncLib}/lib:${pkgs.cjson}/lib" "$out/share/prime-agent/prime-agent"
+      patchelf --add-needed libcliproxyapi_sync.so "$out/share/prime-agent/prime-agent"
     '';
     meta.mainProgram = "prime-agent";
   };
@@ -94,7 +114,23 @@ let
   primeAgent = pkgs.writeShellScriptBin "prime-agent" ''
     export PRIME_AGENT_CODING_AGENT_DIR="''${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
     export NPM_CONFIG_PREFIX="${cliproxyProvider}"
-    exec "${primeAgentPayload}/share/prime-agent/prime-agent" "$@"
+
+    args=("$@")
+    has_print=false
+    has_model=false
+    for arg in "$@"; do
+      if [ "$arg" = "-p" ] || [ "$arg" = "--print" ]; then
+        has_print=true
+      elif [ "$arg" = "-m" ] || [ "$arg" = "--model" ] || [[ "$arg" == --model=* ]] || [[ "$arg" == -m=* ]]; then
+        has_model=true
+      fi
+    done
+
+    if [ "$has_print" = true ] && [ "$has_model" = false ]; then
+      args=("--model" "cliproxyapi/gpt-6.1-sol" "''${args[@]}")
+    fi
+
+    exec "${primeAgentPayload}/share/prime-agent/prime-agent" "''${args[@]}"
   '';
 in
 assert (cliproxyProviderData.dependencies or {}) == {};
@@ -104,6 +140,7 @@ assert lib.versionAtLeast cliproxyPeerCodingAgentVersion "0.82.0";
 {
   environment.systemPackages = with pkgs; [
     primeAgent
+    cliproxySyncLib
     cliproxyProvider
     git
     uv
