@@ -1,0 +1,32 @@
+{
+  "onboardingShown": true,
+  "telemetry": {
+    "noticeShown": true
+  },
+  "defaultProvider": "cliproxyapi",
+  "defaultModel": "gpt-6.1-sol",
+  "recentModels": [
+    "cliproxyapi/gpt-6.1-sol",
+    "cliproxyapi/gpt-6-luna",
+    "cliproxyapi/gpt-6-sol",
+    "cliproxyapi/gemini-3.8-flash-high",
+    "google/gemini-3.8-flash",
+    "cliproxyapi/gpt-6-astra",
+    "cliproxyapi/gpt-5.6-sol",
+    "openai-codex/gpt-6-astra",
+    "easycliproxy/gemini-3.8-flash-high",
+    "local-server/gemini-3.8-flash-high"
+  ],
+  "defaultThinkingLevel": "max",
+  "packages": [
+    "git:github.com/sehoon123/prime-agent-web",
+    "npm:@router-for-me/pi-cliproxyapi-provider"
+  ],
+  "bundledSkills": {
+    "websearch": false
+  },
+  "extensions": [
+    "extensions/*.ts"
+  ],
+  "chatDetail": "overview"
+}

@@ -1,0 +1,15 @@
+{
+  "providers": {
+    "cliproxyapi-gemini": {
+      "api": "google-generative-ai",
+      "baseUrl": "http://127.0.0.1:8317/v1beta",
+      "apiKey": "123456",
+      "models": [
+        {
+          "id": "gemini-3.8-flash-high",
+          "name": "Gemini 3.8 Flash High"
+        }
+      ]
+    }
+  }
+}

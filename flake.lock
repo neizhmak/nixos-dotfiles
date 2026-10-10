@@ -1,0 +1,123 @@
+{
+  "nodes": {
+    "flake-compat": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1767039857,
+        "narHash": "sha256-vNpUSpF5Nuw8xvDLj2KCwwksIbjua2LZCqhV1LNRDns=",
+        "owner": "edolstra",
+        "repo": "flake-compat",
+        "rev": "5edf11c44bc78a0d334f6334cdaf7d60d732daab",
+        "type": "github"
+      },
+      "original": {
+        "owner": "edolstra",
+        "repo": "flake-compat",
+        "type": "github"
+      }
+    },
+    "nixos-wsl": {
+      "inputs": {
+        "flake-compat": "flake-compat",
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1789164534,
+        "narHash": "sha256-DoYGPM6QpnYBLWj9gGw6ZwAzIX+HrAVov1BoT+8Jixo=",
+        "owner": "nix-community",
+        "repo": "NixOS-WSL",
+        "rev": "72c92b11bb8289e6651c7fef29cc0a885fd6a255",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-community",
+        "repo": "NixOS-WSL",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1791426274,
+        "narHash": "sha256-MWhktfFtFE8Jl7bf9Pkp7TR5MSdYCjCswSo0Gkb4ywc=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "7c8764b7c7b09b34f632464276218ef9090eaa11",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "openscience-bin-aarch64": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791177109,
+        "narHash": "sha256-MkiFqhrR5sFADBF+B0UGQUaJGEMqIiXYJZVud7tNK4E=",
+        "type": "tarball",
+        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-arm64.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-arm64.tar.gz"
+      }
+    },
+    "openscience-bin-x86_64": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791177110,
+        "narHash": "sha256-qYW13BvgiuQb7riBtyBo8NqEYPU/VdmFI7XaidK9oys=",
+        "type": "tarball",
+        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-x64.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-x64.tar.gz"
+      }
+    },
+    "prime-agent-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-Vo+fNv5aj9REBP25G3KCq78klZomh7OzPyoz9hcjH6Y=",
+        "type": "file",
+        "url": "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json"
+      }
+    },
+    "prime-agent-studio": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1791552106,
+        "narHash": "sha256-GuD5BrjqTgb55YxESkduZ8JTaoYYzZg/mqH+xuOcNfE=",
+        "owner": "zerr0o",
+        "repo": "prime-agent-studio",
+        "rev": "ceeaaee3a8b72ea497cd1bd5a7353bd1f5ca7ab0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "zerr0o",
+        "repo": "prime-agent-studio",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixos-wsl": "nixos-wsl",
+        "nixpkgs": "nixpkgs",
+        "openscience-bin-aarch64": "openscience-bin-aarch64",
+        "openscience-bin-x86_64": "openscience-bin-x86_64",
+        "prime-agent-latest-json": "prime-agent-latest-json",
+        "prime-agent-studio": "prime-agent-studio"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

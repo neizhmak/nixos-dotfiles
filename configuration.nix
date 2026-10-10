@@ -1,0 +1,66 @@
+{ config, lib, pkgs, inputs ? null, ... }:
+let
+  cfg = config.portable;
+in {
+  imports = [
+    ./host.nix
+    ./modules/options.nix
+    ./modules/code-server.nix
+    ./modules/tailscale.nix
+    ./modules/remote-access.nix
+    ./modules/prime-settings.nix
+    ./modules/windows-autostart.nix
+    ./prime-agent.nix
+    ./openscience.nix
+    ./prime-agent-studio.nix
+  ]
+  ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
+  ++ lib.optional (builtins.pathExists ./hardware-configuration.nix) ./hardware-configuration.nix;
+
+  system.stateVersion = "26.05";
+  networking.hostName = cfg.hostname;
+  
+  nix.settings = {
+    experimental-features = [ "nix-command" "flakes" ];
+    trusted-users = [ "root" "@wheel" ];
+    substituters = [
+      "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store"
+      "https://mirror.sjtu.edu.cn/nix-channels/store"
+      "https://mirrors.ustc.edu.cn/nix-channels/store"
+      "https://cache.nixos.org/"
+    ];
+    trusted-public-keys = [
+      "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+    ];
+    connect-timeout = 3;
+    fallback = true;
+  };
+
+  system.autoUpgrade = {
+    enable = true;
+    flake = "/etc/nixos#nixos";
+    flags = [
+      "--recreate-lock-file"
+      "--commit-lock-file"
+    ];
+    dates = "daily";
+    allowReboot = false;
+  };
+
+  users.users.${cfg.user} = {
+    isNormalUser = true;
+    extraGroups = [ "wheel" ];
+    openssh.authorizedKeys.keys = cfg.sshAuthorizedKeys;
+  };
+  programs.tmux.enable = true;
+  programs.nix-ld.enable = true;
+
+  # WSL is a distinct deployment profile. Do not change global .wslconfig.
+  wsl = lib.mkIf (cfg.platform == "wsl") {
+    enable = true;
+    defaultUser = cfg.user;
+    wslConf.network.generateResolvConf = false;
+  };
+  networking.firewall.enable = lib.mkIf (cfg.platform == "wsl") false;
+  networking.nameservers = lib.mkIf (cfg.platform == "wsl") [ "8.8.8.8" "1.1.1.1" "77.88.8.8" ];
+}

@@ -1,0 +1,17 @@
+{
+  "version": "2.0.151",
+  "binaries": [
+    {
+      "platform": "linux-x64",
+      "system": "x86_64-linux",
+      "file": "openscience-linux-x64.tar.gz",
+      "sha256": "f5e28b456d9fc4ed5e11be23471f3c869bb34ba05eaf5dbda04f4a7ee4ff1581"
+    },
+    {
+      "platform": "linux-arm64",
+      "system": "aarch64-linux",
+      "file": "openscience-linux-arm64.tar.gz",
+      "sha256": "8d205516451fdfba699d745cb7ce6212ff8e16d8e3248ebb86d2141c617c4ef8"
+    }
+  ]
+}

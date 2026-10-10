@@ -1,0 +1,112 @@
+{ config, pkgs, lib, inputs ? null, ... }:
+let
+  useFlakeInput = inputs != null && inputs ? prime-agent-latest-json;
+  primeAgentReleaseData = if useFlakeInput
+    then builtins.fromJSON (builtins.readFile inputs.prime-agent-latest-json)
+    else builtins.fromJSON (builtins.readFile ./prime-agent-release.json);
+  primeAgentReleaseAssets = primeAgentReleaseData.binaries_v2 or primeAgentReleaseData.binariesV2 or primeAgentReleaseData.binaries;
+  primeAgentLinuxAsset = builtins.head (
+    builtins.filter (asset: asset.platform == (
+      if pkgs.stdenv.hostPlatform.system == "x86_64-linux" then "linux-x64"
+      else if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then "linux-arm64"
+      else throw "Prime Agent binary is unavailable for this platform"
+    )) primeAgentReleaseAssets
+  );
+  primeAgentPayload = pkgs.stdenv.mkDerivation {
+    pname = "prime-agent-payload";
+    version = lib.removePrefix "v" primeAgentReleaseData.version;
+    src = pkgs.fetchurl {
+      url = "https://github.com/PrimeIntellect-ai/prime-agent/releases/download/${primeAgentReleaseData.version}/${primeAgentLinuxAsset.file}";
+      sha256 = primeAgentLinuxAsset.sha256;
+    };
+    nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.gnutar ];
+    buildInputs = [ pkgs.glibc pkgs.stdenv.cc.cc.lib ];
+    dontUnpack = true;
+    dontBuild = true;
+    installPhase = ''
+      mkdir -p "$out/share/prime-agent"
+      tar -xzf "$src" -C "$out/share/prime-agent"
+    '';
+    meta.mainProgram = "prime-agent";
+  };
+
+  cliproxyProviderData = builtins.fromJSON (builtins.readFile ./cliproxyapi-provider.json);
+  cliproxyLock = builtins.fromJSON (builtins.readFile ./prime-agent-npm/package-lock.json);
+  cliproxyPeerPiAiVersion = cliproxyLock.packages."node_modules/@earendil-works/pi-ai".version;
+  cliproxyPeerCodingAgentVersion = cliproxyLock.packages."node_modules/@earendil-works/pi-coding-agent".version;
+
+  # Keep a reproducible Nix-built peer dependency tree. A new upstream plugin
+  # release is accepted only while its published peer contract still matches
+  # this lock; otherwise evaluation fails instead of silently dropping peers.
+  cliproxyPeerTree = pkgs.buildNpmPackage {
+    pname = "pi-cliproxyapi-peer-tree";
+    version = cliproxyLock.version;
+    src = ./prime-agent-npm;
+    npmDepsHash = "sha256-UJP3sUv/mzG6gfUzIWFvim+r07DOGx8YJqm60ELKxO4=";
+    npmDepsFetcherVersion = 2;
+    dontNpmBuild = true;
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/lib/node_modules"
+      cp -a node_modules/. "$out/lib/node_modules/"
+      runHook postInstall
+    '';
+    meta.platforms = lib.platforms.linux;
+  };
+
+  cliproxyProvider = pkgs.stdenvNoCC.mkDerivation {
+    pname = "pi-cliproxyapi-provider";
+    version = cliproxyProviderData.version;
+    src = pkgs.fetchurl {
+      url = cliproxyProviderData.dist.tarball;
+      hash = cliproxyProviderData.dist.integrity;
+    };
+    nativeBuildInputs = [ pkgs.gnutar ];
+    dontUnpack = true;
+    dontBuild = true;
+    installPhase = ''
+      set -e
+      srcRoot="${cliproxyPeerTree}/lib/node_modules"
+      destRoot="$out/lib/node_modules"
+      mkdir -p "$destRoot"
+      for entry in "$srcRoot"/* "$srcRoot"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name="$(basename "$entry")"
+        if [ "$name" = "@router-for-me" ]; then
+          mkdir -p "$destRoot/@router-for-me"
+          for scoped in "$entry"/*; do
+            [ -e "$scoped" ] || continue
+            packageName="$(basename "$scoped")"
+            if [ "$packageName" != "pi-cliproxyapi-provider" ]; then
+              ln -s "$scoped" "$destRoot/@router-for-me/$packageName"
+            fi
+          done
+        else
+          ln -s "$entry" "$destRoot/$name"
+        fi
+      done
+      mkdir -p "$destRoot/@router-for-me/pi-cliproxyapi-provider"
+      tar -xzf "$src" --strip-components=1 -C "$destRoot/@router-for-me/pi-cliproxyapi-provider"
+    '';
+    meta.platforms = lib.platforms.linux;
+  };
+
+  primeAgent = pkgs.writeShellScriptBin "prime-agent" ''
+    export PRIME_AGENT_CODING_AGENT_DIR="''${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
+    export NPM_CONFIG_PREFIX="${cliproxyProvider}"
+    exec "${primeAgentPayload}/share/prime-agent/prime-agent" "$@"
+  '';
+in
+assert (cliproxyProviderData.dependencies or {}) == {};
+assert (cliproxyProviderData.peerDependencies."@earendil-works/pi-ai" or null) == "*";
+assert (cliproxyProviderData.peerDependencies."@earendil-works/pi-coding-agent" or null) == ">=0.82.0";
+assert lib.versionAtLeast cliproxyPeerCodingAgentVersion "0.82.0";
+{
+  environment.systemPackages = with pkgs; [
+    primeAgent
+    cliproxyProvider
+    git
+    uv
+    nodejs
+  ];
+}
