@@ -55,7 +55,8 @@ in {
       DATA_DIR="/home/${cfg.user}/.local/share/prime-agent-studio"
       mkdir -p "$DATA_DIR" /home/${cfg.user}/.config/prime-agent-studio
       if [ ! -f "$DATA_DIR/package-lock.json" ] || ! cmp -s "${primeAgentStudio}/share/prime-agent-studio/package-lock.json" "$DATA_DIR/package-lock.json"; then
-        cp "${primeAgentStudio}/share/prime-agent-studio/package.json" "${primeAgentStudio}/share/prime-agent-studio/package-lock.json" "$DATA_DIR/"
+        cp -f "${primeAgentStudio}/share/prime-agent-studio/package.json" "${primeAgentStudio}/share/prime-agent-studio/package-lock.json" "$DATA_DIR/"
+        chmod u+w "$DATA_DIR/package.json" "$DATA_DIR/package-lock.json" 2>/dev/null || true
         cd "$DATA_DIR"
         ${pkgs.nodejs}/bin/npm ci --omit=dev --no-audit --no-fund
       fi
