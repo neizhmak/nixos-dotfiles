@@ -22,7 +22,7 @@ in {
     after = [ "sysinit.target" "tailscaled.service" ];
     before = [ "shutdown.target" ];
     conflicts = [ "shutdown.target" ];
-    wantedBy = lib.mkForce [ "multi-user.target" "tailscaled.service" "sys-subsystem-net-devices-tailscale0.device" ];
+    wantedBy = lib.mkForce [ "multi-user.target" "tailscaled.service" ];
     socketConfig = {
       BindToDevice = config.services.tailscale.interfaceName;
       BindIPv6Only = "both";
