@@ -23,6 +23,7 @@ let
     installPhase = ''
       mkdir -p $out/share/prime-agent-studio $out/bin
       cp -r . $out/share/prime-agent-studio/
+      ln -s "/home/${cfg.user}/.local/share/prime-agent-studio/node_modules" "$out/share/prime-agent-studio/node_modules"
       makeWrapper ${pkgs.nodejs}/bin/node $out/bin/prime-agent-studio \
         --add-flags "$out/share/prime-agent-studio/server.mjs"
     '';
