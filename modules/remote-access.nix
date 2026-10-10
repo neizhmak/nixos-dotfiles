@@ -1,4 +1,4 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 let cfg = config.portable;
 in {
   services.openssh = {
@@ -38,6 +38,7 @@ in {
     serviceConfig.Type = "oneshot";
     script = ''
       if ${config.systemd.package}/bin/systemctl is-active --quiet tailscaled.service; then
+        ${pkgs.systemd}/bin/udevadm trigger --sysname-match=${config.services.tailscale.interfaceName} || true
         if ! ${config.systemd.package}/bin/systemctl is-active --quiet sshd.socket; then
           ${config.systemd.package}/bin/systemctl reset-failed sshd.socket || true
           ${config.systemd.package}/bin/systemctl start --no-block sshd.socket

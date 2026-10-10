@@ -17,6 +17,9 @@ in {
     environment = {
       TS_FORCE_NOISE_443 = "1";
     };
+    postStart = ''
+      ${pkgs.systemd}/bin/udevadm trigger --sysname-match=${config.services.tailscale.interfaceName} || true
+    '';
   };
 
   # One exclusive node Funnel definition. No hardcoded tailnet/DNS/IP is stored.
