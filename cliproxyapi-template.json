@@ -2,5 +2,5 @@
   "baseUrl": "http://127.0.0.1:8317",
   "providerId": "cliproxyapi",
   "providerName": "CLIProxyAPI",
-  "apiKey": ""
+  "apiKey": "123456"
 }
