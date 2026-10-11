@@ -8,8 +8,7 @@
   "recentModels": [],
   "defaultThinkingLevel": null,
   "packages": [
-    "git:github.com/sehoon123/prime-agent-web",
-    "npm:@router-for-me/pi-cliproxyapi-provider"
+    "git:github.com/sehoon123/prime-agent-web"
   ],
   "bundledSkills": {
     "websearch": false
