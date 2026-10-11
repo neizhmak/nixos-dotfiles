@@ -505,64 +505,6 @@ static void sync_models_if_needed(void) {
         cJSON_DeleteItemFromObject(providers, providerId);
     }
 
-    prov = cJSON_CreateObject();
-    cJSON_AddStringToObject(prov, "name", providerName);
-    cJSON_AddStringToObject(prov, "api", apiProtocol);
-    cJSON_AddStringToObject(prov, "baseUrl", baseUrl_v1);
-    cJSON_AddStringToObject(prov, "apiKey", apiKey);
-    cJSON_AddItemToObject(prov, "models", prime_models);
-    cJSON_AddItemToObject(providers, providerId, prov);
-
-    char tmp_path[1024];
-    snprintf(tmp_path, sizeof(tmp_path), "%s/models.json.tmp.%d", agent_dir, (int)getpid());
-
-    char *out_str = cJSON_Print(root);
-    cJSON_Delete(root);
-    if (out_str) {
-        FILE *out_f = fopen(tmp_path, "wb");
-        if (out_f) {
-            fwrite(out_str, 1, strlen(out_str), out_f);
-            fclose(out_f);
-            rename(tmp_path, models_path);
-        } else {
-            unlink(tmp_path);
-        }
-        cJSON_free(out_str);
-    }
-
-    // Ensure auth.json has provider credentials
-    char auth_path[1024];
-    snprintf(auth_path, sizeof(auth_path), "%s/auth.json", agent_dir);
-    char *auth_str = read_file_to_string(auth_path, 1024 * 1024);
-    cJSON *auth_root = auth_str ? cJSON_Parse(auth_str) : NULL;
-    if (auth_str) free(auth_str);
-    if (!auth_root || !cJSON_IsObject(auth_root)) {
-        if (auth_root) cJSON_Delete(auth_root);
-        auth_root = cJSON_CreateObject();
-    }
-    cJSON *cpa_auth = cJSON_GetObjectItemCaseSensitive(auth_root, providerId);
-    if (!cpa_auth) {
-        cpa_auth = cJSON_CreateObject();
-        cJSON_AddStringToObject(cpa_auth, "type", "oauth");
-        char refresh_buf[512];
-        snprintf(refresh_buf, sizeof(refresh_buf), "{\"baseUrl\": \"%s\"}", baseUrl);
-        cJSON_AddStringToObject(cpa_auth, "refresh", refresh_buf);
-        cJSON_AddStringToObject(cpa_auth, "access", apiKey);
-        cJSON_AddNumberToObject(cpa_auth, "expires", 4943095853272.0);
-        cJSON_AddItemToObject(auth_root, providerId, cpa_auth);
-
-        char *auth_out = cJSON_Print(auth_root);
-        if (auth_out) {
-            FILE *af = fopen(auth_path, "wb");
-            if (af) {
-                fwrite(auth_out, 1, strlen(auth_out), af);
-                fclose(af);
-            }
-            cJSON_free(auth_out);
-        }
-    }
-    cJSON_Delete(auth_root);
-
     // Synchronize ~/.prime/agent/settings.json
     char settings_path[1024];
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", agent_dir);
@@ -672,6 +614,65 @@ static void sync_models_if_needed(void) {
         }
     }
     cJSON_Delete(settings_root);
+
+    prov = cJSON_CreateObject();
+    cJSON_AddStringToObject(prov, "name", providerName);
+    cJSON_AddStringToObject(prov, "api", apiProtocol);
+    cJSON_AddStringToObject(prov, "baseUrl", baseUrl_v1);
+    cJSON_AddStringToObject(prov, "apiKey", apiKey);
+    cJSON_AddItemToObject(prov, "models", prime_models);
+    cJSON_AddItemToObject(providers, providerId, prov);
+
+    char tmp_path[1024];
+    snprintf(tmp_path, sizeof(tmp_path), "%s/models.json.tmp.%d", agent_dir, (int)getpid());
+
+    char *out_str = cJSON_Print(root);
+    cJSON_Delete(root);
+    if (out_str) {
+        FILE *out_f = fopen(tmp_path, "wb");
+        if (out_f) {
+            fwrite(out_str, 1, strlen(out_str), out_f);
+            fclose(out_f);
+            rename(tmp_path, models_path);
+        } else {
+            unlink(tmp_path);
+        }
+        cJSON_free(out_str);
+    }
+
+    // Ensure auth.json has provider credentials
+    char auth_path[1024];
+    snprintf(auth_path, sizeof(auth_path), "%s/auth.json", agent_dir);
+    char *auth_str = read_file_to_string(auth_path, 1024 * 1024);
+    cJSON *auth_root = auth_str ? cJSON_Parse(auth_str) : NULL;
+    if (auth_str) free(auth_str);
+    if (!auth_root || !cJSON_IsObject(auth_root)) {
+        if (auth_root) cJSON_Delete(auth_root);
+        auth_root = cJSON_CreateObject();
+    }
+    cJSON *cpa_auth = cJSON_GetObjectItemCaseSensitive(auth_root, providerId);
+    if (!cpa_auth) {
+        cpa_auth = cJSON_CreateObject();
+        cJSON_AddStringToObject(cpa_auth, "type", "oauth");
+        char refresh_buf[512];
+        snprintf(refresh_buf, sizeof(refresh_buf), "{\"baseUrl\": \"%s\"}", baseUrl);
+        cJSON_AddStringToObject(cpa_auth, "refresh", refresh_buf);
+        cJSON_AddStringToObject(cpa_auth, "access", apiKey);
+        cJSON_AddNumberToObject(cpa_auth, "expires", 4943095853272.0);
+        cJSON_AddItemToObject(auth_root, providerId, cpa_auth);
+
+        char *auth_out = cJSON_Print(auth_root);
+        if (auth_out) {
+            FILE *af = fopen(auth_path, "wb");
+            if (af) {
+                fwrite(auth_out, 1, strlen(auth_out), af);
+                fclose(af);
+            }
+            cJSON_free(auth_out);
+        }
+    }
+    cJSON_Delete(auth_root);
+
 
     in_sync = 0;
 }
