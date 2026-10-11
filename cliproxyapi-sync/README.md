@@ -109,6 +109,17 @@ Prime Agent требует статического списка моделей 
   - Из списка недавних моделей удаляются идентификаторы, больше не существующие в EasyCLIProxyAPI.
 - Запись производится атомарно: запись во временный файл `settings.json.tmp.<PID>` с последующим системным вызовом `rename()`.
 
+### 3.4. Провайдер Gemini и Google Search Grounding для Web Search
+- Веб-поиск в Prime Agent обеспечивается пакетом `prime-agent-web` (`skills/websearch`).
+- По умолчанию порядок выбора бэкендов поиска (`AUTO_ORDER`): `("gemini", "tavily", "brave", "serper", "exa", "searxng", "ddg")`.
+- Для работы первого по приоритету бэкенда (`gemini` с Google Search Grounding) модуль `websearch` ищет в `models.json` провайдер с `"api": "google-generative-ai"`.
+- Библиотека `libcliproxyapi_sync.so` автоматически:
+  1. Вычисляет эндпоинт Google Generative AI (на основе `baseUrl`, например `http://127.0.0.1:8317/v1beta`).
+  2. Фильтрует из полученного ответа EasyCLIProxyAPI все доступные модели Gemini (`strcasestr(id, "gemini")`).
+  3. Генерирует в `models.json` параллельный провайдер `"gemini"` со спецификацией `"api": "google-generative-ai"`, эндпоинтом `/v1beta` и динамическим списком моделей.
+  4. Атомарно синхронизирует учётные данные `"gemini"` в `auth.json` (`{"type": "api_key", "key": apiKey}`).
+- Благодаря этому Prime Agent при выполнении веб-поиска выполняет нативный Google Grounding через OAuth-аккаунты EasyCLIProxyAPI с реальными ссылками на первоисточники и цитатами `[1]`, `[2]`, без отката на DuckDuckGo.
+
 ---
 
 ## 4. Конфигурационные файлы

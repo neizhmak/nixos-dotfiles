@@ -196,6 +196,25 @@ static void sync_models_if_needed(void) {
         snprintf(baseUrl_v1 + blen, sizeof(baseUrl_v1) - blen, "/v1");
     }
 
+    char baseUrl_v1beta[512];
+    snprintf(baseUrl_v1beta, sizeof(baseUrl_v1beta), "%s", baseUrl);
+    size_t bbetalen = strlen(baseUrl_v1beta);
+    while (bbetalen > 0 && baseUrl_v1beta[bbetalen - 1] == '/') {
+        baseUrl_v1beta[bbetalen - 1] = '\0';
+        bbetalen--;
+    }
+    if (bbetalen >= 3 && strcmp(baseUrl_v1beta + bbetalen - 3, "/v1") == 0) {
+        baseUrl_v1beta[bbetalen - 3] = '\0';
+        bbetalen -= 3;
+        while (bbetalen > 0 && baseUrl_v1beta[bbetalen - 1] == '/') {
+            baseUrl_v1beta[bbetalen - 1] = '\0';
+            bbetalen--;
+        }
+    }
+    if (bbetalen < 7 || strcmp(baseUrl_v1beta + bbetalen - 7, "/v1beta") != 0) {
+        snprintf(baseUrl_v1beta + bbetalen, sizeof(baseUrl_v1beta) - bbetalen, "/v1beta");
+    }
+
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0) {
         in_sync = 0;
@@ -623,6 +642,36 @@ static void sync_models_if_needed(void) {
     cJSON_AddItemToObject(prov, "models", prime_models);
     cJSON_AddItemToObject(providers, providerId, prov);
 
+    if (strcmp(providerId, "gemini") != 0) {
+        cJSON *gemini_prov = cJSON_GetObjectItemCaseSensitive(providers, "gemini");
+        if (gemini_prov) {
+            cJSON_DeleteItemFromObject(providers, "gemini");
+        }
+
+        cJSON *gemini_models = cJSON_CreateArray();
+        cJSON *m_item = NULL;
+        cJSON_ArrayForEach(m_item, prime_models) {
+            cJSON *id_obj = cJSON_GetObjectItemCaseSensitive(m_item, "id");
+            if (id_obj && cJSON_IsString(id_obj) && id_obj->valuestring) {
+                if (strcasestr(id_obj->valuestring, "gemini") != NULL) {
+                    cJSON *m_dup = cJSON_Duplicate(m_item, 1);
+                    if (m_dup) {
+                        cJSON_AddStringToObject(m_dup, "api", "google-generative-ai");
+                        cJSON_AddItemToArray(gemini_models, m_dup);
+                    }
+                }
+            }
+        }
+
+        gemini_prov = cJSON_CreateObject();
+        cJSON_AddStringToObject(gemini_prov, "name", "CLIProxyAPI Gemini");
+        cJSON_AddStringToObject(gemini_prov, "api", "google-generative-ai");
+        cJSON_AddStringToObject(gemini_prov, "baseUrl", baseUrl_v1beta);
+        cJSON_AddStringToObject(gemini_prov, "apiKey", apiKey);
+        cJSON_AddItemToObject(gemini_prov, "models", gemini_models);
+        cJSON_AddItemToObject(providers, "gemini", gemini_prov);
+    }
+
     char tmp_path[1024];
     snprintf(tmp_path, sizeof(tmp_path), "%s/models.json.tmp.%d", agent_dir, (int)getpid());
 
@@ -650,6 +699,7 @@ static void sync_models_if_needed(void) {
         if (auth_root) cJSON_Delete(auth_root);
         auth_root = cJSON_CreateObject();
     }
+    int auth_modified = 0;
     cJSON *cpa_auth = cJSON_GetObjectItemCaseSensitive(auth_root, providerId);
     if (!cpa_auth) {
         cpa_auth = cJSON_CreateObject();
@@ -660,13 +710,39 @@ static void sync_models_if_needed(void) {
         cJSON_AddStringToObject(cpa_auth, "access", apiKey);
         cJSON_AddNumberToObject(cpa_auth, "expires", 4943095853272.0);
         cJSON_AddItemToObject(auth_root, providerId, cpa_auth);
+        auth_modified = 1;
+    }
 
+    if (strcmp(providerId, "gemini") != 0) {
+        cJSON *gem_auth = cJSON_GetObjectItemCaseSensitive(auth_root, "gemini");
+        if (!gem_auth) {
+            gem_auth = cJSON_CreateObject();
+            cJSON_AddStringToObject(gem_auth, "type", "api_key");
+            cJSON_AddStringToObject(gem_auth, "key", apiKey);
+            cJSON_AddItemToObject(auth_root, "gemini", gem_auth);
+            auth_modified = 1;
+        } else {
+            cJSON *k_item = cJSON_GetObjectItemCaseSensitive(gem_auth, "key");
+            if (!k_item || !cJSON_IsString(k_item) || strcmp(k_item->valuestring, apiKey) != 0) {
+                cJSON_DeleteItemFromObject(gem_auth, "key");
+                cJSON_AddStringToObject(gem_auth, "key", apiKey);
+                auth_modified = 1;
+            }
+        }
+    }
+
+    if (auth_modified) {
         char *auth_out = cJSON_Print(auth_root);
         if (auth_out) {
-            FILE *af = fopen(auth_path, "wb");
+            char auth_tmp[1024];
+            snprintf(auth_tmp, sizeof(auth_tmp), "%s/auth.json.tmp.%d", agent_dir, (int)getpid());
+            FILE *af = fopen(auth_tmp, "wb");
             if (af) {
                 fwrite(auth_out, 1, strlen(auth_out), af);
                 fclose(af);
+                rename(auth_tmp, auth_path);
+            } else {
+                unlink(auth_tmp);
             }
             cJSON_free(auth_out);
         }

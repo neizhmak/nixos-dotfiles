@@ -113,6 +113,7 @@ let
 
   primeAgent = pkgs.writeShellScriptBin "prime-agent" ''
     export PRIME_AGENT_CODING_AGENT_DIR="''${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
+    export PRIME_AGENT_WEBSEARCH_PROVIDER="''${PRIME_AGENT_WEBSEARCH_PROVIDER:-auto}"
     export NPM_CONFIG_PREFIX="${cliproxyProvider}"
 
     args=("$@")
