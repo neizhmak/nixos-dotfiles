@@ -94,11 +94,11 @@
     "prime-agent-studio": {
       "flake": false,
       "locked": {
-        "lastModified": 1791651929,
-        "narHash": "sha256-0djCxHPYmyiG2w/eXhHLCPvz3hC+rW0bl2Sytdkyxmc=",
+        "lastModified": 1791656651,
+        "narHash": "sha256-bp6a+N3W7N0Mv7++5a7WS9fDyqj4BRp1xNtzk9VpL34=",
         "owner": "zerr0o",
         "repo": "prime-agent-studio",
-        "rev": "0856cadd011ba9e75eabadf2205b72787a04c9e4",
+        "rev": "7f7caa5c958d23a0f97bb4b385f748648ddecb69",
         "type": "github"
       },
       "original": {
