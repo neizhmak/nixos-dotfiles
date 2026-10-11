@@ -130,20 +130,34 @@ let
       def_m=$(${pkgs.python3}/bin/python3 -c '
 import json, os
 try:
-    with open(os.path.expanduser("~/.prime/agent/settings.json")) as f:
-        s = json.load(f)
-    m = s.get("defaultModel") or ""
-    if m:
-        if "/" not in m:
-            prov = s.get("defaultProvider") or "cliproxyapi"
-            m = f"{prov}/{m}"
-        print(m)
-    else:
-        with open(os.path.expanduser("~/.prime/agent/models.json")) as mf:
+    mf_path = os.path.expanduser("~/.prime/agent/models.json")
+    valid_ids = set()
+    first_model = ""
+    if os.path.exists(mf_path):
+        with open(mf_path) as mf:
             md = json.load(mf)
         mods = md.get("providers", {}).get("cliproxyapi", {}).get("models", [])
-        if mods:
-            print("cliproxyapi/" + mods[0]["id"])
+        for mod in mods:
+            mid = mod.get("id")
+            if mid:
+                valid_ids.add(mid)
+                valid_ids.add("cliproxyapi/" + mid)
+                if not first_model:
+                    first_model = "cliproxyapi/" + mid
+
+    sf_path = os.path.expanduser("~/.prime/agent/settings.json")
+    m = ""
+    if os.path.exists(sf_path):
+        with open(sf_path) as sf:
+            s = json.load(sf)
+        m = s.get("defaultModel") or ""
+
+    if m and m in valid_ids:
+        if "/" not in m:
+            m = "cliproxyapi/" + m
+        print(m)
+    elif first_model:
+        print(first_model)
 except Exception:
     pass
 ' 2>/dev/null)
