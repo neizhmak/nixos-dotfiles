@@ -313,6 +313,9 @@ static void sync_models_if_needed(void) {
 
     cJSON *prime_models = cJSON_CreateArray();
     cJSON *item = NULL;
+    char best_model_id[256] = "";
+    int best_priority = 2147483647;
+
     cJSON_ArrayForEach(item, models_arr) {
         const char *id = NULL;
         const char *name = NULL;
@@ -331,6 +334,13 @@ static void sync_models_if_needed(void) {
             id = id_obj->valuestring;
         }
         if (!id) continue;
+
+        cJSON *prio_obj = cJSON_GetObjectItemCaseSensitive(item, "priority");
+        int prio = (prio_obj && cJSON_IsNumber(prio_obj)) ? prio_obj->valueint : 999999;
+        if (prio < best_priority || best_model_id[0] == 0) {
+            best_priority = prio;
+            snprintf(best_model_id, sizeof(best_model_id), "%s", id);
+        }
 
         cJSON *name_obj = cJSON_GetObjectItemCaseSensitive(item, "display_name");
         if (!name_obj) name_obj = cJSON_GetObjectItemCaseSensitive(item, "name");
@@ -552,6 +562,116 @@ static void sync_models_if_needed(void) {
         }
     }
     cJSON_Delete(auth_root);
+
+    // Synchronize ~/.prime/agent/settings.json
+    char settings_path[1024];
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", agent_dir);
+    char *settings_str = read_file_to_string(settings_path, 1024 * 1024);
+    cJSON *settings_root = settings_str ? cJSON_Parse(settings_str) : NULL;
+    if (settings_str) free(settings_str);
+    if (!settings_root || !cJSON_IsObject(settings_root)) {
+        if (settings_root) cJSON_Delete(settings_root);
+        settings_root = cJSON_CreateObject();
+    }
+
+    int settings_modified = 0;
+
+    cJSON *dp_obj = cJSON_GetObjectItemCaseSensitive(settings_root, "defaultProvider");
+    if (!dp_obj || !cJSON_IsString(dp_obj) || strcmp(dp_obj->valuestring, providerId) != 0) {
+        if (dp_obj) cJSON_DeleteItemFromObject(settings_root, "defaultProvider");
+        cJSON_AddStringToObject(settings_root, "defaultProvider", providerId);
+        settings_modified = 1;
+    }
+
+    char pfx[256];
+    snprintf(pfx, sizeof(pfx), "%s/", providerId);
+    size_t pfx_len = strlen(pfx);
+
+    cJSON *dm_obj = cJSON_GetObjectItemCaseSensitive(settings_root, "defaultModel");
+    int default_model_valid = 0;
+
+    if (dm_obj && cJSON_IsString(dm_obj) && dm_obj->valuestring && dm_obj->valuestring[0]) {
+        const char *cur = dm_obj->valuestring;
+        const char *cur_bare = cur;
+        if (strncmp(cur, pfx, pfx_len) == 0) {
+            cur_bare = cur + pfx_len;
+        }
+
+        cJSON *chk = NULL;
+        cJSON_ArrayForEach(chk, prime_models) {
+            cJSON *chk_id = cJSON_GetObjectItemCaseSensitive(chk, "id");
+            if (chk_id && cJSON_IsString(chk_id) && chk_id->valuestring && strcmp(chk_id->valuestring, cur_bare) == 0) {
+                default_model_valid = 1;
+                break;
+            }
+        }
+    }
+
+    if (!default_model_valid && best_model_id[0] != 0) {
+        char new_def[512];
+        snprintf(new_def, sizeof(new_def), "%s/%s", providerId, best_model_id);
+        if (dm_obj) cJSON_DeleteItemFromObject(settings_root, "defaultModel");
+        cJSON_AddStringToObject(settings_root, "defaultModel", new_def);
+        settings_modified = 1;
+    }
+
+    cJSON *recent_arr = cJSON_GetObjectItemCaseSensitive(settings_root, "recentModels");
+    if (recent_arr && cJSON_IsArray(recent_arr)) {
+        cJSON *new_recent = cJSON_CreateArray();
+        cJSON *rec_item = NULL;
+        int recent_changed = 0;
+        cJSON_ArrayForEach(rec_item, recent_arr) {
+            if (!cJSON_IsString(rec_item) || !rec_item->valuestring) {
+                recent_changed = 1;
+                continue;
+            }
+            const char *r_str = rec_item->valuestring;
+            if (strncmp(r_str, pfx, pfx_len) == 0) {
+                const char *r_bare = r_str + pfx_len;
+                int found = 0;
+                cJSON *chk = NULL;
+                cJSON_ArrayForEach(chk, prime_models) {
+                    cJSON *chk_id = cJSON_GetObjectItemCaseSensitive(chk, "id");
+                    if (chk_id && cJSON_IsString(chk_id) && chk_id->valuestring && strcmp(chk_id->valuestring, r_bare) == 0) {
+                        found = 1;
+                        break;
+                    }
+                }
+                if (found) {
+                    cJSON_AddItemToArray(new_recent, cJSON_CreateString(r_str));
+                } else {
+                    recent_changed = 1;
+                }
+            } else {
+                cJSON_AddItemToArray(new_recent, cJSON_CreateString(r_str));
+            }
+        }
+        if (recent_changed) {
+            cJSON_DeleteItemFromObject(settings_root, "recentModels");
+            cJSON_AddItemToObject(settings_root, "recentModels", new_recent);
+            settings_modified = 1;
+        } else {
+            cJSON_Delete(new_recent);
+        }
+    }
+
+    if (settings_modified) {
+        char settings_tmp[1024];
+        snprintf(settings_tmp, sizeof(settings_tmp), "%s/settings.json.tmp.%d", agent_dir, (int)getpid());
+        char *settings_out = cJSON_Print(settings_root);
+        if (settings_out) {
+            FILE *sf = fopen(settings_tmp, "wb");
+            if (sf) {
+                fwrite(settings_out, 1, strlen(settings_out), sf);
+                fclose(sf);
+                rename(settings_tmp, settings_path);
+            } else {
+                unlink(settings_tmp);
+            }
+            cJSON_free(settings_out);
+        }
+    }
+    cJSON_Delete(settings_root);
 
     in_sync = 0;
 }

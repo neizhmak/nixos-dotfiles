@@ -127,7 +127,29 @@ let
     done
 
     if [ "$has_print" = true ] && [ "$has_model" = false ]; then
-      args=("--model" "cliproxyapi/gpt-6.1-sol" "''${args[@]}")
+      def_m=$(${pkgs.python3}/bin/python3 -c '
+import json, os
+try:
+    with open(os.path.expanduser("~/.prime/agent/settings.json")) as f:
+        s = json.load(f)
+    m = s.get("defaultModel") or ""
+    if m:
+        if "/" not in m:
+            prov = s.get("defaultProvider") or "cliproxyapi"
+            m = f"{prov}/{m}"
+        print(m)
+    else:
+        with open(os.path.expanduser("~/.prime/agent/models.json")) as mf:
+            md = json.load(mf)
+        mods = md.get("providers", {}).get("cliproxyapi", {}).get("models", [])
+        if mods:
+            print("cliproxyapi/" + mods[0]["id"])
+except Exception:
+    pass
+' 2>/dev/null)
+      if [ -n "$def_m" ]; then
+        args=("--model" "$def_m" "''${args[@]}")
+      fi
     fi
 
     exec "${primeAgentPayload}/share/prime-agent/prime-agent" "''${args[@]}"
