@@ -437,11 +437,8 @@ static void sync_models_if_needed(void) {
             if (has_xhigh) cJSON_AddStringToObject(tlm, "xhigh", "xhigh");
             else cJSON_AddNullToObject(tlm, "xhigh");
 
-            if (has_max) cJSON_AddStringToObject(tlm, "max", "max");
+            if (has_max || has_ultra) cJSON_AddStringToObject(tlm, "max", has_max ? "max" : "ultra");
             else cJSON_AddNullToObject(tlm, "max");
-
-            if (has_ultra) cJSON_AddStringToObject(tlm, "ultra", "ultra");
-            else cJSON_AddNullToObject(tlm, "ultra");
 
             cJSON_AddItemToObject(m, "thinkingLevelMap", tlm);
         }
