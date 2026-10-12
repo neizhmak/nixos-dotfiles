@@ -11,18 +11,6 @@
       url = "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json";
       flake = false;
     };
-    openscience-bin-x86_64 = {
-      url = "tarball+https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-x64.tar.gz";
-      flake = false;
-    };
-    openscience-bin-aarch64 = {
-      url = "tarball+https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-arm64.tar.gz";
-      flake = false;
-    };
-    prime-agent-studio = {
-      url = "github:zerr0o/prime-agent-studio";
-      flake = false;
-    };
   };
 
   outputs = { self, nixpkgs, nixos-wsl, ... }@inputs:
@@ -45,6 +33,7 @@
             python3 -B -m unittest discover -s ${self}/tests -v
             touch "$out"
           '';
+          spec-kit = import ./spec-kit/check.nix { inherit pkgs; inherit (pkgs) lib; };
         };
     in {
       nixosConfigurations.nixos = mkHost "x86_64-linux";

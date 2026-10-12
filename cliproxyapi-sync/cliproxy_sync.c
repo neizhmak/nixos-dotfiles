@@ -126,6 +126,24 @@ static void parse_host_port(const char *baseUrl, char *host_out, size_t host_len
     }
 }
 
+static int gemini_model_precedes(const char *candidate_id, const char *current_id) {
+    int candidate_text_flash = strcasestr(candidate_id, "flash") != NULL &&
+        strcasestr(candidate_id, "image") == NULL;
+    int current_text_flash = strcasestr(current_id, "flash") != NULL &&
+        strcasestr(current_id, "image") == NULL;
+    if (candidate_text_flash != current_text_flash) return candidate_text_flash;
+
+    const char *candidate_version = strcasestr(candidate_id, "gemini") + strlen("gemini");
+    const char *current_version = strcasestr(current_id, "gemini") + strlen("gemini");
+    candidate_version += strspn(candidate_version, "-_/ ");
+    current_version += strspn(current_version, "-_/ ");
+    int candidate_versioned = candidate_version[0] >= '0' && candidate_version[0] <= '9';
+    int current_versioned = current_version[0] >= '0' && current_version[0] <= '9';
+    if (candidate_versioned != current_versioned) return candidate_versioned;
+
+    return strverscmp(candidate_version, current_version) > 0;
+}
+
 static void sync_models_if_needed(void) {
     if (in_sync) return;
     time_t now = time(NULL);
@@ -657,7 +675,16 @@ static void sync_models_if_needed(void) {
                     cJSON *m_dup = cJSON_Duplicate(m_item, 1);
                     if (m_dup) {
                         cJSON_AddStringToObject(m_dup, "api", "google-generative-ai");
-                        cJSON_AddItemToArray(gemini_models, m_dup);
+                        int insert_index = 0;
+                        cJSON *existing_model = NULL;
+                        cJSON_ArrayForEach(existing_model, gemini_models) {
+                            cJSON *existing_id = cJSON_GetObjectItemCaseSensitive(existing_model, "id");
+                            if (gemini_model_precedes(id_obj->valuestring, existing_id->valuestring)) break;
+                            insert_index++;
+                        }
+                        if (!cJSON_InsertItemInArray(gemini_models, insert_index, m_dup)) {
+                            cJSON_Delete(m_dup);
+                        }
                     }
                 }
             }

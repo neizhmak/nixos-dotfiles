@@ -9,10 +9,10 @@ in {
     ./modules/tailscale.nix
     ./modules/remote-access.nix
     ./modules/prime-settings.nix
+    ./spec-kit/module.nix
     ./modules/windows-autostart.nix
+    ./modules/wsl-stability.nix
     ./prime-agent.nix
-    ./openscience.nix
-    ./prime-agent-studio.nix
   ]
   ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
   ++ lib.optional (builtins.pathExists ./hardware-configuration.nix) ./hardware-configuration.nix;
@@ -59,8 +59,7 @@ in {
   wsl = lib.mkIf (cfg.platform == "wsl") {
     enable = true;
     defaultUser = cfg.user;
-    wslConf.network.generateResolvConf = false;
+    wslConf.network.generateResolvConf = true;
   };
   networking.firewall.enable = lib.mkIf (cfg.platform == "wsl") false;
-  networking.nameservers = lib.mkIf (cfg.platform == "wsl") [ "8.8.8.8" "1.1.1.1" "77.88.8.8" ];
 }

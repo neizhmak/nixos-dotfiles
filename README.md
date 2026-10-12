@@ -156,6 +156,36 @@ nixos-secrets studio-password --set    # hidden input; updates password and rest
 ```
 
 
+
+## GitHub Spec Kit for Prime Agent
+
+Original Spec Kit 1.1.3 (`specify`) is installed declaratively by
+`spec-kit/module.nix`. Source and private runtime dependencies are hash-pinned;
+existing flake inputs are unchanged. The setup uses upstream `generic` output
+and Prime's native project-local Agent Skills, without a custom guide, global
+workflows, bootstrap, or prompt aliases.
+
+Open Prime at a selected project root and run `!init` for an empty directory,
+or `!init --force` for an existing nonempty project. This short function executes
+the original `specify init` with generic skills parameters, without a model turn.
+Explicit `--force` permits upstream merge/overwrite; inspect existing Spec Kit
+assets first. No projects are initialized at startup or during system activation.
+
+```sh
+specify --version
+cd /path/to/project
+prime-agent
+```
+
+After initialization open a new session in that project and use native commands
+such as `/skill:speckit-specify Describe the feature` and
+`/skill:speckit-plan Describe constraints`. Prime Agent 0.10.0 does not discover
+new skills in an existing daemon resource snapshot on `/reload`. Its skills append
+the request rather than interpolate `$ARGUMENTS`; upstream printed slash names
+and automatic handoffs are not Prime aliases/features. The daemon, existing chats,
+user resources and unrelated settings are preserved. See
+[spec-kit/README.md](spec-kit/README.md) for exact commands, safety and validation.
+
 ## Prime Agent data and external services
 
 Packages, non-secret initial settings and the Gemini extension are declared here.
@@ -175,3 +205,77 @@ Never store plaintext or bearer-equivalent password hashes, auth keys or tokens 
 Nix inputs, the store or Git. Public code-server grants file and terminal access;
 never change public authentication to `none`. Use a private browser window and
 sign out on shared computers.
+
+## Fleet using native Prime Agent
+
+Fleet listens only on `http://localhost:18097/` (`portable.fleetPort`). Its Nix
+package bundles the web client/server, not an old Prime SDK engine. The server
+connects through an independent JSONL client to the installed `prime-agent`
+daemon. Prime owns settings, auth, instructions, Python kernels, RLM, Harness,
+conversation trees and durable session writes. Fleet never adds a system prompt.
+
+```sh
+systemctl status fleet-prime.service
+sudo systemctl restart fleet-prime.service
+```
+
+Restarting Fleet detaches its UI; it does not stop the external daemon or resident
+sessions. The service uses `KillMode=process`, including when Fleet originally
+started the daemon. A compatible resident daemon can remain on an older binary
+until its sessions have ended and you explicitly restart it. Updating a CLI does
+not by itself upgrade that running daemon. There is no SDK/legacy fallback.
+
+Read models, provider availability, loaded commands/resources and MCP connections
+for an explicitly selected native session. Before selection, catalog/resource
+lists are empty with diagnostics. Fleet does not create hidden metadata workers:
+native `noSession` can still initialize a kernel and write runtime files.
+Auth/OAuth, settings inspection/editing, provider/model administration, resource
+editing, MCP administration, inactive child-transcript reads, detached/cross-project
+forks and extension dialogs are not provided by this adapter. Unsupported requests return explicit errors;
+use the native Prime interface for these features. Tree navigation preserves the
+native kernel; it is not a rewind of Python variables. Native user/custom-message
+navigation can return the entry text to the editor and select its parent.
+
+The adapter currently supports daemon protocol **7**. Isolated candidate checks
+cover native create/attach, chunked snapshots including custom context rows,
+getters, labels/tree navigation, durable transcripts, detach and reattachment.
+They send no model requests and use a test-only blocked-model policy in a fresh
+HOME/socket. Future breaking protocol or Fleet source changes fail closed and
+can require adapter maintenance. This is not guaranteed arbitrary-version parity.
+
+### One guarded daily update
+
+The existing `nixos-upgrade.timer` remains the only daily system updater. Its
+service runs `fleet-prime-update`: it stages **all** input updates, applies the
+source overlay, refreshes only the designated frozen dependency derivation hash,
+builds the full candidate and helper/native checks, and activates that exact
+checked generation. Failed checks do not copy locks or activate a candidate.
+
+```sh
+sudo fleet-prime-update --check-only  # build/check, no source writes or activation
+sudo fleet-prime-update             # same gates, then exact-generation activation
+systemctl status nixos-upgrade.timer nixos-upgrade.service
+```
+
+The updater requires the public configuration to be tracked in Git. It defers
+when unrelated source edits are pending, when the configuration/generation
+changes during its build, or when the Prime executable would change while any
+resident session exists. It checks the default and discovered custom native
+supervisor sockets; it never sends `--replace`, shutdown or daemon signals.
+Generated `flake.lock` and `fleet-prime-deps.json` may remain dirty; successful
+updates do not auto-commit user work or block the next day's refresh. Review and
+commit your source edits yourself before unattended activation is enabled. Newly
+installed source files must also be added to Git; the installer never commits
+existing user work automatically.
+
+`fleet-prime-deps.json` records lockfile/overlay fingerprints, pnpm version,
+fetcher version and the aggregate integrity-checked dependency hash. Network,
+tarball-integrity and unrelated fixed-output failures are not treated as a hash
+refresh. Detailed failed command logs are root-private under
+`/var/lib/fleet-prime-update/last-failure.log`.
+
+Activation is not atomic across NixOS services. On failure the updater restores
+generated source records and the system profile pointer, but does not run an
+automatic old activation that might restart other services. Review partial
+runtime changes before a manual rollback. Neither activation nor rollback is
+allowed to replace an active Prime daemon.

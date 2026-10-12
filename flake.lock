@@ -53,32 +53,6 @@
         "type": "github"
       }
     },
-    "openscience-bin-aarch64": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1791177109,
-        "narHash": "sha256-MkiFqhrR5sFADBF+B0UGQUaJGEMqIiXYJZVud7tNK4E=",
-        "type": "tarball",
-        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-arm64.tar.gz"
-      },
-      "original": {
-        "type": "tarball",
-        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-arm64.tar.gz"
-      }
-    },
-    "openscience-bin-x86_64": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1791177110,
-        "narHash": "sha256-qYW13BvgiuQb7riBtyBo8NqEYPU/VdmFI7XaidK9oys=",
-        "type": "tarball",
-        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-x64.tar.gz"
-      },
-      "original": {
-        "type": "tarball",
-        "url": "https://github.com/synthetic-sciences/openscience/releases/latest/download/openscience-linux-x64.tar.gz"
-      }
-    },
     "prime-agent-latest-json": {
       "flake": false,
       "locked": {
@@ -91,30 +65,11 @@
         "url": "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json"
       }
     },
-    "prime-agent-studio": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1791656651,
-        "narHash": "sha256-bp6a+N3W7N0Mv7++5a7WS9fDyqj4BRp1xNtzk9VpL34=",
-        "owner": "zerr0o",
-        "repo": "prime-agent-studio",
-        "rev": "7f7caa5c958d23a0f97bb4b385f748648ddecb69",
-        "type": "github"
-      },
-      "original": {
-        "owner": "zerr0o",
-        "repo": "prime-agent-studio",
-        "type": "github"
-      }
-    },
     "root": {
       "inputs": {
         "nixos-wsl": "nixos-wsl",
         "nixpkgs": "nixpkgs",
-        "openscience-bin-aarch64": "openscience-bin-aarch64",
-        "openscience-bin-x86_64": "openscience-bin-x86_64",
-        "prime-agent-latest-json": "prime-agent-latest-json",
-        "prime-agent-studio": "prime-agent-studio"
+        "prime-agent-latest-json": "prime-agent-latest-json"
       }
     }
   },

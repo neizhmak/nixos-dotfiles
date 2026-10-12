@@ -113,8 +113,43 @@ let
 
   primeAgent = pkgs.writeShellScriptBin "prime-agent" ''
     export PRIME_AGENT_CODING_AGENT_DIR="''${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
-    export PRIME_AGENT_WEBSEARCH_PROVIDER="''${PRIME_AGENT_WEBSEARCH_PROVIDER:-auto}"
+    export PRIME_AGENT_WEBSEARCH_PROVIDER="''${PRIME_AGENT_WEBSEARCH_PROVIDER:-exa}"
+    export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"
+    export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
+    export NO_PROXY="localhost,127.0.0.1,::1''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"
+    export https_proxy="$HTTPS_PROXY"
+    export http_proxy="$HTTP_PROXY"
+    export no_proxy="$NO_PROXY"
     export NPM_CONFIG_PREFIX="${cliproxyProvider}"
+
+    # Every entry point (CLI, Fleet, Studio) moves the resident daemon and
+    # its worker/kernel children out of WSL init.scope into a bounded slice.
+    # Nix sandbox package checks already run inside the bounded build service.
+    if [ "${config.portable.platform}" = "wsl" ] && [ -z "''${NIX_BUILD_TOP:-}" ]; then
+      case "''${1:-}" in
+        # Local control and diagnostics remain available without WSL networking.
+        --help|-h|--version|-V|-v|help|version|stop|shutdown|status|doctor) ;;
+        *)
+          if [ -x /sbin/wslinfo ] && [ "$(/sbin/wslinfo --networking-mode)" = "none" ]; then
+            echo "Prime: WSL has no network (networkingMode=None). Restore WSL networking before starting a task." >&2
+            exit 69
+          fi
+          ;;
+      esac
+      if [ "''${PRIME_AGENT_IN_RESOURCE_SCOPE:-}" != "1" ]; then
+        uid=$(${pkgs.coreutils}/bin/id -u)
+        export XDG_RUNTIME_DIR="''${XDG_RUNTIME_DIR:-/run/user/$uid}"
+        export DBUS_SESSION_BUS_ADDRESS="''${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+        if [ ! -S "$XDG_RUNTIME_DIR/bus" ]; then
+          echo "Prime: bounded user manager is unavailable; refusing an unbounded launch." >&2
+          exit 69
+        fi
+        export PRIME_AGENT_IN_RESOURCE_SCOPE=1
+        exec ${pkgs.systemd}/bin/systemd-run --user --scope --quiet --collect \
+          --same-dir --expand-environment=no --slice=prime-workloads.slice \
+          --property=OOMPolicy=continue -- "$0" "$@"
+      fi
+    fi
 
     args=("$@")
     has_print=false

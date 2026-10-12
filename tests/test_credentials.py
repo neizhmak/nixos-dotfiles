@@ -13,16 +13,4 @@ class CredentialTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as d:
    p=Path(d)/'config.yaml';t=Path(d)/'private';t.write_text('private');p.symlink_to(t)
    with self.assertRaises(RuntimeError):m.ensure_code_config(p,18080)
- def test_openscience_password(self):
-  with tempfile.TemporaryDirectory() as d:
-   p=Path(d)/'password'
-   m.ensure_openscience_password(p, 'mysecretpass')
-   self.assertEqual(p.read_text().strip(), 'mysecretpass')
-   self.assertEqual(p.stat().st_mode&0o777, 0o600)
- def test_studio_password(self):
-  with tempfile.TemporaryDirectory() as d:
-   p=Path(d)/'password'
-   m.ensure_studio_password(p, 'mystudiopass')
-   self.assertEqual(p.read_text().strip(), 'mystudiopass')
-   self.assertEqual(p.stat().st_mode&0o777, 0o600)
 if __name__=='__main__':unittest.main()
