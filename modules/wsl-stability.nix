@@ -13,9 +13,9 @@ in {
     # All child budgets below share this ceiling; they do not add together.
     systemd.slices.wsl-workloads.sliceConfig = {
       MemoryAccounting = true;
-      MemoryHigh = "4800M";
-      MemoryMax = "5120M";
-      MemorySwapMax = "2G";
+      MemoryHigh = "max";
+      MemoryMax = "5400M";
+      MemorySwapMax = "4G";
     };
     systemd.slices.wsl-workloads-servers.sliceConfig = {
       MemoryHigh = "1792M";
@@ -39,9 +39,9 @@ in {
     users.users.${cfg.user}.linger = true;
     systemd.user.slices.prime-workloads.sliceConfig = {
       MemoryAccounting = true;
-      MemoryHigh = "4400M";
-      MemoryMax = "4800M";
-      MemorySwapMax = "2G";
+      MemoryHigh = "max";
+      MemoryMax = "5120M";
+      MemorySwapMax = "4G";
     };
 
     systemd.services.code-server.serviceConfig = {
