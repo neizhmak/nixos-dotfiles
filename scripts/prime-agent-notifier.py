@@ -10,7 +10,9 @@ import json
 import struct
 import select
 import ctypes
+import shutil
 import subprocess
+import traceback
 import urllib.request
 import urllib.parse
 from pathlib import Path
@@ -45,6 +47,23 @@ libc = ctypes.CDLL(None)
 IN_MODIFY = 0x00000002
 IN_CREATE = 0x00000100
 
+def get_powershell_executable():
+    which_ps = shutil.which("powershell.exe")
+    if which_ps and os.path.exists(which_ps):
+        return which_ps
+    for candidate in [
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe",
+        "/mnt/c/Windows/system32/WindowsPowerShell/v1.0/powershell.exe",
+        "/mnt/c/WINDOWS/system32/WindowsPowerShell/v1.0/powershell.exe",
+    ]:
+        if os.path.exists(candidate):
+            return candidate
+    for match in Path("/mnt").glob("*/[Ww][Ii][Nn][Dd][Oo][Ww][Ss]/[Ss][Yy][Ss][Tt][Ee][Mm]32/[Ww][Ii][Nn][Dd][Oo][Ww][Ss][Pp][Oo][Ww][Ee][Rr][Ss][Hh][Ee][Ll][Ll]/v1.0/powershell.exe"):
+        if match.exists():
+            return str(match)
+    return "powershell.exe"
+
 def load_config():
     if CONFIG_PATH.exists():
         try:
@@ -57,18 +76,12 @@ def load_config():
                 cfg["phone"]["telegram"] = {**DEFAULT_CONFIG["phone"]["telegram"], **data.get("phone", {}).get("telegram", {})}
                 cfg["minDurationSeconds"] = data.get("minDurationSeconds", DEFAULT_CONFIG["minDurationSeconds"])
                 return cfg
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"Error loading config {CONFIG_PATH}: {e}", file=sys.stderr)
     return DEFAULT_CONFIG
 
 def play_windows_sound_and_toast(title, body, sound_file=None, play_sound=True, show_toast=True):
     powershell_commands = []
-    
-    if play_sound:
-        sf = sound_file or "C:\\Windows\\Media\\Windows Notify System Generic.wav"
-        escaped_sf = sf.replace("'", "''")
-        # PlaySync plays synchronously so process exit does not cut off audio
-        powershell_commands.append(f"(New-Object Media.SoundPlayer '{escaped_sf}').PlaySync()")
     
     if show_toast:
         safe_title = title.replace("'", "''").replace("\n", " ")
@@ -83,14 +96,26 @@ def play_windows_sound_and_toast(title, body, sound_file=None, play_sound=True, 
             "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Prime Agent').Show($toast)"
         )
         powershell_commands.append(toast_script)
-    
+
+    if play_sound:
+        sf = sound_file or "C:\\Windows\\Media\\Windows Notify System Generic.wav"
+        escaped_sf = sf.replace("'", "''")
+        # PlaySync plays synchronously so process does not exit prematurely
+        powershell_commands.append(f"(New-Object Media.SoundPlayer '{escaped_sf}').PlaySync()")
+
     if powershell_commands:
         full_cmd = "; ".join(powershell_commands)
+        ps_bin = get_powershell_executable()
         try:
-            subprocess.Popen(["powershell.exe", "-NoProfile", "-Command", full_cmd],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            pass
+            p = subprocess.Popen([ps_bin, "-NoProfile", "-Command", full_cmd],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            _, err = p.communicate()
+            if p.returncode != 0 and err:
+                print(f"PowerShell notification error (code {p.returncode}): {err.decode('utf-8', errors='ignore')}", file=sys.stderr, flush=True)
+            else:
+                print(f"PowerShell notification executed successfully via {ps_bin}", flush=True)
+        except Exception as e:
+            print(f"Failed to launch PowerShell executable ({ps_bin}): {e}", file=sys.stderr, flush=True)
 
 def send_ntfy(cfg, title, body):
     topic = cfg["phone"]["ntfy"].get("topic", "").strip()
@@ -106,7 +131,8 @@ def send_ntfy(cfg, title, body):
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
             return response.status == 200
-    except Exception:
+    except Exception as e:
+        print(f"ntfy send error: {e}", file=sys.stderr, flush=True)
         return False
 
 def send_telegram(cfg, html_text):
@@ -126,7 +152,8 @@ def send_telegram(cfg, html_text):
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
             return response.status == 200
-    except Exception:
+    except Exception as e:
+        print(f"Telegram send error: {e}", file=sys.stderr, flush=True)
         return False
 
 def extract_session_name(filepath):
@@ -220,7 +247,6 @@ def run_inotify_loop():
     if wd < 0:
         raise OSError("Failed to add inotify watch")
 
-    # Initialize offsets for all existing files so we only react to new writes
     file_offsets = {}
     for p in SESSIONS_DIR.glob("*.jsonl"):
         try:
@@ -228,11 +254,11 @@ def run_inotify_loop():
         except Exception:
             pass
 
-    print(f"Prime Agent Inotify Notifier: watching {SESSIONS_DIR} ({len(file_offsets)} sessions initialized)", flush=True)
+    ps_exec = get_powershell_executable()
+    print(f"Prime Agent Inotify Notifier: watching {SESSIONS_DIR} ({len(file_offsets)} sessions initialized, powershell: {ps_exec})", flush=True)
 
     while True:
         try:
-            # Block until kernel reports an event (zero CPU / no polling)
             r, _, _ = select.select([fd], [], [])
             if not r:
                 continue
@@ -284,8 +310,6 @@ def run_inotify_loop():
                             msg = entry.get("message", {})
                             if msg.get("role") == "assistant":
                                 stop_reason = msg.get("stopReason")
-                                # When calling a tool: stopReason == 'toolUse'.
-                                # When response finishes: stopReason == 'stop' (or != 'toolUse').
                                 if stop_reason and stop_reason != "toolUse":
                                     print(f"[{filename}] Assistant finished turn (stopReason: {stop_reason})", flush=True)
                                     notify_turn_done(filepath, msg)
@@ -293,7 +317,7 @@ def run_inotify_loop():
                         pass
 
         except Exception as e:
-            print(f"Inotify loop error: {e}", file=sys.stderr)
+            print(f"Inotify loop error: {e}", file=sys.stderr, flush=True)
             time.sleep(1)
 
 def main():

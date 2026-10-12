@@ -126,6 +126,14 @@ static void parse_host_port(const char *baseUrl, char *host_out, size_t host_len
     }
 }
 
+static int is_reference_gpt_model(const char *id) {
+    if (!id || !id[0]) return 0;
+    if (strncasecmp(id, "gpt-", 4) != 0 && strcasestr(id, "gpt") == NULL) return 0;
+    if (strcasestr(id, "oss") != NULL) return 0;
+    if (strcasestr(id, "image") != NULL) return 0;
+    return 1;
+}
+
 static int gemini_model_precedes(const char *candidate_id, const char *current_id) {
     int candidate_text_flash = strcasestr(candidate_id, "flash") != NULL &&
         strcasestr(candidate_id, "image") == NULL;
@@ -352,12 +360,20 @@ static void sync_models_if_needed(void) {
     cJSON *item = NULL;
     char best_model_id[256] = "";
     int best_priority = 2147483647;
+    int gpt_context_window = 0;
+    int best_gpt_priority = 2147483647;
+    int fallback_gpt_context_window = 0;
+    int best_fallback_gpt_priority = 2147483647;
+    int best_any_context_window = 0;
+    int best_any_cw_priority = 2147483647;
+    int best_any_max_tokens = 0;
+    int best_any_mt_priority = 2147483647;
 
     cJSON_ArrayForEach(item, models_arr) {
         const char *id = NULL;
         const char *name = NULL;
-        int context_window = 272000;
-        int max_tokens = 128000;
+        int context_window = 0;
+        int max_tokens = 0;
         cJSON *input_arr = NULL;
 
         cJSON *vis_obj = cJSON_GetObjectItemCaseSensitive(item, "visibility");
@@ -392,6 +408,21 @@ static void sync_models_if_needed(void) {
         if (!cw_obj) cw_obj = cJSON_GetObjectItemCaseSensitive(item, "contextWindow");
         if (cw_obj && cJSON_IsNumber(cw_obj) && cw_obj->valueint > 0) {
             context_window = cw_obj->valueint;
+            if (prio < best_any_cw_priority || best_any_context_window <= 0) {
+                best_any_cw_priority = prio;
+                best_any_context_window = context_window;
+            }
+            if (is_reference_gpt_model(id)) {
+                if (prio < best_gpt_priority || gpt_context_window <= 0) {
+                    best_gpt_priority = prio;
+                    gpt_context_window = context_window;
+                }
+            } else if (strncasecmp(id, "gpt-", 4) == 0 || strcasestr(id, "gpt") != NULL) {
+                if (prio < best_fallback_gpt_priority || fallback_gpt_context_window <= 0) {
+                    best_fallback_gpt_priority = prio;
+                    fallback_gpt_context_window = context_window;
+                }
+            }
         }
 
         cJSON *mt_obj = cJSON_GetObjectItemCaseSensitive(item, "max_tokens");
@@ -400,6 +431,10 @@ static void sync_models_if_needed(void) {
         if (!mt_obj) mt_obj = cJSON_GetObjectItemCaseSensitive(item, "maxTokens");
         if (mt_obj && cJSON_IsNumber(mt_obj) && mt_obj->valueint > 0) {
             max_tokens = mt_obj->valueint;
+            if (prio < best_any_mt_priority || best_any_max_tokens <= 0) {
+                best_any_mt_priority = prio;
+                best_any_max_tokens = max_tokens;
+            }
         }
 
         input_arr = cJSON_GetObjectItemCaseSensitive(item, "input_modalities");
@@ -539,7 +574,45 @@ static void sync_models_if_needed(void) {
 
     cJSON *prov = cJSON_GetObjectItemCaseSensitive(providers, providerId);
     if (prov) {
+        if (gpt_context_window <= 0) {
+            cJSON *prev_models = cJSON_GetObjectItemCaseSensitive(prov, "models");
+            if (prev_models && cJSON_IsArray(prev_models)) {
+                cJSON *pm = NULL;
+                cJSON_ArrayForEach(pm, prev_models) {
+                    cJSON *pm_id = cJSON_GetObjectItemCaseSensitive(pm, "id");
+                    cJSON *pm_cw = cJSON_GetObjectItemCaseSensitive(pm, "contextWindow");
+                    if (pm_id && cJSON_IsString(pm_id) && is_reference_gpt_model(pm_id->valuestring) &&
+                        pm_cw && cJSON_IsNumber(pm_cw) && pm_cw->valueint > 0) {
+                        gpt_context_window = pm_cw->valueint;
+                        break;
+                    }
+                }
+            }
+        }
         cJSON_DeleteItemFromObject(providers, providerId);
+    }
+
+    int effective_gpt_cw = (gpt_context_window > 0) ? gpt_context_window : fallback_gpt_context_window;
+    int fallback_cw = (effective_gpt_cw > 0) ? effective_gpt_cw : best_any_context_window;
+    cJSON *norm_item = NULL;
+    cJSON_ArrayForEach(norm_item, prime_models) {
+        cJSON *norm_id = cJSON_GetObjectItemCaseSensitive(norm_item, "id");
+        cJSON *norm_cw = cJSON_GetObjectItemCaseSensitive(norm_item, "contextWindow");
+        cJSON *norm_mt = cJSON_GetObjectItemCaseSensitive(norm_item, "maxTokens");
+        if (norm_cw && cJSON_IsNumber(norm_cw)) {
+            if (norm_cw->valueint <= 0 && fallback_cw > 0) {
+                cJSON_SetNumberValue(norm_cw, fallback_cw);
+            }
+            if (effective_gpt_cw > 0 && norm_id && cJSON_IsString(norm_id) && norm_id->valuestring &&
+                strcasestr(norm_id->valuestring, "gemini") != NULL) {
+                if (norm_cw->valueint <= 0 || norm_cw->valueint > effective_gpt_cw) {
+                    cJSON_SetNumberValue(norm_cw, effective_gpt_cw);
+                }
+            }
+        }
+        if (norm_mt && cJSON_IsNumber(norm_mt) && norm_mt->valueint <= 0 && best_any_max_tokens > 0) {
+            cJSON_SetNumberValue(norm_mt, best_any_max_tokens);
+        }
     }
 
     // Synchronize ~/.prime/agent/settings.json

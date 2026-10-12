@@ -39,6 +39,9 @@ in {
         Restart = "always";
         RestartSec = 3;
         Slice = "prime-workloads.slice";
+        Environment = [
+          "PATH=/run/wrappers/bin:/run/current-system/sw/bin:/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0:/mnt/c/WINDOWS/system32"
+        ];
       };
     };
   };
