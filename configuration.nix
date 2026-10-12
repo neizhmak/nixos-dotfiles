@@ -9,6 +9,7 @@ in {
     ./modules/tailscale.nix
     ./modules/remote-access.nix
     ./modules/prime-settings.nix
+    ./modules/prime-notifier.nix
     ./spec-kit/module.nix
     ./modules/windows-autostart.nix
     ./modules/wsl-stability.nix
