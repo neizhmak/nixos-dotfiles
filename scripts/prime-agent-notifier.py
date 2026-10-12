@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-# Prime Agent Event Notifier
-# Listens to Prime Agent daemon's roster_subscribe push stream and fires sound / phone alerts
-# when any session transitions from 'working' to 'idle'.
+# Prime Agent Inotify Event Notifier
+# Uses Linux kernel inotify (pure event-driven, zero polling, zero CPU when idle)
+# to detect when any Prime Agent chat completes an assistant turn.
 
 import os
 import sys
 import time
 import json
-import asyncio
+import struct
+import select
+import ctypes
 import subprocess
 import urllib.request
 import urllib.parse
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".prime" / "agent" / "notifications.json"
+SESSIONS_DIR = Path.home() / ".prime" / "agent" / "sessions"
 
 DEFAULT_CONFIG = {
     "sound": {
@@ -38,6 +41,10 @@ DEFAULT_CONFIG = {
     "minDurationSeconds": 1
 }
 
+libc = ctypes.CDLL(None)
+IN_MODIFY = 0x00000002
+IN_CREATE = 0x00000100
+
 def load_config():
     if CONFIG_PATH.exists():
         try:
@@ -54,23 +61,14 @@ def load_config():
             pass
     return DEFAULT_CONFIG
 
-def get_daemon_socket_path():
-    uid = os.getuid()
-    sock = Path(f"/tmp/prime-agent-{uid}/daemon.sock")
-    if sock.exists():
-        return str(sock)
-    env_sock = os.environ.get("PRIME_AGENT_DAEMON_SOCKET")
-    if env_sock and Path(env_sock).exists():
-        return env_sock
-    return None
-
 def play_windows_sound_and_toast(title, body, sound_file=None, play_sound=True, show_toast=True):
     powershell_commands = []
     
     if play_sound:
         sf = sound_file or "C:\\Windows\\Media\\Windows Notify System Generic.wav"
         escaped_sf = sf.replace("'", "''")
-        powershell_commands.append(f"(New-Object Media.SoundPlayer '{escaped_sf}').Play()")
+        # PlaySync plays synchronously so process exit does not cut off audio
+        powershell_commands.append(f"(New-Object Media.SoundPlayer '{escaped_sf}').PlaySync()")
     
     if show_toast:
         safe_title = title.replace("'", "''").replace("\n", " ")
@@ -131,82 +129,77 @@ def send_telegram(cfg, html_text):
     except Exception:
         return False
 
-def get_last_assistant_text(session_file):
-    if not session_file or not os.path.exists(session_file):
-        return ""
+def extract_session_name(filepath):
+    session_name = None
+    first_user_msg = None
     try:
-        with open(session_file, "r", encoding="utf-8") as f:
-            lines = [line.strip() for line in f if line.strip()]
-        for line in reversed(lines):
-            entry = json.loads(line)
-            if entry.get("type") == "message" and entry.get("message", {}).get("role") == "assistant":
-                content = entry["message"].get("content", [])
-                texts = []
-                if isinstance(content, list):
-                    for part in content:
-                        if isinstance(part, dict) and part.get("type") == "text":
-                            texts.append(part.get("text", ""))
-                elif isinstance(content, str):
-                    texts.append(content)
-                res = "".join(texts).strip()
-                if res:
-                    return res
+        with open(filepath, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                    if entry.get("type") == "session_info" and entry.get("name"):
+                        session_name = entry.get("name")
+                    elif entry.get("type") == "message" and first_user_msg is None:
+                        msg = entry.get("message", {})
+                        if msg.get("role") == "user":
+                            content = msg.get("content", [])
+                            if isinstance(content, list):
+                                texts = [p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+                                first_user_msg = "".join(texts).strip()
+                            elif isinstance(content, str):
+                                first_user_msg = content.strip()
+                    if session_name and first_user_msg:
+                        break
+                except Exception:
+                    pass
     except Exception:
         pass
-    return ""
+    return session_name or first_user_msg or Path(filepath).stem
 
-def format_duration(seconds):
-    sec = int(round(seconds))
-    if sec < 60:
-        return f"{sec}с"
-    m = sec // 60
-    rem = sec % 60
-    return f"{m}м {rem}с"
-
-def notify_session_done(summary, duration):
+def notify_turn_done(filepath, assistant_msg):
     cfg = load_config()
-    min_dur = cfg.get("minDurationSeconds", 1)
-    if duration < min_dur:
-        return
+    content = assistant_msg.get("content", [])
+    texts = []
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                texts.append(part.get("text", ""))
+    elif isinstance(content, str):
+        texts.append(content)
+    full_text = "".join(texts).strip()
+    preview = (full_text[:250] + "...") if len(full_text) > 250 else full_text
 
-    name = summary.get("sessionName") or summary.get("firstMessage") or summary.get("id") or "Без названия"
-    if len(name) > 60:
-        name = name[:57] + "..."
+    raw_name = extract_session_name(filepath)
+    name = (raw_name[:57] + "...") if len(raw_name) > 60 else raw_name
 
-    session_file = summary.get("sessionFile")
-    dur_str = format_duration(duration)
-    
-    last_text = get_last_assistant_text(session_file)
-    preview = (last_text[:250] + "...") if len(last_text) > 250 else last_text
-    
     # 1. Local Sound and Toast
     sound_cfg = cfg.get("sound", {})
     if sound_cfg.get("enabled", True):
         play_windows_sound_and_toast(
             title=f"Prime Agent [{name}]",
-            body=f"Чат завершил работу ({dur_str})",
+            body="Чат ответил и ожидает ввода",
             sound_file=sound_cfg.get("soundFile"),
             play_sound=sound_cfg.get("systemSound", True),
             show_toast=sound_cfg.get("windowsToast", True)
         )
-    
+
     # 2. Phone notifications
     phone_cfg = cfg.get("phone", {})
     if phone_cfg.get("enabled", False):
         prov = phone_cfg.get("provider", "ntfy")
         
-        # Plain text for ntfy
-        plain_body = f"Чат \"{name}\" завершил работу ({dur_str})"
+        plain_body = f"Чат \"{name}\" завершил ответ!"
         if preview:
             plain_body += f"\n\n{preview}"
         
-        # HTML text for telegram
         safe_name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         safe_preview = preview.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         tg_body = (
-            f"🤖 <b>Prime Agent: Чат завершил работу!</b>\n"
-            f"💬 <b>Чат:</b> <code>{safe_name}</code>\n"
-            f"⏱ <b>Время работы:</b> {dur_str}"
+            f"🤖 <b>Prime Agent: Чат ответил!</b>\n"
+            f"💬 <b>Чат:</b> <code>{safe_name}</code>"
         )
         if safe_preview:
             tg_body += f"\n\n<b>Итог:</b>\n{safe_preview}"
@@ -216,116 +209,105 @@ def notify_session_done(summary, duration):
         if prov in ("telegram", "both"):
             send_telegram(cfg, tg_body)
 
-async def run_event_loop():
-    active_states = {}
+def run_inotify_loop():
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    
+    fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError("Failed to initialize inotify")
+    
+    wd = libc.inotify_add_watch(fd, str(SESSIONS_DIR).encode("utf-8"), IN_MODIFY | IN_CREATE)
+    if wd < 0:
+        raise OSError("Failed to add inotify watch")
+
+    # Initialize offsets for all existing files so we only react to new writes
+    file_offsets = {}
+    for p in SESSIONS_DIR.glob("*.jsonl"):
+        try:
+            file_offsets[p.name] = p.stat().st_size
+        except Exception:
+            pass
+
+    print(f"Prime Agent Inotify Notifier: watching {SESSIONS_DIR} ({len(file_offsets)} sessions initialized)", flush=True)
 
     while True:
-        sock_path = get_daemon_socket_path()
-        if not sock_path:
-            await asyncio.sleep(2)
-            continue
-        
         try:
-            reader, writer = await asyncio.open_unix_connection(sock_path)
-            # Read daemon_hello
-            _ = await reader.readline()
+            # Block until kernel reports an event (zero CPU / no polling)
+            r, _, _ = select.select([fd], [], [])
+            if not r:
+                continue
 
-            # Subscribe to roster events
-            sub_id = f"sub_{int(time.time()*1000)}"
-            cmd = {
-                "type": "command",
-                "id": sub_id,
-                "protocol": {"name": "prime-agent.daemon", "version": 7},
-                "clientId": "daemon-client:event_notifier",
-                "command": {"type": "roster_subscribe", "id": sub_id}
-            }
-            writer.write(json.dumps(cmd).encode("utf-8") + b"\n")
-            await writer.drain()
+            event_data = os.read(fd, 16384)
+            offset = 0
+            modified_files = set()
 
-            init_resp = await reader.readline()
-            init_data = json.loads(init_resp.decode("utf-8"))
-            if init_data.get("success"):
-                roster = init_data.get("data", {}).get("roster", [])
-                now = time.time()
-                for agent in roster:
-                    aid = agent.get("agentId")
-                    summary = agent.get("summary", {})
-                    is_working = (agent.get("status") == "running") or (summary.get("activity") == "working")
-                    active_states[aid] = {
-                        "is_working": is_working,
-                        "start_time": now if is_working else None,
-                        "summary": summary
-                    }
+            while offset + 16 <= len(event_data):
+                wd_val, mask, cookie, name_len = struct.unpack_from("iIII", event_data, offset)
+                offset += 16
+                name_bytes = event_data[offset:offset + name_len]
+                offset += name_len
+                filename = name_bytes.rstrip(b"\x00").decode("utf-8", errors="ignore")
+                if filename.endswith(".jsonl"):
+                    modified_files.add(filename)
 
-            print("Prime Agent Event Notifier: push event stream active", flush=True)
+            for filename in modified_files:
+                filepath = SESSIONS_DIR / filename
+                if not filepath.exists():
+                    continue
 
-            while True:
-                line = await reader.readline()
-                if not line:
-                    break
-                
+                prev_offset = file_offsets.get(filename, 0)
                 try:
-                    event = json.loads(line.decode("utf-8"))
+                    current_size = filepath.stat().st_size
                 except Exception:
                     continue
-                
-                if event.get("type") == "roster_update":
-                    changed_list = event.get("changed", [])
-                    now = time.time()
-                    for item in changed_list:
-                        aid = item.get("agentId")
-                        summary = item.get("summary", {})
-                        status = item.get("status")
-                        activity = summary.get("activity")
-                        
-                        is_working = (status == "running") or (activity == "working")
-                        prev = active_states.get(aid)
 
-                        if prev is None:
-                            active_states[aid] = {
-                                "is_working": is_working,
-                                "start_time": now if is_working else None,
-                                "summary": summary
-                            }
-                        else:
-                            was_working = prev["is_working"]
-                            if was_working and not is_working:
-                                # TRANSITION TO IDLE
-                                start_t = prev.get("start_time") or now
-                                duration = now - start_t
-                                prev["is_working"] = False
-                                prev["start_time"] = None
-                                prev["summary"] = summary
-                                try:
-                                    notify_session_done(summary, duration)
-                                except Exception as e:
-                                    print(f"Notification error: {e}", file=sys.stderr)
-                            elif not was_working and is_working:
-                                prev["is_working"] = True
-                                prev["start_time"] = now
-                                prev["summary"] = summary
-                            else:
-                                prev["summary"] = summary
+                if current_size <= prev_offset:
+                    continue
 
-        except (ConnectionRefusedError, FileNotFoundError, BrokenPipeError, ConnectionResetError):
-            await asyncio.sleep(2)
+                new_lines = []
+                try:
+                    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                        f.seek(prev_offset)
+                        new_text = f.read()
+                        file_offsets[filename] = f.tell()
+                        new_lines = new_text.splitlines()
+                except Exception:
+                    continue
+
+                for line in new_lines:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                        if entry.get("type") == "message":
+                            msg = entry.get("message", {})
+                            if msg.get("role") == "assistant":
+                                stop_reason = msg.get("stopReason")
+                                # When calling a tool: stopReason == 'toolUse'.
+                                # When response finishes: stopReason == 'stop' (or != 'toolUse').
+                                if stop_reason and stop_reason != "toolUse":
+                                    print(f"[{filename}] Assistant finished turn (stopReason: {stop_reason})", flush=True)
+                                    notify_turn_done(filepath, msg)
+                    except Exception as e:
+                        pass
+
         except Exception as e:
-            print(f"Event loop exception: {e}", file=sys.stderr)
-            await asyncio.sleep(2)
+            print(f"Inotify loop error: {e}", file=sys.stderr)
+            time.sleep(1)
 
 def main():
     if "--test" in sys.argv:
         print("Testing Prime Agent notification...")
-        test_summary = {
-            "id": "test-id",
-            "sessionName": "Тестовый чат",
-            "sessionFile": None
+        test_msg = {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Тестовое оповещение: ответ готов!"}]
         }
-        notify_session_done(test_summary, duration=5.0)
+        notify_turn_done(SESSIONS_DIR / "test-session.jsonl", test_msg)
         print("Test complete. Check sound, Windows Toast, and mobile device.")
         return
 
-    asyncio.run(run_event_loop())
+    run_inotify_loop()
 
 if __name__ == "__main__":
     main()
