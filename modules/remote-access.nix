@@ -50,6 +50,6 @@ in {
   };
   systemd.timers.sshd-socket-recover = {
     wantedBy = [ "timers.target" ];
-    timerConfig = { OnBootSec = "30s"; OnUnitInactiveSec = "1min"; AccuracySec = "5s"; };
+    timerConfig = { OnBootSec = "30s"; OnUnitInactiveSec = "15min"; AccuracySec = "1min"; };
   };
 }

@@ -13,19 +13,19 @@ in {
     # All child budgets below share this ceiling; they do not add together.
     systemd.slices.wsl-workloads.sliceConfig = {
       MemoryAccounting = true;
-      MemoryHigh = "max";
       MemoryMax = "5400M";
       MemorySwapMax = "4G";
     };
     systemd.slices.wsl-workloads-servers.sliceConfig = {
+      MemoryAccounting = true;
       MemoryHigh = "1792M";
       MemoryMax = "2G";
       MemorySwapMax = "512M";
     };
     systemd.slices.wsl-workloads-builders.sliceConfig = {
-      MemoryHigh = "2G";
-      MemoryMax = "2560M";
-      MemorySwapMax = "512M";
+      MemoryAccounting = true;
+      MemoryMax = "4G";
+      MemorySwapMax = "2G";
     };
 
     # Current WSL account UID. Preserve the systemd user template/delegation.
@@ -39,7 +39,6 @@ in {
     users.users.${cfg.user}.linger = true;
     systemd.user.slices.prime-workloads.sliceConfig = {
       MemoryAccounting = true;
-      MemoryHigh = "max";
       MemoryMax = "5120M";
       MemorySwapMax = "4G";
     };
@@ -50,20 +49,17 @@ in {
     };
     systemd.services.nix-daemon.serviceConfig = {
       Slice = "wsl-workloads-builders.slice";
-      MemoryHigh = "2G";
-      MemoryMax = "2560M";
-      MemorySwapMax = "512M";
       OOMPolicy = "continue";
     };
     systemd.services.nixos-upgrade.serviceConfig = {
       Slice = "wsl-workloads-builders.slice";
-      MemoryHigh = "2G";
-      MemoryMax = "2560M";
-      MemorySwapMax = "512M";
       OOMPolicy = "continue";
     };
-    nix.settings.max-jobs = 1;
-    nix.settings.cores = 2;
+
+    # Allow Nix to utilize all available CPU cores when needed without throttling,
+    # relying on nix-daemon's default low priority (Nice=19) to prevent interactive starvation.
+    nix.settings.max-jobs = lib.mkDefault "auto";
+    nix.settings.cores = lib.mkDefault 0;
 
     # WSL owns the DNS tunneling resolver; Linux resolvconf must not replace it.
     networking.resolvconf.enable = lib.mkForce false;

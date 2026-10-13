@@ -35,7 +35,7 @@ in {
   };
   systemd.timers.tailscale-funnel = {
     wantedBy = [ "timers.target" ];
-    timerConfig = { OnBootSec = "20s"; OnUnitInactiveSec = "1min"; AccuracySec = "5s"; Unit = "tailscale-funnel.service"; };
+    timerConfig = { OnBootSec = "20s"; OnUnitInactiveSec = "15min"; AccuracySec = "1min"; Unit = "tailscale-funnel.service"; };
   };
   systemd.services.tailscale-enroll = {
     description = "Reuse an existing Tailscale node, or enroll a new one from a private auth key";
@@ -51,6 +51,6 @@ in {
   };
   systemd.timers.tailscale-enroll = {
     wantedBy = [ "timers.target" ];
-    timerConfig = { OnBootSec = "15s"; OnUnitInactiveSec = "1min"; AccuracySec = "5s"; Unit = "tailscale-enroll.service"; };
+    timerConfig = { OnBootSec = "15s"; OnUnitInactiveSec = "15min"; AccuracySec = "1min"; Unit = "tailscale-enroll.service"; };
   };
 }

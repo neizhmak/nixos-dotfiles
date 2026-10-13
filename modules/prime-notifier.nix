@@ -34,6 +34,7 @@ in {
       description = "Prime Agent Notification Service (Sound & Phone alerts)";
       wantedBy = [ "default.target" ];
       after = [ "default.target" ];
+      unitConfig.ConditionUser = cfg.user;
       serviceConfig = {
         ExecStart = "${primeAgentNotifier}/bin/prime-agent-notifier";
         Restart = "always";
