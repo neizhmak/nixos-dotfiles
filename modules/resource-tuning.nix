@@ -54,31 +54,72 @@
     "vm.dirty_ratio" = 10;
 
     # With fast in-RAM zram swap, swapping cold pages frees up physical uncompressed RAM
-    "vm.swappiness" = 80;
+    "vm.swappiness" = 100;
+
+    # Critical for zram: disable multi-page clustering (designed for HDDs)
+    # Allows 1-page random access, saving CPU on compression and keeping swap granular.
+    "vm.page-cluster" = 0;
+
+    # Reduce proactive compaction CPU wakeups from default 20 to 10
+    "vm.compaction_proactiveness" = 10;
 
     # Prevent latency spikes and aggressive kswapd wakeups
     "vm.watermark_boost_factor" = 0;
     "vm.watermark_scale_factor" = 125;
   };
 
-  # 3. Systemd journald resource bounding: prevent log file and memory buffer bloat
+  # 3. Memory allocator fragmentation control (glibc)
+  # Limits glibc arena creation from 96 (8 * 12 cores) down to 2,
+  # drastically reducing heap fragmentation in multi-threaded processes (Python, Node, etc.)
+  # and eagerly returning freed memory to the OS.
+  environment.variables = {
+    MALLOC_ARENA_MAX = "2";
+    MALLOC_TRIM_THRESHOLD_ = "131072";
+  };
+
+  # 4. Proactive memory reclaim service & timer (cgroup v2)
+  # Every 30 minutes, smoothly reclaims cold inactive pages into zram and drops stale page caches.
+  systemd.services.wsl-memory-trim = {
+    description = "Proactively reclaim cold memory to zram";
+    serviceConfig = {
+      Type = "oneshot";
+      ExecStart = pkgs.writeShellScript "wsl-memory-trim" ''
+        for slice in /sys/fs/cgroup/wsl.slice/wsl-workloads.slice /sys/fs/cgroup/user.slice; do
+          if [ -w "$slice/memory.reclaim" ]; then
+            echo 250M > "$slice/memory.reclaim" 2>/dev/null || true
+          fi
+        done
+      '';
+    };
+  };
+  systemd.timers.wsl-memory-trim = {
+    description = "Periodic proactive memory reclamation timer";
+    wantedBy = [ "timers.target" ];
+    timerConfig = {
+      OnBootSec = "10min";
+      OnUnitInactiveSec = "30min";
+      AccuracySec = "2min";
+      Unit = "wsl-memory-trim.service";
+    };
+  };
+
+  # 5. Systemd journald resource bounding: prevent log file and memory buffer bloat
   services.journald.extraConfig = ''
     SystemMaxUse=100M
     RuntimeMaxUse=32M
     MaxRetentionSec=1month
   '';
 
-  # 4. Storage reclamation: periodic ext4 TRIM to discard freed blocks from virtual disk.
-  # WSL ext4 supports FITRIM, but systemd fstrim unit defaults to ConditionVirtualization=!container.
+  # 6. Storage reclamation: periodic ext4 TRIM to discard freed blocks from virtual disk.
   services.fstrim.enable = true;
   systemd.services.fstrim.unitConfig.ConditionVirtualization = "";
   systemd.timers.fstrim.unitConfig.ConditionVirtualization = "";
 
-  # 5. Disable unused background logrotate and coredump storage
+  # 7. Disable unused background logrotate and coredump storage
   services.logrotate.enable = false;
   systemd.coredump.enable = false;
 
-  # 6. Disable unneeded documentation generation to save disk space and build time
+  # 8. Disable unneeded documentation generation to save disk space and build time
   documentation = {
     enable = false;
     doc.enable = false;
@@ -89,7 +130,7 @@
   # Disable unneeded sound theme
   xdg.sounds.enable = false;
 
-  # 7. Nix store auto-deduplication and automatic garbage collection
+  # 9. Nix store auto-deduplication and automatic garbage collection
   nix = {
     settings = {
       auto-optimise-store = true;

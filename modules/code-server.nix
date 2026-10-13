@@ -22,6 +22,9 @@ in {
     disableTelemetry = true;
     disableUpdateCheck = true;
   };
+  systemd.services.code-server.environment = {
+    NODE_OPTIONS = "--max-old-space-size=512";
+  };
   systemd.services.code-server.preStart = ''
     ${python}/bin/python3 ${credentials} --config ${lib.escapeShellArg cfg.codeConfigFile} --key-file ${lib.escapeShellArg cfg.tailscaleAuthKeyFile} --port ${toString cfg.codePort} ensure-code
   '';
