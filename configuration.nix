@@ -14,6 +14,7 @@ in {
     ./modules/windows-autostart.nix
     ./modules/wsl-stability.nix
     ./modules/resource-tuning.nix
+    ./modules/codex-plan.nix
     ./prime-agent.nix
   ]
   ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
