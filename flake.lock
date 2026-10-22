@@ -56,7 +56,7 @@
     "prime-agent-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-Vo+fNv5aj9REBP25G3KCq78klZomh7OzPyoz9hcjH6Y=",
+        "narHash": "sha256-Y615nUS4QlH0BIZAQXeh8SCOb7bmxzQCB5QN2K71oYY=",
         "type": "file",
         "url": "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json"
       },
