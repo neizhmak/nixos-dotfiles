@@ -3,25 +3,6 @@ let
   cfg = config.portable;
 
   cliproxyProviderData = builtins.fromJSON (builtins.readFile ../cliproxyapi-provider.json);
-  cliproxyLock = builtins.fromJSON (builtins.readFile ../prime-agent-npm/package-lock.json);
-  cliproxyPeerPiAiVersion = cliproxyLock.packages."node_modules/@earendil-works/pi-ai".version;
-  cliproxyPeerCodingAgentVersion = cliproxyLock.packages."node_modules/@earendil-works/pi-coding-agent".version;
-
-  cliproxyPeerTree = pkgs.buildNpmPackage {
-    pname = "pi-cliproxyapi-peer-tree";
-    version = cliproxyLock.version;
-    src = ../prime-agent-npm;
-    npmDepsHash = "sha256-UJP3sUv/mzG6gfUzIWFvim+r07DOGx8YJqm60ELKxO4=";
-    npmDepsFetcherVersion = 2;
-    dontNpmBuild = true;
-    installPhase = ''
-      runHook preInstall
-      mkdir -p "$out/lib/node_modules"
-      cp -a node_modules/. "$out/lib/node_modules/"
-      runHook postInstall
-    '';
-    meta.platforms = lib.platforms.linux;
-  };
 
   cliproxyProvider = pkgs.stdenvNoCC.mkDerivation {
     pname = "pi-cliproxyapi-provider";
@@ -35,27 +16,9 @@ let
     dontBuild = true;
     installPhase = ''
       set -e
-      srcRoot="${cliproxyPeerTree}/lib/node_modules"
-      destRoot="$out/lib/node_modules"
+      destRoot="$out/lib/node_modules/@router-for-me/pi-cliproxyapi-provider"
       mkdir -p "$destRoot"
-      for entry in "$srcRoot"/* "$srcRoot"/.[!.]*; do
-        [ -e "$entry" ] || continue
-        name="$(basename "$entry")"
-        if [ "$name" = "@router-for-me" ]; then
-          mkdir -p "$destRoot/@router-for-me"
-          for scoped in "$entry"/*; do
-            [ -e "$scoped" ] || continue
-            packageName="$(basename "$scoped")"
-            if [ "$packageName" != "pi-cliproxyapi-provider" ]; then
-              ln -s "$scoped" "$destRoot/@router-for-me/$packageName"
-            fi
-          done
-        else
-          ln -s "$entry" "$destRoot/$name"
-        fi
-      done
-      mkdir -p "$destRoot/@router-for-me/pi-cliproxyapi-provider"
-      tar -xzf "$src" --strip-components=1 -C "$destRoot/@router-for-me/pi-cliproxyapi-provider"
+      tar -xzf "$src" --strip-components=1 -C "$destRoot"
     '';
     meta.platforms = lib.platforms.linux;
   };
@@ -150,13 +113,16 @@ EOF
       fi
     fi
 
-    exec ${pkgs.nodejs}/bin/node "${cliproxyPeerTree}/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"
+    exec "${pkgs.pi-coding-agent}/bin/pi" "$@"
   '';
 in {
   environment.systemPackages = [
     piCli
+    pkgs.pi-coding-agent
     piOptchat
     cliproxyProvider
+    pkgs.ripgrep
+    pkgs.fd
   ];
 
   system.activationScripts.piInitialSettings = {

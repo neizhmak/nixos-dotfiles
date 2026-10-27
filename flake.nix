@@ -2,7 +2,7 @@
   description = "Portable NixOS-WSL services: pure Nix autonomous updates";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     nixos-wsl = {
       url = "github:nix-community/NixOS-WSL";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -10,6 +10,9 @@
     prime-agent-latest-json = {
       url = "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json";
       flake = false;
+    };
+    nixpkgs-stable = {
+      url = "github:NixOS/nixpkgs/nixos-26.05";
     };
   };
 

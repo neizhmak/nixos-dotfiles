@@ -104,11 +104,11 @@
   };
 
   # 5. Systemd journald resource bounding: prevent log file and memory buffer bloat
-  services.journald.extraConfig = ''
-    SystemMaxUse=100M
-    RuntimeMaxUse=32M
-    MaxRetentionSec=1month
-  '';
+  services.journald.settings.Journal = {
+    SystemMaxUse = "100M";
+    RuntimeMaxUse = "32M";
+    MaxRetentionSec = "1month";
+  };
 
   # 6. Storage reclamation: periodic ext4 TRIM to discard freed blocks from virtual disk.
   services.fstrim.enable = true;

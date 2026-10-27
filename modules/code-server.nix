@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, inputs ? null, ... }:
 let
   cfg = config.portable;
   python = pkgs.python3.withPackages (p: [
@@ -12,6 +12,8 @@ in {
   environment.systemPackages = [ secretsCLI ];
   services.code-server = {
     enable = true;
+    package = lib.mkIf (inputs != null && inputs ? nixpkgs-stable)
+      inputs.nixpkgs-stable.legacyPackages.${pkgs.stdenv.hostPlatform.system}.code-server;
     user = cfg.user;
     group = "users";
     host = "127.0.0.1";
