@@ -16,6 +16,7 @@ in {
     ./modules/resource-tuning.nix
     ./modules/codex-plan.nix
     ./prime-agent.nix
+    ./modules/pi.nix
   ]
   ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
   ++ lib.optional (builtins.pathExists ./hardware-configuration.nix) ./hardware-configuration.nix;
@@ -64,5 +65,6 @@ in {
     defaultUser = cfg.user;
     wslConf.network.generateResolvConf = true;
   };
+  environment.systemPackages = [ pkgs.go ];
   networking.firewall.enable = lib.mkIf (cfg.platform == "wsl") false;
 }
