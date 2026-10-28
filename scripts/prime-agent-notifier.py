@@ -17,6 +17,12 @@ import urllib.request
 import urllib.parse
 from pathlib import Path
 
+if "SSL_CERT_FILE" not in os.environ:
+    for ca_path in ("/etc/ssl/certs/ca-bundle.crt", "/etc/ssl/certs/ca-certificates.crt"):
+        if os.path.exists(ca_path):
+            os.environ["SSL_CERT_FILE"] = ca_path
+            break
+
 CONFIG_PATHS = [
     Path.home() / ".pi" / "agent" / "notifications.json",
     Path.home() / ".prime" / "agent" / "notifications.json",
@@ -165,9 +171,13 @@ def send_ntfy(cfg, title, body):
     req.add_header("Tags", "robot,white_check_mark")
     try:
         with urllib.request.urlopen(req, timeout=5) as response:
-            return response.status == 200
+            if response.status == 200:
+                print(f"[ntfy] Notification sent successfully to topic {topic}", flush=True)
+                return True
+            print(f"[ntfy] Unexpected response status: {response.status}", file=sys.stderr, flush=True)
+            return False
     except Exception as e:
-        print(f"ntfy send error: {e}", file=sys.stderr, flush=True)
+        print(f"[ntfy] send error: {e}", file=sys.stderr, flush=True)
         return False
 
 def send_telegram(cfg, html_text):

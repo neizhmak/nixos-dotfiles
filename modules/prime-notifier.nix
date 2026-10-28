@@ -48,6 +48,7 @@ in {
           "HTTPS_PROXY=http://127.0.0.1:10809"
           "HTTP_PROXY=http://127.0.0.1:10809"
           "NO_PROXY=localhost,127.0.0.1,::1"
+          "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
         ];
       };
     };
