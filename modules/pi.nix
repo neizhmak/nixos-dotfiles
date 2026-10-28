@@ -268,6 +268,10 @@ OptChat persistent profile configured for CLIProxyAPI.
 ## Shell Execution Timeout
 - Для команд `bash` и `powershell` действует автоматический тайм-аут по умолчанию — 120 секунд.
 - Указывать параметр `timeout` на каждую команду не обязательно; передавайте его только для заведомо долгих операций (> 120 с).
+
+## Tool Creation & Self-Evolution
+- Для сложных, рутинных или многошаговых задач создавай собственные CLI-скрипты и утилиты (Python, xonsh, bash) в проекте (`scripts/`) или `~/.local/bin/`, вместо громоздких цепочек ручных команд.
+- Проверенные и переиспользуемые инструменты сохраняй и фиксируй в `AGENTS.md`, превращая их в постоянный рабочий инструментарий.
 EOF
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$optchat_default_dir/AGENTS.md"
         ${pkgs.coreutils}/bin/chmod 0644 "$optchat_default_dir/AGENTS.md"
