@@ -45,6 +45,7 @@ let
 
   proxyTemplate = ../cliproxyapi-template.json;
   modelsSeed = ../prime-agent-models.json;
+  appendBriefExt = ../prime-agent-extensions/append-brief.ts;
 
   piCli = pkgs.writeShellScriptBin "pi" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -66,6 +67,9 @@ let
     fi
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-optchat" ]; then
       ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
+    fi
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/append-brief.ts" ]; then
+      ln -sfn "${appendBriefExt}" "$PI_CODING_AGENT_DIR/extensions/append-brief.ts"
     fi
 
     # Seed cliproxyapi.json if missing
@@ -157,6 +161,9 @@ EOF
 
       ${pkgs.coreutils}/bin/ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$agent_dir/extensions/pi-optchat"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-optchat"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${appendBriefExt}" "$agent_dir/extensions/append-brief.ts"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/append-brief.ts"
 
       # Pre-seed OptChat default profile with cliproxyapi settings
       optchat_dir="$home/.optchat"
