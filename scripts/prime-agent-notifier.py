@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# Prime Agent Inotify Event Notifier
+# Prime Agent & Pi Inotify Event Notifier
 # Uses Linux kernel inotify (pure event-driven, zero polling, zero CPU when idle)
-# to detect when any Prime Agent chat completes an assistant turn.
+# to detect when any Prime Agent or Pi/OptChat chat completes an assistant turn.
 
 import os
 import sys
@@ -17,8 +17,15 @@ import urllib.request
 import urllib.parse
 from pathlib import Path
 
-CONFIG_PATH = Path.home() / ".prime" / "agent" / "notifications.json"
-SESSIONS_DIR = Path.home() / ".prime" / "agent" / "sessions"
+CONFIG_PATHS = [
+    Path.home() / ".pi" / "agent" / "notifications.json",
+    Path.home() / ".prime" / "agent" / "notifications.json",
+]
+
+SESSION_ROOTS = [
+    Path.home() / ".prime" / "agent" / "sessions",
+    Path.home() / ".pi" / "agent" / "sessions",
+]
 
 DEFAULT_CONFIG = {
     "sound": {
@@ -29,7 +36,7 @@ DEFAULT_CONFIG = {
     },
     "phone": {
         "enabled": False,
-        "provider": "ntfy",
+        "provider": "telegram",
         "ntfy": {
             "topic": "",
             "server": "https://ntfy.sh",
@@ -45,7 +52,10 @@ DEFAULT_CONFIG = {
 
 libc = ctypes.CDLL(None)
 IN_MODIFY = 0x00000002
+IN_MOVED_TO = 0x00000080
 IN_CREATE = 0x00000100
+IN_ISDIR = 0x40000000
+IN_IGNORED = 0x00008000
 
 def get_powershell_executable():
     which_ps = shutil.which("powershell.exe")
@@ -64,20 +74,46 @@ def get_powershell_executable():
             return str(match)
     return "powershell.exe"
 
-def load_config():
-    if CONFIG_PATH.exists():
+def get_env_fallback():
+    env_file = Path.home() / "prime-tg" / ".env"
+    creds = {}
+    if env_file.exists():
         try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                cfg = dict(DEFAULT_CONFIG)
-                cfg["sound"] = {**DEFAULT_CONFIG["sound"], **data.get("sound", {})}
-                cfg["phone"] = {**DEFAULT_CONFIG["phone"], **data.get("phone", {})}
-                cfg["phone"]["ntfy"] = {**DEFAULT_CONFIG["phone"]["ntfy"], **data.get("phone", {}).get("ntfy", {})}
-                cfg["phone"]["telegram"] = {**DEFAULT_CONFIG["phone"]["telegram"], **data.get("phone", {}).get("telegram", {})}
-                cfg["minDurationSeconds"] = data.get("minDurationSeconds", DEFAULT_CONFIG["minDurationSeconds"])
-                return cfg
-        except Exception as e:
-            print(f"Error loading config {CONFIG_PATH}: {e}", file=sys.stderr)
+            with open(env_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("TELEGRAM_BOT_TOKEN="):
+                        creds["token"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    elif line.startswith("SUPERGROUP_CHAT_ID="):
+                        creds["chat_id"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    elif line.startswith("OWNER_TELEGRAM_USER_ID=") and "chat_id" not in creds:
+                        creds["chat_id"] = line.split("=", 1)[1].strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return creds
+
+def load_config():
+    for p in CONFIG_PATHS:
+        if p.exists():
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    cfg = dict(DEFAULT_CONFIG)
+                    cfg["sound"] = {**DEFAULT_CONFIG["sound"], **data.get("sound", {})}
+                    cfg["phone"] = {**DEFAULT_CONFIG["phone"], **data.get("phone", {})}
+                    cfg["phone"]["ntfy"] = {**DEFAULT_CONFIG["phone"]["ntfy"], **data.get("phone", {}).get("ntfy", {})}
+                    cfg["phone"]["telegram"] = {**DEFAULT_CONFIG["phone"]["telegram"], **data.get("phone", {}).get("telegram", {})}
+                    cfg["minDurationSeconds"] = data.get("minDurationSeconds", DEFAULT_CONFIG["minDurationSeconds"])
+
+                    fb = get_env_fallback()
+                    if not cfg["phone"]["telegram"].get("botToken") and fb.get("token"):
+                        cfg["phone"]["telegram"]["botToken"] = fb["token"]
+                    if not cfg["phone"]["telegram"].get("chatId") and fb.get("chat_id"):
+                        cfg["phone"]["telegram"]["chatId"] = fb["chat_id"]
+
+                    return cfg
+            except Exception as e:
+                print(f"Error loading config {p}: {e}", file=sys.stderr)
     return DEFAULT_CONFIG
 
 def play_windows_sound_and_toast(title, body, sound_file=None, play_sound=True, show_toast=True):
@@ -93,14 +129,13 @@ def play_windows_sound_and_toast(title, body, sound_file=None, play_sound=True, 
             f"$textNodes.Item(0).InnerText = '{safe_title}'; "
             f"$textNodes.Item(1).InnerText = '{safe_body}'; "
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($template); "
-            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Prime Agent').Show($toast)"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OptChat Agent').Show($toast)"
         )
         powershell_commands.append(toast_script)
 
     if play_sound:
         sf = sound_file or "C:\\Windows\\Media\\Windows Notify System Generic.wav"
         escaped_sf = sf.replace("'", "''")
-        # PlaySync plays synchronously so process does not exit prematurely
         powershell_commands.append(f"(New-Object Media.SoundPlayer '{escaped_sf}').PlaySync()")
 
     if powershell_commands:
@@ -137,24 +172,28 @@ def send_ntfy(cfg, title, body):
 
 def send_telegram(cfg, html_text):
     token = cfg["phone"]["telegram"].get("botToken", "").strip()
-    chat_id = cfg["phone"]["telegram"].get("chatId", "").strip()
-    if not token or not chat_id:
+    raw_chat_id = cfg["phone"]["telegram"].get("chatId", "").strip()
+    if not token or not raw_chat_id:
         return False
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": html_text,
-        "parse_mode": "HTML"
-    }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=5) as response:
-            return response.status == 200
-    except Exception as e:
-        print(f"Telegram send error: {e}", file=sys.stderr, flush=True)
-        return False
+    chat_ids = [c.strip() for c in str(raw_chat_id).split(",") if c.strip()]
+    success = False
+    for cid in chat_ids:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        payload = {
+            "chat_id": cid,
+            "text": html_text,
+            "parse_mode": "HTML"
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as response:
+                if response.status == 200:
+                    success = True
+        except Exception as e:
+            print(f"Telegram send error to {cid}: {e}", file=sys.stderr, flush=True)
+    return success
 
 def extract_session_name(filepath):
     session_name = None
@@ -197,7 +236,7 @@ def notify_turn_done(filepath, assistant_msg):
     elif isinstance(content, str):
         texts.append(content)
     full_text = "".join(texts).strip()
-    preview = (full_text[:250] + "...") if len(full_text) > 250 else full_text
+    preview = (full_text[:350] + "...") if len(full_text) > 350 else full_text
 
     raw_name = extract_session_name(filepath)
     name = (raw_name[:57] + "...") if len(raw_name) > 60 else raw_name
@@ -206,7 +245,7 @@ def notify_turn_done(filepath, assistant_msg):
     sound_cfg = cfg.get("sound", {})
     if sound_cfg.get("enabled", True):
         play_windows_sound_and_toast(
-            title=f"Prime Agent [{name}]",
+            title=f"Агент [{name}]",
             body="Чат ответил и ожидает ввода",
             sound_file=sound_cfg.get("soundFile"),
             play_sound=sound_cfg.get("systemSound", True),
@@ -216,7 +255,7 @@ def notify_turn_done(filepath, assistant_msg):
     # 2. Phone notifications
     phone_cfg = cfg.get("phone", {})
     if phone_cfg.get("enabled", False):
-        prov = phone_cfg.get("provider", "ntfy")
+        prov = phone_cfg.get("provider", "telegram")
         
         plain_body = f"Чат \"{name}\" завершил ответ!"
         if preview:
@@ -225,37 +264,50 @@ def notify_turn_done(filepath, assistant_msg):
         safe_name = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         safe_preview = preview.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         tg_body = (
-            f"🤖 <b>Prime Agent: Чат ответил!</b>\n"
+            f"🤖 <b>Ответ готов!</b>\n"
             f"💬 <b>Чат:</b> <code>{safe_name}</code>"
         )
         if safe_preview:
             tg_body += f"\n\n<b>Итог:</b>\n{safe_preview}"
         
         if prov in ("ntfy", "both"):
-            send_ntfy(cfg, f"Prime Agent: {name}", plain_body)
+            send_ntfy(cfg, f"Агент: {name}", plain_body)
         if prov in ("telegram", "both"):
             send_telegram(cfg, tg_body)
 
 def run_inotify_loop():
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
-    
     fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
     if fd < 0:
         raise OSError("Failed to initialize inotify")
-    
-    wd = libc.inotify_add_watch(fd, str(SESSIONS_DIR).encode("utf-8"), IN_MODIFY | IN_CREATE)
-    if wd < 0:
-        raise OSError("Failed to add inotify watch")
 
+    wd_to_dir = {}
     file_offsets = {}
-    for p in SESSIONS_DIR.glob("*.jsonl"):
+
+    def watch_directory(d: Path):
         try:
-            file_offsets[p.name] = p.stat().st_size
-        except Exception:
-            pass
+            d.mkdir(parents=True, exist_ok=True)
+            wd = libc.inotify_add_watch(fd, str(d).encode("utf-8"), IN_MODIFY | IN_CREATE | IN_MOVED_TO)
+            if wd >= 0:
+                wd_to_dir[wd] = d
+                for p in d.glob("*.jsonl"):
+                    try:
+                        file_offsets[str(p)] = p.stat().st_size
+                    except Exception:
+                        pass
+                return wd
+        except Exception as e:
+            print(f"Error watching {d}: {e}", file=sys.stderr, flush=True)
+        return -1
+
+    for root in SESSION_ROOTS:
+        watch_directory(root)
+        if root.exists():
+            for sub in root.iterdir():
+                if sub.is_dir():
+                    watch_directory(sub)
 
     ps_exec = get_powershell_executable()
-    print(f"Prime Agent Inotify Notifier: watching {SESSIONS_DIR} ({len(file_offsets)} sessions initialized, powershell: {ps_exec})", flush=True)
+    print(f"Agent Inotify Notifier: watching {len(wd_to_dir)} directories ({len(file_offsets)} sessions initialized, powershell: {ps_exec})", flush=True)
 
     while True:
         try:
@@ -273,15 +325,31 @@ def run_inotify_loop():
                 name_bytes = event_data[offset:offset + name_len]
                 offset += name_len
                 filename = name_bytes.rstrip(b"\x00").decode("utf-8", errors="ignore")
-                if filename.endswith(".jsonl"):
-                    modified_files.add(filename)
 
-            for filename in modified_files:
-                filepath = SESSIONS_DIR / filename
+                dir_path = wd_to_dir.get(wd_val)
+                if not dir_path:
+                    continue
+
+                if mask & IN_IGNORED:
+                    wd_to_dir.pop(wd_val, None)
+                    continue
+
+                full_path = dir_path / filename
+
+                if (mask & IN_ISDIR) and (mask & (IN_CREATE | IN_MOVED_TO)):
+                    if full_path.is_dir():
+                        watch_directory(full_path)
+                    continue
+
+                if filename.endswith(".jsonl"):
+                    modified_files.add(full_path)
+
+            for filepath in modified_files:
                 if not filepath.exists():
                     continue
 
-                prev_offset = file_offsets.get(filename, 0)
+                path_str = str(filepath)
+                prev_offset = file_offsets.get(path_str, 0)
                 try:
                     current_size = filepath.stat().st_size
                 except Exception:
@@ -295,7 +363,7 @@ def run_inotify_loop():
                     with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
                         f.seek(prev_offset)
                         new_text = f.read()
-                        file_offsets[filename] = f.tell()
+                        file_offsets[path_str] = f.tell()
                         new_lines = new_text.splitlines()
                 except Exception:
                     continue
@@ -310,8 +378,8 @@ def run_inotify_loop():
                             msg = entry.get("message", {})
                             if msg.get("role") == "assistant":
                                 stop_reason = msg.get("stopReason")
-                                if stop_reason and stop_reason != "toolUse":
-                                    print(f"[{filename}] Assistant finished turn (stopReason: {stop_reason})", flush=True)
+                                if stop_reason and stop_reason not in ("toolUse", "aborted"):
+                                    print(f"[{filepath.name}] Assistant finished turn (stopReason: {stop_reason})", flush=True)
                                     notify_turn_done(filepath, msg)
                     except Exception as e:
                         pass
@@ -322,12 +390,12 @@ def run_inotify_loop():
 
 def main():
     if "--test" in sys.argv:
-        print("Testing Prime Agent notification...")
+        print("Testing Agent notification...")
         test_msg = {
             "role": "assistant",
             "content": [{"type": "text", "text": "Тестовое оповещение: ответ готов!"}]
         }
-        notify_turn_done(SESSIONS_DIR / "test-session.jsonl", test_msg)
+        notify_turn_done(Path.home() / ".pi" / "agent" / "sessions" / "test.jsonl", test_msg)
         print("Test complete. Check sound, Windows Toast, and mobile device.")
         return
 

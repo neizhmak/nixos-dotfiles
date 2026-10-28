@@ -26,12 +26,15 @@ in {
           ${pkgs.coreutils}/bin/install -d -m 0700 -o ${lib.escapeShellArg cfg.user} -g users "$home/.prime/agent"
           ${pkgs.coreutils}/bin/install -m 0600 -o ${lib.escapeShellArg cfg.user} -g users ${template} "$home/.prime/agent/notifications.json"
         fi
+        if [ -d "$home/.pi/agent" ] && [ ! -e "$home/.pi/agent/notifications.json" ]; then
+          ln -sf "$home/.prime/agent/notifications.json" "$home/.pi/agent/notifications.json"
+        fi
       '';
     };
 
     # Declarative user systemd service
     systemd.user.services.prime-agent-notifier = {
-      description = "Prime Agent Notification Service (Sound & Phone alerts)";
+      description = "Prime Agent & Pi Notification Service (Sound & Phone alerts)";
       wantedBy = [ "default.target" ];
       after = [ "default.target" ];
       unitConfig.ConditionUser = cfg.user;
@@ -42,6 +45,9 @@ in {
         Slice = "prime-workloads.slice";
         Environment = [
           "PATH=/run/wrappers/bin:/run/current-system/sw/bin:/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0:/mnt/c/WINDOWS/system32"
+          "HTTPS_PROXY=http://127.0.0.1:10809"
+          "HTTP_PROXY=http://127.0.0.1:10809"
+          "NO_PROXY=localhost,127.0.0.1,::1"
         ];
       };
     };
