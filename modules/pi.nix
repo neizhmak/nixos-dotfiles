@@ -56,6 +56,14 @@ let
     export http_proxy="$HTTP_PROXY"
     export no_proxy="$NO_PROXY"
 
+    # Resolve EXA_API_KEY from ~/.prime/agent/auth.json if not already in environment
+    if [ -z "''${EXA_API_KEY:-}" ] && [ -f "$HOME/.prime/agent/auth.json" ]; then
+      EXA_API_KEY="$(${pkgs.jq}/bin/jq -r '.exa.key // empty' "$HOME/.prime/agent/auth.json" 2>/dev/null || true)"
+      if [ -n "$EXA_API_KEY" ]; then
+        export EXA_API_KEY
+      fi
+    fi
+
     # Ensure $PI_CODING_AGENT_DIR directory structure and extensions
     if [ ! -d "$PI_CODING_AGENT_DIR/extensions" ]; then
       mkdir -p "$PI_CODING_AGENT_DIR/extensions"
@@ -95,6 +103,34 @@ EOF
       chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
     fi
 
+    # Seed or update mcp.json with official Exa MCP server
+    if [ ! -e "$PI_CODING_AGENT_DIR/mcp.json" ]; then
+      cat << 'EOF' > "$PI_CODING_AGENT_DIR/mcp.json"
+{
+  "mcpServers": {
+    "exa": {
+      "url": "https://mcp.exa.ai/mcp",
+      "headers": {
+        "x-api-key": "''${EXA_API_KEY}"
+      },
+      "exposure": "direct"
+    }
+  }
+}
+EOF
+      chmod 0600 "$PI_CODING_AGENT_DIR/mcp.json"
+    else
+      if ! ${pkgs.jq}/bin/jq -e '.mcpServers.exa' "$PI_CODING_AGENT_DIR/mcp.json" >/dev/null 2>&1; then
+        tmp_mcp=$(mktemp)
+        if ${pkgs.jq}/bin/jq '.mcpServers.exa = {"url":"https://mcp.exa.ai/mcp","headers":{"x-api-key":"''${EXA_API_KEY}"},"exposure":"direct"}' "$PI_CODING_AGENT_DIR/mcp.json" > "$tmp_mcp" 2>/dev/null; then
+          mv "$tmp_mcp" "$PI_CODING_AGENT_DIR/mcp.json"
+          chmod 0600 "$PI_CODING_AGENT_DIR/mcp.json"
+        else
+          rm -f "$tmp_mcp"
+        fi
+      fi
+    fi
+
     # WSL resource slice management
     if [ "${config.portable.platform}" = "wsl" ] && [ -z "''${NIX_BUILD_TOP:-}" ]; then
       case "''${1:-}" in
@@ -127,6 +163,7 @@ in {
     cliproxyProvider
     pkgs.ripgrep
     pkgs.fd
+    pkgs.jq
   ];
 
   system.activationScripts.piInitialSettings = {
@@ -164,6 +201,36 @@ EOF
 
       ${pkgs.coreutils}/bin/ln -sfn "${appendBriefExt}" "$agent_dir/extensions/append-brief.ts"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/append-brief.ts"
+
+      # Configure Exa MCP server in mcp.json
+      if [ ! -e "$agent_dir/mcp.json" ]; then
+        ${pkgs.coreutils}/bin/cat << 'EOF' > "$agent_dir/mcp.json"
+{
+  "mcpServers": {
+    "exa": {
+      "url": "https://mcp.exa.ai/mcp",
+      "headers": {
+        "x-api-key": "''${EXA_API_KEY}"
+      },
+      "exposure": "direct"
+    }
+  }
+}
+EOF
+        ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/mcp.json"
+        ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/mcp.json"
+      else
+        if ! ${pkgs.jq}/bin/jq -e '.mcpServers.exa' "$agent_dir/mcp.json" >/dev/null 2>&1; then
+          tmp_mcp=$(mktemp)
+          if ${pkgs.jq}/bin/jq '.mcpServers.exa = {"url":"https://mcp.exa.ai/mcp","headers":{"x-api-key":"''${EXA_API_KEY}"},"exposure":"direct"}' "$agent_dir/mcp.json" > "$tmp_mcp" 2>/dev/null; then
+            mv "$tmp_mcp" "$agent_dir/mcp.json"
+            ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/mcp.json"
+            ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/mcp.json"
+          else
+            rm -f "$tmp_mcp"
+          fi
+        fi
+      fi
 
       # Pre-seed OptChat default profile with cliproxyapi settings
       optchat_dir="$home/.optchat"
