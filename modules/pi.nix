@@ -46,6 +46,7 @@ let
   proxyTemplate = ../cliproxyapi-template.json;
   modelsSeed = ../prime-agent-models.json;
   appendBriefExt = ../prime-agent-extensions/append-brief.ts;
+  defaultTimeoutExt = ../prime-agent-extensions/default-timeout.ts;
 
   piCli = pkgs.writeShellScriptBin "pi" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -78,6 +79,9 @@ let
     fi
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/append-brief.ts" ]; then
       ln -sfn "${appendBriefExt}" "$PI_CODING_AGENT_DIR/extensions/append-brief.ts"
+    fi
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/default-timeout.ts" ]; then
+      ln -sfn "${defaultTimeoutExt}" "$PI_CODING_AGENT_DIR/extensions/default-timeout.ts"
     fi
 
     # Seed cliproxyapi.json if missing
@@ -189,6 +193,9 @@ EOF
 
       ${pkgs.coreutils}/bin/ln -sfn "${appendBriefExt}" "$agent_dir/extensions/append-brief.ts"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/append-brief.ts"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${defaultTimeoutExt}" "$agent_dir/extensions/default-timeout.ts"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/default-timeout.ts"
 
       # Configure Exa MCP server in mcp.json
       exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"\''${KEY:-\$EXA_API_KEY}\""
