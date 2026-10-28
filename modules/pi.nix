@@ -34,7 +34,11 @@ let
     nativeBuildInputs = [ pkgs.gnutar ];
     dontBuild = true;
     postPatch = ''
-      substituteInPlace src/profiles.ts         --replace-fail "provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium'" "provider: 'cliproxyapi', model: 'gemini-3.5-flash-lite', thinking: 'low'"         --replace-fail "provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high'" "provider: 'cliproxyapi', model: 'claude-sonnet-4-6', thinking: 'high'"
+      substituteInPlace src/profiles.ts \
+        --replace-fail "provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium'" "provider: 'cliproxyapi', model: 'gemini-3.5-flash-lite', thinking: 'low'" \
+        --replace-fail "provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high'" "provider: 'cliproxyapi', model: 'claude-sonnet-4-6', thinking: 'high'"
+      substituteInPlace src/index.ts \
+        --replace-fail "const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {" "const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => { const autoProfile = listProfiles().includes('default') ? 'default' : undefined; if (ctx.mode !== 'tui') return process.env.PI_OPTCHAT_DEFAULT_PROFILE ?? autoProfile;"
     '';
     installPhase = ''
       mkdir -p "$out/lib/node_modules/pi-optchat"

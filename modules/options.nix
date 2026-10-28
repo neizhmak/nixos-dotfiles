@@ -18,6 +18,21 @@ in {
       enable = mkOption { type = types.bool; default = cfg.platform == "wsl"; };
       reconcileOnSwitch = mkOption { type = types.bool; default = true; };
     };
+    piWeb = {
+      enable = mkOption { type = types.bool; default = true; description = "Enable Pi Web UI service"; };
+      port = mkOption { type = types.port; default = 30141; description = "Pi Web UI port"; };
+      hostname = mkOption { type = types.str; default = "0.0.0.0"; description = "Pi Web UI bind hostname"; };
+      allowedHosts = mkOption {
+        type = types.listOf types.str;
+        default = [ "nixos" "nixos.example.ts.net" "localhost" "127.0.0.1" ];
+        description = "Additional allowed Host header names for Pi Web API requests";
+      };
+      idleTimeoutMs = mkOption {
+        type = types.int;
+        default = 600000;
+        description = "Pi Web session idle timeout in milliseconds (0 disables)";
+      };
+    };
   };
   config.assertions = [
     { assertion = builtins.match "[a-z_][a-z0-9_-]*" cfg.user != null; message = "portable.user must be a Linux login name"; }
