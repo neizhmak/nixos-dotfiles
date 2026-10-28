@@ -104,7 +104,7 @@ EOF
     fi
 
     # Seed or update mcp.json with official Exa MCP server
-    exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"''${KEY:-\$EXA_API_KEY}\""
+    exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"\''${KEY:-\$EXA_API_KEY}\""
     if [ ! -e "$PI_CODING_AGENT_DIR/mcp.json" ]; then
       ${pkgs.jq}/bin/jq -n --arg cmd "$exa_key_cmd" \
         '{ mcpServers: { exa: { url: "https://mcp.exa.ai/mcp", headers: { "x-api-key": $cmd }, exposure: "direct" } } }' > "$PI_CODING_AGENT_DIR/mcp.json"
@@ -191,7 +191,7 @@ EOF
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/append-brief.ts"
 
       # Configure Exa MCP server in mcp.json
-      exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"''${KEY:-\$EXA_API_KEY}\""
+      exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"\''${KEY:-\$EXA_API_KEY}\""
       if [ ! -e "$agent_dir/mcp.json" ]; then
         ${pkgs.jq}/bin/jq -n --arg cmd "$exa_key_cmd" \
           '{ mcpServers: { exa: { url: "https://mcp.exa.ai/mcp", headers: { "x-api-key": $cmd }, exposure: "direct" } } }' > "$agent_dir/mcp.json"
