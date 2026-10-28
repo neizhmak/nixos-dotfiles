@@ -260,6 +260,11 @@ EOF
         ${pkgs.coreutils}/bin/cat << 'EOF' > "$optchat_default_dir/AGENTS.md"
 # Default Profile
 
+## System Environment (WSL)
+- Среда выполнения — NixOS внутри WSL2 на хосте Windows.
+- Диски Windows смонтированы в `/mnt/c/` (и т.д.), а файлы NixOS доступны из Windows через `\\wsl.localhost\\NixOS\...`.
+- Доступны бинарники хоста (`powershell.exe`, `cmd.exe`). Учитывай изоляцию сессий (фоновые процессы запускаются в session 0, интерактивный рабочий стол — session 1).
+
 ## Shell Environment
 - В качестве оболочки для инструмента `bash` настроен `xonsh` (гибрид Python 3 и POSIX shell). Доступен как стандартный shell-синтаксис, так и прямой запуск Python-выражений/однострочников и фильтрация в памяти.
 
