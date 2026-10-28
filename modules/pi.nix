@@ -104,30 +104,18 @@ EOF
     fi
 
     # Seed or update mcp.json with official Exa MCP server
+    exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"''${KEY:-\$EXA_API_KEY}\""
     if [ ! -e "$PI_CODING_AGENT_DIR/mcp.json" ]; then
-      cat << 'EOF' > "$PI_CODING_AGENT_DIR/mcp.json"
-{
-  "mcpServers": {
-    "exa": {
-      "url": "https://mcp.exa.ai/mcp",
-      "headers": {
-        "x-api-key": "''${EXA_API_KEY}"
-      },
-      "exposure": "direct"
-    }
-  }
-}
-EOF
+      ${pkgs.jq}/bin/jq -n --arg cmd "$exa_key_cmd" \
+        '{ mcpServers: { exa: { url: "https://mcp.exa.ai/mcp", headers: { "x-api-key": $cmd }, exposure: "direct" } } }' > "$PI_CODING_AGENT_DIR/mcp.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/mcp.json"
     else
-      if ! ${pkgs.jq}/bin/jq -e '.mcpServers.exa' "$PI_CODING_AGENT_DIR/mcp.json" >/dev/null 2>&1; then
-        tmp_mcp=$(mktemp)
-        if ${pkgs.jq}/bin/jq '.mcpServers.exa = {"url":"https://mcp.exa.ai/mcp","headers":{"x-api-key":"''${EXA_API_KEY}"},"exposure":"direct"}' "$PI_CODING_AGENT_DIR/mcp.json" > "$tmp_mcp" 2>/dev/null; then
-          mv "$tmp_mcp" "$PI_CODING_AGENT_DIR/mcp.json"
-          chmod 0600 "$PI_CODING_AGENT_DIR/mcp.json"
-        else
-          rm -f "$tmp_mcp"
-        fi
+      tmp_mcp=$(mktemp)
+      if ${pkgs.jq}/bin/jq --arg cmd "$exa_key_cmd" '.mcpServers.exa = {"url":"https://mcp.exa.ai/mcp","headers":{"x-api-key":$cmd},"exposure":"direct"}' "$PI_CODING_AGENT_DIR/mcp.json" > "$tmp_mcp" 2>/dev/null; then
+        mv "$tmp_mcp" "$PI_CODING_AGENT_DIR/mcp.json"
+        chmod 0600 "$PI_CODING_AGENT_DIR/mcp.json"
+      else
+        rm -f "$tmp_mcp"
       fi
     fi
 
@@ -203,32 +191,20 @@ EOF
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/append-brief.ts"
 
       # Configure Exa MCP server in mcp.json
+      exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"''${KEY:-\$EXA_API_KEY}\""
       if [ ! -e "$agent_dir/mcp.json" ]; then
-        ${pkgs.coreutils}/bin/cat << 'EOF' > "$agent_dir/mcp.json"
-{
-  "mcpServers": {
-    "exa": {
-      "url": "https://mcp.exa.ai/mcp",
-      "headers": {
-        "x-api-key": "''${EXA_API_KEY}"
-      },
-      "exposure": "direct"
-    }
-  }
-}
-EOF
+        ${pkgs.jq}/bin/jq -n --arg cmd "$exa_key_cmd" \
+          '{ mcpServers: { exa: { url: "https://mcp.exa.ai/mcp", headers: { "x-api-key": $cmd }, exposure: "direct" } } }' > "$agent_dir/mcp.json"
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/mcp.json"
         ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/mcp.json"
       else
-        if ! ${pkgs.jq}/bin/jq -e '.mcpServers.exa' "$agent_dir/mcp.json" >/dev/null 2>&1; then
-          tmp_mcp=$(mktemp)
-          if ${pkgs.jq}/bin/jq '.mcpServers.exa = {"url":"https://mcp.exa.ai/mcp","headers":{"x-api-key":"''${EXA_API_KEY}"},"exposure":"direct"}' "$agent_dir/mcp.json" > "$tmp_mcp" 2>/dev/null; then
-            mv "$tmp_mcp" "$agent_dir/mcp.json"
-            ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/mcp.json"
-            ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/mcp.json"
-          else
-            rm -f "$tmp_mcp"
-          fi
+        tmp_mcp=$(mktemp)
+        if ${pkgs.jq}/bin/jq --arg cmd "$exa_key_cmd" '.mcpServers.exa = {"url":"https://mcp.exa.ai/mcp","headers":{"x-api-key":$cmd},"exposure":"direct"}' "$agent_dir/mcp.json" > "$tmp_mcp" 2>/dev/null; then
+          mv "$tmp_mcp" "$agent_dir/mcp.json"
+          ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/mcp.json"
+          ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/mcp.json"
+        else
+          rm -f "$tmp_mcp"
         fi
       fi
 
