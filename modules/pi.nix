@@ -260,8 +260,6 @@ EOF
         ${pkgs.coreutils}/bin/cat << 'EOF' > "$optchat_default_dir/AGENTS.md"
 # Default Profile
 
-OptChat persistent profile configured for CLIProxyAPI.
-
 ## Shell Environment
 - В качестве оболочки для инструмента `bash` настроен `xonsh` (гибрид Python 3 и POSIX shell). Доступен как стандартный shell-синтаксис, так и прямой запуск Python-выражений/однострочников и фильтрация в памяти.
 
