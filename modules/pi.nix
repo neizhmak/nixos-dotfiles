@@ -279,7 +279,7 @@ OptChat persistent profile configured for CLIProxyAPI.
 
 ## Up-to-Date Knowledge & Fact Verification
 - Никогда не ограничивайся только обучением и встроенной памятью модели (особенно относительно актуальных моделей ИИ, версий ПО, библиотек и современных стандартов).
-- При вопросах об актуальном контексте, новинках и современных версиях активно используй инструменты внешнего поиска (Exa, MCP) и верифицируй факты перед выводами.
+- При вопросах об актуальном контексте, новинках и современных версиях активно используй инструменты внешнего поиска (Exa MCP) и верифицируй факты перед выводами.
 EOF
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$optchat_default_dir/AGENTS.md"
         ${pkgs.coreutils}/bin/chmod 0644 "$optchat_default_dir/AGENTS.md"
