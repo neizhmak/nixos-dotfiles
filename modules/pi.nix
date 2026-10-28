@@ -96,15 +96,20 @@ let
       chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
     fi
 
-    # Seed settings.json if missing
+    # Seed or update settings.json with xonsh shellPath
     if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
-      cat << 'EOF' > "$PI_CODING_AGENT_DIR/settings.json"
-{
-  "defaultProvider": "cliproxyapi",
-  "defaultModel": null
-}
-EOF
+      ${pkgs.jq}/bin/jq -n \
+        --arg shell "${pkgs.xonsh}/bin/xonsh" \
+        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell }' > "$PI_CODING_AGENT_DIR/settings.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
+    else
+      tmp_settings=$(mktemp)
+      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
+        mv "$tmp_settings" "$PI_CODING_AGENT_DIR/settings.json"
+        chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
+      else
+        rm -f "$tmp_settings"
+      fi
     fi
 
     # Seed or update mcp.json with official Exa MCP server
@@ -156,6 +161,7 @@ in {
     pkgs.ripgrep
     pkgs.fd
     pkgs.jq
+    pkgs.xonsh
   ];
 
   system.activationScripts.piInitialSettings = {
@@ -175,14 +181,20 @@ in {
       fi
 
       if [ ! -e "$agent_dir/settings.json" ]; then
-        ${pkgs.coreutils}/bin/cat << 'EOF' > "$agent_dir/settings.json"
-{
-  "defaultProvider": "cliproxyapi",
-  "defaultModel": null
-}
-EOF
+        ${pkgs.jq}/bin/jq -n \
+          --arg shell "${pkgs.xonsh}/bin/xonsh" \
+          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell }' > "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
+      else
+        tmp_settings=$(mktemp)
+        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
+          mv "$tmp_settings" "$agent_dir/settings.json"
+          ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
+          ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
+        else
+          rm -f "$tmp_settings"
+        fi
       fi
 
       ${pkgs.coreutils}/bin/ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$agent_dir/extensions/pi-cliproxyapi-provider"
@@ -249,6 +261,9 @@ EOF
 # Default Profile
 
 OptChat persistent profile configured for CLIProxyAPI.
+
+## Shell Environment
+- В качестве оболочки для инструмента `bash` настроен `xonsh` (гибрид Python 3 и POSIX shell). Доступен как стандартный shell-синтаксис, так и прямой запуск Python-выражений/однострочников и фильтрация в памяти.
 
 ## Shell Execution Timeout
 - Для команд `bash` и `powershell` действует автоматический тайм-аут по умолчанию — 120 секунд.
