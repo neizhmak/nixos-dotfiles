@@ -272,6 +272,10 @@ OptChat persistent profile configured for CLIProxyAPI.
 ## Tool Creation & Self-Evolution
 - Для сложных, рутинных или многошаговых задач создавай собственные CLI-скрипты и утилиты (Python, xonsh, bash) в проекте (`scripts/`) или `~/.local/bin/`, вместо громоздких цепочек ручных команд.
 - Проверенные и переиспользуемые инструменты сохраняй и фиксируй в `AGENTS.md`, превращая их в постоянный рабочий инструментарий.
+
+## Knowledge Base Self-Evolution (AGENTS.md)
+- Самостоятельно дополняй и актуализируй глобальный `AGENTS.md` (`~/.optchat/profiles/default/AGENTS.md`) долговременными правилами: устойчивыми предпочтениями пользователя, архитектурными соглашениями, проверенными процессами и уроками из ошибок.
+- Поддерживай базу знаний лаконичной и чистой: формулируй правила емко, своевременно удаляй устаревшие или противоречивые пункты, обеспечивая непрерывную самоэволюцию для будущих сессий и субагентов.
 EOF
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$optchat_default_dir/AGENTS.md"
         ${pkgs.coreutils}/bin/chmod 0644 "$optchat_default_dir/AGENTS.md"
