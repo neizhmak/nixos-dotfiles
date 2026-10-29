@@ -171,6 +171,7 @@ static void sync_models_if_needed(void) {
     char providerId[128] = "cliproxyapi";
     char providerName[128] = "CLIProxyAPI";
     char apiProtocol[64] = "openai-completions";
+    int clamp_gemini_context = 0;
 
     char *cfg_str = read_file_to_string(cfg_path, 65536);
     if (cfg_str) {
@@ -202,6 +203,10 @@ static void sync_models_if_needed(void) {
             cJSON *ap = cJSON_GetObjectItemCaseSensitive(cfg_json, "api");
             if (ap && cJSON_IsString(ap) && ap->valuestring[0]) {
                 snprintf(apiProtocol, sizeof(apiProtocol), "%s", ap->valuestring);
+            }
+            cJSON *cgc = cJSON_GetObjectItemCaseSensitive(cfg_json, "clampGeminiContext");
+            if (cgc && cJSON_IsTrue(cgc)) {
+                clamp_gemini_context = 1;
             }
             cJSON_Delete(cfg_json);
         }
@@ -603,7 +608,7 @@ static void sync_models_if_needed(void) {
             if (norm_cw->valueint <= 0 && fallback_cw > 0) {
                 cJSON_SetNumberValue(norm_cw, fallback_cw);
             }
-            if (effective_gpt_cw > 0 && norm_id && cJSON_IsString(norm_id) && norm_id->valuestring &&
+            if (clamp_gemini_context && effective_gpt_cw > 0 && norm_id && cJSON_IsString(norm_id) && norm_id->valuestring &&
                 strcasestr(norm_id->valuestring, "gemini") != NULL) {
                 if (norm_cw->valueint <= 0 || norm_cw->valueint > effective_gpt_cw) {
                     cJSON_SetNumberValue(norm_cw, effective_gpt_cw);

@@ -9,51 +9,39 @@ in {
       text = "[Scope]\nOOMPolicy=continue\n";
     };
 
-    # One shared ceiling keeps the guest runtime/network outside workload OOM.
-    # All child budgets below share this ceiling; they do not add together.
-    systemd.slices.wsl-workloads.sliceConfig = {
-      MemoryAccounting = true;
-      MemoryMax = "5400M";
-      MemorySwapMax = "4G";
-    };
-    systemd.slices.wsl-workloads-servers.sliceConfig = {
-      MemoryAccounting = true;
-      MemoryHigh = "1792M";
-      MemoryMax = "2G";
-      MemorySwapMax = "512M";
-    };
-    systemd.slices.wsl-workloads-builders.sliceConfig = {
-      MemoryAccounting = true;
-      MemoryMax = "4G";
-      MemorySwapMax = "2G";
-    };
-
     # Current WSL account UID. Preserve the systemd user template/delegation.
     systemd.services."user@1000" = {
       overrideStrategy = "asDropin";
       serviceConfig = {
-        Slice = "wsl-workloads.slice";
         OOMPolicy = "continue";
       };
     };
     users.users.${cfg.user}.linger = true;
-    systemd.user.slices.prime-workloads.sliceConfig = {
-      MemoryAccounting = true;
-      MemoryMax = "5120M";
-      MemorySwapMax = "4G";
-    };
 
     systemd.services.code-server.serviceConfig = {
-      Slice = "wsl-workloads-servers.slice";
       OOMPolicy = "continue";
     };
     systemd.services.nix-daemon.serviceConfig = {
-      Slice = "wsl-workloads-builders.slice";
       OOMPolicy = "continue";
     };
     systemd.services.nixos-upgrade.serviceConfig = {
-      Slice = "wsl-workloads-builders.slice";
       OOMPolicy = "continue";
+    };
+
+    # Dynamic system-wide early OOM prevention:
+    # Instead of freezing in kernel livelocks via MemoryHigh,
+    # terminate runaway build/compiler hogs when RAM+swap are near exhaustion (<4%),
+    # while protecting system services and interactive shells.
+    services.earlyoom = {
+      enable = true;
+      enableNotifications = false;
+      freeMemThreshold = 4;
+      freeSwapThreshold = 4;
+      extraArgs = [
+        "-g"
+        "--prefer" "(^|/)(rustc|cargo|next-build|node|npm|webpack|esbuild|tsc)$"
+        "--avoid" "(^|/)(systemd|init|login|sshd|tailscaled|pi-web|code-server|bash|zsh|xonsh)$"
+      ];
     };
 
     # Allow Nix to utilize all available CPU cores when needed without throttling,
@@ -65,3 +53,4 @@ in {
     networking.resolvconf.enable = lib.mkForce false;
   };
 }
+

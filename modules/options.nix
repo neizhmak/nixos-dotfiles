@@ -22,6 +22,11 @@ in {
       enable = mkOption { type = types.bool; default = true; description = "Enable Pi Web UI service"; };
       port = mkOption { type = types.port; default = 30141; description = "Pi Web UI port"; };
       hostname = mkOption { type = types.str; default = "0.0.0.0"; description = "Pi Web UI bind hostname"; };
+      packageDir = mkOption {
+        type = types.str;
+        default = "/home/${cfg.user}/workspaces/pi-web";
+        description = "Path to pi-web package or workspace fork";
+      };
       allowedHosts = mkOption {
         type = types.listOf types.str;
         default = [ "nixos" "nixos.example.ts.net" "localhost" "127.0.0.1" ];

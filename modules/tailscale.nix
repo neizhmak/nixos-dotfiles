@@ -12,6 +12,9 @@ in {
     wants = [ "network-online.target" ];
     environment = {
       TS_FORCE_NOISE_443 = "1";
+      HTTPS_PROXY = "http://127.0.0.1:10809";
+      HTTP_PROXY = "http://127.0.0.1:10809";
+      NO_PROXY = "localhost,127.0.0.1,::1,100.*";
     };
     postStart = ''
       ${pkgs.systemd}/bin/udevadm trigger --sysname-match=${config.services.tailscale.interfaceName} || true
@@ -30,7 +33,7 @@ in {
       Restart = "on-failure";
       RestartSec = "30s";
       TimeoutStartSec = 120;
-      ExecStart = "${pkgs.python3}/bin/python3 ${reconcile} --tailscale ${lib.getExe ts} funnel --backend http://127.0.0.1:${toString cfg.codePort} --https-port ${toString cfg.funnelPort}";
+      ExecStart = "${pkgs.python3}/bin/python3 ${reconcile} --tailscale ${lib.getExe ts} funnel --backend http://127.0.0.1:${toString cfg.codePort} --https-port ${toString cfg.funnelPort} --route http://127.0.0.1:30141 10000";
     };
   };
   systemd.timers.tailscale-funnel = {

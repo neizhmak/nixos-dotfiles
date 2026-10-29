@@ -80,7 +80,7 @@ Prime Agent требует статического списка моделей 
    - Пропускаются модели с `visibility == "hide"`.
 4. Извлечение параметров:
    - `id` / `slug`, `display_name` / `name`.
-   - `context_window` (или `max_context_window`, `contextWindow`). Для моделей Gemini (`gemini*`), которым прокси отдаёт полное максимальное окно (`1048576`), верхний порог `contextWindow` динамически ограничивается значением `context_window` наиболее приоритетной модели GPT (`gpt-*`, исключая `oss`/`image`) из ответа EasyCLIProxyAPI — без хардкода чисел или идентификаторов моделей.
+   - `context_window` (или `max_context_window`, `contextWindow`). Модели используют нативное контекстное окно, получаемое от EasyCLIProxyAPI (для Gemini — полное окно `1048576` / 1.0M токенов). Если требуется динамически ограничить окно Gemini до размера контекста основной модели GPT (`gpt-*`, исключая `oss`/`image`), поддерживается опциональный флаг `"clampGeminiContext": true` в `~/.prime/agent/cliproxyapi.json` (по умолчанию `false`, ограничение отключено).
    - `max_tokens` (или `max_output_tokens`, `max_completion_tokens`).
    - `input_modalities` (`text`, `image`).
    - `priority` (целое число). Модель с наименьшим числом (наивысшим приоритетом) сохраняется как `best_model_id`.

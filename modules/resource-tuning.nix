@@ -84,7 +84,7 @@
     serviceConfig = {
       Type = "oneshot";
       ExecStart = pkgs.writeShellScript "wsl-memory-trim" ''
-        for slice in /sys/fs/cgroup/wsl.slice/wsl-workloads.slice /sys/fs/cgroup/user.slice; do
+        for slice in /sys/fs/cgroup/user.slice; do
           if [ -w "$slice/memory.reclaim" ]; then
             echo 250M > "$slice/memory.reclaim" 2>/dev/null || true
           fi

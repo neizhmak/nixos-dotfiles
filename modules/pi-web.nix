@@ -3,8 +3,8 @@ let
   cfg = config.portable;
   piWebCfg = cfg.piWeb;
 
-  packageDir = "/var/lib/pi-web";
-  pkgEntry = "${packageDir}/node_modules/@agegr/pi-web/bin/pi-web.js";
+  packageDir = piWebCfg.packageDir;
+  pkgEntry = "${packageDir}/bin/pi-web.js";
 
   piWebCli = pkgs.writeShellScriptBin "pi-web" ''
     export HOME="''${HOME:-/home/${cfg.user}}"
@@ -24,7 +24,7 @@ let
     fi
 
     if [ ! -f "${pkgEntry}" ]; then
-      echo "pi-web is not installed yet. Starting the service will install it, or run: cd ${packageDir} && npm install @agegr/pi-web@0.12.2" >&2
+      echo "pi-web entry point not found at ${pkgEntry}." >&2
       exit 1
     fi
 
@@ -80,10 +80,16 @@ in {
           fi
         fi
 
-        if [ ! -f "${pkgEntry}" ]; then
-          echo "Installing @agegr/pi-web@0.12.2 into ${packageDir}..."
+        if [ ! -d "${packageDir}/node_modules" ]; then
+          echo "Installing dependencies in ${packageDir}..."
           cd "${packageDir}"
-          ${pkgs.nodejs}/bin/npm install --no-audit --no-fund --no-progress @agegr/pi-web@0.12.2
+          ${pkgs.nodejs}/bin/npm install --no-audit --no-fund --no-progress
+        fi
+
+        if [ ! -d "${packageDir}/.next" ]; then
+          echo "Building pi-web in ${packageDir}..."
+          cd "${packageDir}"
+          ${pkgs.nodejs}/bin/npm run build
         fi
       '';
       serviceConfig = {
@@ -93,7 +99,8 @@ in {
         WorkingDirectory = packageDir;
         Restart = "always";
         RestartSec = 5;
-        Slice = "wsl-workloads-servers.slice";
+        OOMPolicy = "continue";
+        EnvironmentFile = "-/home/${cfg.user}/.config/pi-web.env";
         ExecStart = "${pkgs.nodejs}/bin/node ${pkgEntry}";
       };
     };
