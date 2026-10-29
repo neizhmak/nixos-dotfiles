@@ -6,6 +6,127 @@ let
   packageDir = piWebCfg.packageDir;
   pkgEntry = "${packageDir}/bin/pi-web.js";
 
+  piWebSync = pkgs.writeShellScriptBin "pi-web-sync" ''
+    set -euo pipefail
+
+    PACKAGE_DIR="${packageDir}"
+    PATCH_FILE="${piWebCfg.patchFile}"
+    TARGET_REF="${piWebCfg.upstreamRef}"
+    ACTION="''${1:-}"
+
+    GIT="${pkgs.git}/bin/git"
+    NODE="${pkgs.nodejs}/bin/node"
+    NPM="${pkgs.nodejs}/bin/npm"
+
+    export HOME="''${HOME:-/home/${cfg.user}}"
+    export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"
+    export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
+    export NO_PROXY="localhost,127.0.0.1,::1,100.*,192.168.*''${NO_PROXY:+,$NO_PROXY}"
+
+    if [ ! -d "$PACKAGE_DIR/.git" ]; then
+      echo "[pi-web-sync] Initializing repository in $PACKAGE_DIR..."
+      mkdir -p "$PACKAGE_DIR"
+      $GIT clone https://github.com/agegr/pi-web.git "$PACKAGE_DIR"
+    fi
+
+    cd "$PACKAGE_DIR"
+
+    LAST_GOOD_FILE="$PACKAGE_DIR/.last_good_patched_commit"
+    CURRENT_HEAD="$($GIT rev-parse HEAD 2>/dev/null || true)"
+
+    if [ ! -f "$LAST_GOOD_FILE" ] && [ -n "$CURRENT_HEAD" ]; then
+      echo "$CURRENT_HEAD" > "$LAST_GOOD_FILE"
+    fi
+
+    SHOULD_UPDATE=0
+    if [ "$ACTION" = "--force" ] || [ "$ACTION" = "update" ]; then
+      SHOULD_UPDATE=1
+    elif ${if piWebCfg.autoUpdate then "true" else "false"}; then
+      SHOULD_UPDATE=1
+    fi
+
+    if [ "$SHOULD_UPDATE" -eq 1 ]; then
+      echo "[pi-web-sync] Fetching upstream updates..."
+      $GIT fetch origin --tags --prune 2>/dev/null || {
+        echo "[pi-web-sync] Warning: git fetch origin failed, checking local state..." >&2
+      }
+
+      TARGET_SHA="$($GIT rev-parse "origin/$TARGET_REF" 2>/dev/null || $GIT rev-parse "$TARGET_REF" 2>/dev/null || true)"
+      if [ -z "$TARGET_SHA" ]; then
+        echo "[pi-web-sync] Notice: Target ref '$TARGET_REF' not found, keeping current version."
+      else
+        FALLBACK_COMMIT="$(cat "$LAST_GOOD_FILE" 2>/dev/null || echo "$CURRENT_HEAD")"
+
+        ALREADY_APPLIED=0
+        if [ "$CURRENT_HEAD" = "$TARGET_SHA" ]; then
+          ALREADY_APPLIED=0
+        elif [ -f "$PACKAGE_DIR/lib/optchat-bridge.ts" ] && [ "$ACTION" != "--force" ]; then
+          UPSTREAM_BASE="$($GIT merge-base "$CURRENT_HEAD" "$TARGET_SHA" 2>/dev/null || true)"
+          if [ "$UPSTREAM_BASE" = "$TARGET_SHA" ]; then
+            ALREADY_APPLIED=1
+          fi
+        fi
+
+        if [ "$ALREADY_APPLIED" -eq 1 ]; then
+          echo "[pi-web-sync] pi-web is already up-to-date with $TARGET_REF ($TARGET_SHA)."
+        else
+          echo "================================================================"
+          echo "[pi-web-sync] Attempting to update and patch upstream to $TARGET_REF ($TARGET_SHA)..."
+          echo "================================================================"
+
+          $GIT checkout -B optchat-update "$TARGET_SHA"
+
+          PATCH_SUCCESS=0
+          if $GIT apply --3way "$PATCH_FILE"; then
+            echo "[pi-web-sync] 3-way patch applied successfully. Verifying build..."
+            $GIT add -A
+            $GIT commit -m "chore(optchat): auto-patch upstream $TARGET_REF ($TARGET_SHA)" || true
+
+            if [ ! -d "$PACKAGE_DIR/node_modules" ]; then
+              $NPM install --no-audit --no-fund --no-progress
+            fi
+
+            if $NPM run build; then
+              PATCH_SUCCESS=1
+              NEW_HEAD="$($GIT rev-parse HEAD)"
+              echo "$NEW_HEAD" > "$LAST_GOOD_FILE"
+              $GIT branch -M optchat-update optchat-subagents
+              echo "================================================================"
+              echo "[pi-web-sync] SUCCESS: Upstream $TARGET_REF successfully patched and built!"
+              echo "================================================================"
+            else
+              echo "[pi-web-sync] WARNING: Build failed after applying patch."
+            fi
+          else
+            echo "[pi-web-sync] WARNING: Patch failed to apply cleanly to upstream $TARGET_REF."
+          fi
+
+          if [ "$PATCH_SUCCESS" -eq 0 ]; then
+            echo "****************************************************************"
+            echo "[pi-web-sync] NOTICE: Automatic patching of upstream $TARGET_REF failed!"
+            echo "[pi-web-sync] Falling back to previous working version: $FALLBACK_COMMIT"
+            echo "[pi-web-sync] pi-web will continue running on the last stable patched build."
+            echo "****************************************************************"
+            $GIT checkout -f "$FALLBACK_COMMIT"
+            $GIT branch -M optchat-subagents || true
+          fi
+        fi
+      fi
+    fi
+
+    if [ ! -d "$PACKAGE_DIR/node_modules" ]; then
+      echo "[pi-web-sync] Installing dependencies in $PACKAGE_DIR..."
+      cd "$PACKAGE_DIR"
+      $NPM install --no-audit --no-fund --no-progress
+    fi
+
+    if [ ! -d "$PACKAGE_DIR/.next" ]; then
+      echo "[pi-web-sync] Building pi-web in $PACKAGE_DIR..."
+      cd "$PACKAGE_DIR"
+      $NPM run build
+    fi
+  '';
+
   piWebCli = pkgs.writeShellScriptBin "pi-web" ''
     export HOME="''${HOME:-/home/${cfg.user}}"
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -14,6 +135,16 @@ let
     export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
     export NO_PROXY="localhost,127.0.0.1,::1,100.*,192.168.*''${NO_PROXY:+,$NO_PROXY}"
     export PATH="/run/wrappers/bin:/run/current-system/sw/bin:$PATH"
+
+    if [ "''${1:-}" = "update" ] || [ "''${1:-}" = "sync" ]; then
+      echo "Syncing pi-web upstream and applying OptChat patches..."
+      ${piWebSync}/bin/pi-web-sync --force
+      if systemctl is-active --quiet pi-web.service 2>/dev/null; then
+        echo "Restarting pi-web.service..."
+        sudo systemctl restart pi-web.service
+      fi
+      exit 0
+    fi
 
     # Resolve EXA_API_KEY from ~/.prime/agent/auth.json if not already in environment
     if [ -z "''${EXA_API_KEY:-}" ] && [ -f "$HOME/.prime/agent/auth.json" ]; then
@@ -32,7 +163,7 @@ let
   '';
 in {
   config = lib.mkIf piWebCfg.enable {
-    environment.systemPackages = [ piWebCli ];
+    environment.systemPackages = [ piWebCli piWebSync ];
 
     system.activationScripts.piWebSetup = {
       deps = [ "users" ];
@@ -80,17 +211,7 @@ in {
           fi
         fi
 
-        if [ ! -d "${packageDir}/node_modules" ]; then
-          echo "Installing dependencies in ${packageDir}..."
-          cd "${packageDir}"
-          ${pkgs.nodejs}/bin/npm install --no-audit --no-fund --no-progress
-        fi
-
-        if [ ! -d "${packageDir}/.next" ]; then
-          echo "Building pi-web in ${packageDir}..."
-          cd "${packageDir}"
-          ${pkgs.nodejs}/bin/npm run build
-        fi
+        ${piWebSync}/bin/pi-web-sync
       '';
       serviceConfig = {
         Type = "simple";

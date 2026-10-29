@@ -37,6 +37,21 @@ in {
         default = 600000;
         description = "Pi Web session idle timeout in milliseconds (0 disables)";
       };
+      upstreamRef = mkOption {
+        type = types.str;
+        default = "upstream";
+        description = "Target upstream git ref / tag / branch to track and patch";
+      };
+      autoUpdate = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Automatically fetch and patch upstream pi-web on service start";
+      };
+      patchFile = mkOption {
+        type = types.path;
+        default = ../patches/pi-web-optchat.patch;
+        description = "OptChat integration patch file for pi-web";
+      };
     };
   };
   config.assertions = [
