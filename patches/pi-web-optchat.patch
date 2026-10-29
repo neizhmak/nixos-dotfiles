@@ -234,10 +234,10 @@ index 6764739..b9a3b1e 100644
            setIsCompacting(true);
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..ffd3c05
+index 0000000..365fdac
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,962 @@
+@@ -0,0 +1,959 @@
 +import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 +import { basename, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -456,11 +456,8 @@ index 0000000..ffd3c05
 +    firstMessage: taskTitle,
 +    parentSessionId,
 +    relation: {
-+      kind: "subagent",
-+      parentSessionId,
-+      profile: getOptchatProfile(),
-+      description: taskTitle,
-+      status,
++      kind: "fork",
++      originSessionId: parentSessionId,
 +    },
 +    transient: false,
 +  };
