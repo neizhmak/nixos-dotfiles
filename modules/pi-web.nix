@@ -180,6 +180,7 @@ in {
 
     systemd.services.pi-web = {
       description = "Pi Web UI (Browser & Mobile Interface for Pi Coding Agent)";
+      restartIfChanged = false;
       wantedBy = [ "multi-user.target" ];
       after = [ "network.target" "tailscaled.service" ];
       wants = [ "tailscaled.service" ];
