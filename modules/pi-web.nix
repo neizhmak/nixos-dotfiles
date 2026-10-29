@@ -23,6 +23,11 @@ let
     export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
     export NO_PROXY="localhost,127.0.0.1,::1,100.*,192.168.*''${NO_PROXY:+,$NO_PROXY}"
 
+    export GIT_AUTHOR_NAME="OptChat"
+    export GIT_AUTHOR_EMAIL="optchat@local"
+    export GIT_COMMITTER_NAME="OptChat"
+    export GIT_COMMITTER_EMAIL="optchat@local"
+
     if [ ! -d "$PACKAGE_DIR/.git" ]; then
       echo "[pi-web-sync] Initializing repository in $PACKAGE_DIR..."
       mkdir -p "$PACKAGE_DIR"
@@ -31,7 +36,7 @@ let
 
     cd "$PACKAGE_DIR"
 
-    LAST_GOOD_FILE="$PACKAGE_DIR/.last_good_patched_commit"
+    LAST_GOOD_FILE="$PACKAGE_DIR/.git/LAST_GOOD_PATCHED_COMMIT"
     CURRENT_HEAD="$($GIT rev-parse HEAD 2>/dev/null || true)"
 
     if [ ! -f "$LAST_GOOD_FILE" ] && [ -n "$CURRENT_HEAD" ]; then
@@ -107,8 +112,9 @@ let
             echo "[pi-web-sync] Falling back to previous working version: $FALLBACK_COMMIT"
             echo "[pi-web-sync] pi-web will continue running on the last stable patched build."
             echo "****************************************************************"
-            $GIT checkout -f "$FALLBACK_COMMIT"
-            $GIT branch -M optchat-subagents || true
+            $GIT reset --hard HEAD 2>/dev/null || true
+            $GIT clean -fd 2>/dev/null || true
+            $GIT checkout -B optchat-subagents "$FALLBACK_COMMIT"
           fi
         fi
       fi
