@@ -196,6 +196,34 @@ index 909cd98..5ce1151 100644
          completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        },
        { headers: { "Cache-Control": "no-store" } },
+diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
+index ef7a23f..16d848e 100644
+--- a/components/ChatWindow.tsx
++++ b/components/ChatWindow.tsx
+@@ -1153,8 +1153,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+                     onOpenSubagent={onOpenSubagent}
+                     entryId={entryIds[idx]}
+                     searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
+-                    onFork={bashRunning || isNew ? undefined : handleFork}
+-                    forking={forkingEntryId === entryIds[idx]}
++                    onFork={undefined}
++                    forking={false}
+                     onEditContent={sessionBusy ? undefined : handleEditContent}
+                     onCancelEdit={cancelEdit}
+                     isEditing={editEntryId === entryIds[idx]}
+diff --git a/components/MessageView.tsx b/components/MessageView.tsx
+index 37ce576..ac52c1f 100644
+--- a/components/MessageView.tsx
++++ b/components/MessageView.tsx
+@@ -374,7 +374,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
+     : "";
+ 
+   const time = formatTime(message.timestamp);
+-  const canFork = !!entryId && !!onFork;
++  const canFork = false;
+   const copyTarget = commandText ?? content;
+   const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
+ 
 diff --git a/hooks/useAgentSession.ts b/hooks/useAgentSession.ts
 index 6764739..b9a3b1e 100644
 --- a/hooks/useAgentSession.ts
@@ -1248,3 +1276,60 @@ index 6b8ee45..48499cb 100644
    // The filename is only a candidate hint; the bounded header check remains
    // authoritative so future layouts and malformed files use the full fallback.
    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
+diff --git a/lib/sidebar-actions.test.mjs b/lib/sidebar-actions.test.mjs
+index 8a086d9..d55da8a 100644
+--- a/lib/sidebar-actions.test.mjs
++++ b/lib/sidebar-actions.test.mjs
+@@ -22,26 +22,24 @@ function actions(entries) {
+   return entries.map((entry) => entry.kind === "separator" ? "-" : `${entry.id}:${entry.shortcut}${entry.disabledReason ? ` (${entry.disabledReason})` : ""}`);
+ }
+ 
+-test("a group row offers pin, rename, fork, unread, archive, new tab and delete", () => {
+-  assert.deepEqual(actions(sessionMenuEntries("group", idle)), ["pin:P", "rename:R", "fork:F", "mark-unread:U", "archive:A", "open-new-tab:T", "-", "delete:D"]);
++test("a group row offers pin, rename, unread, archive, new tab and delete", () => {
++  assert.deepEqual(actions(sessionMenuEntries("group", idle)), ["pin:P", "rename:R", "mark-unread:U", "archive:A", "open-new-tab:T", "-", "delete:D"]);
+   assert.deepEqual(
+     actions(sessionMenuEntries("pinned", { ...idle, unread: true })),
+-    ["unpin:P", "rename:R", "fork:F", "mark-read:U", "archive:A", "open-new-tab:T", "-", "delete:D"],
++    ["unpin:P", "rename:R", "mark-read:U", "archive:A", "open-new-tab:T", "-", "delete:D"],
+   );
+ });
+ 
+-test("a running family cannot be archived yet, but can be forked", () => {
++test("a running family cannot be archived yet", () => {
+   for (const context of ["group", "pinned"]) {
+     const entries = actions(sessionMenuEntries(context, { ...idle, running: true }));
+     assert.ok(entries.includes("archive:A (running)"));
+-    // Fork copies the finished entries and leaves the run alone.
+-    assert.ok(entries.includes("fork:F"));
+     assert.ok(entries.includes("delete:D"));
+   }
+ });
+ 
+-test("an archived row offers unarchive, pin (which restores it), rename, fork, new tab and delete", () => {
+-  assert.deepEqual(actions(sessionMenuEntries("archive", idle)), ["unarchive:A", "pin:P", "rename:R", "fork:F", "open-new-tab:T", "-", "delete:D"]);
++test("an archived row offers unarchive, pin (which restores it), rename, new tab and delete", () => {
++  assert.deepEqual(actions(sessionMenuEntries("archive", idle)), ["unarchive:A", "pin:P", "rename:R", "open-new-tab:T", "-", "delete:D"]);
+ });
+ 
+ test("every saved session opens in a new tab, enabled, just before Delete and never first; a transient one cannot", () => {
+diff --git a/lib/sidebar-actions.ts b/lib/sidebar-actions.ts
+index 533bc07..893154b 100644
+--- a/lib/sidebar-actions.ts
++++ b/lib/sidebar-actions.ts
+@@ -48,7 +48,6 @@ export function sessionMenuEntries(
+       { kind: "action", id: "unarchive", shortcut: "A" },
+       { kind: "action", id: "pin", shortcut: "P" },
+       { kind: "action", id: "rename", shortcut: "R" },
+-      { kind: "action", id: "fork", shortcut: "F" },
+       openNewTab,
+       { kind: "separator" },
+       { kind: "action", id: "delete", shortcut: "D" },
+@@ -57,7 +56,6 @@ export function sessionMenuEntries(
+   return [
+     { kind: "action", id: context === "pinned" ? "unpin" : "pin", shortcut: "P" },
+     { kind: "action", id: "rename", shortcut: "R" },
+-    { kind: "action", id: "fork", shortcut: "F" },
+     { kind: "action", id: status.unread ? "mark-read" : "mark-unread", shortcut: "U" },
+     // A running family would come straight back: archiving waits for the run.
+     status.running
