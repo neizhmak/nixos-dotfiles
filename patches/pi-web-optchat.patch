@@ -393,7 +393,7 @@ index 37ce576..ac52c1f 100644
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
 diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
-index 2fec0df..d4b141c 100644
+index 2fec0df..4e4ca96 100644
 --- a/components/SessionSidebar.tsx
 +++ b/components/SessionSidebar.tsx
 @@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -472,7 +472,24 @@ index 2fec0df..d4b141c 100644
      onSelectSession(s, false, entryId, blockIndex, options);
    }, [onSelectSession]);
  
-@@ -1861,7 +1907,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1732,7 +1778,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+   }, []);
+ 
+   const archiveFamilies = useCallback((families: readonly SessionFamily[]) => {
+-    const archivable = families.filter((family) => !family.root.transient);
++    const archivable = families.filter((family) => !family.root.transient && !isOptchatMainSession(family.root));
+     if (archivable.length === 0) return;
+     const snapshot = snapshotUiState(archivable.map((family) => family.root.id));
+     // Archived means dealt with: its unread markers go, and Undo brings them back.
+@@ -1780,6 +1826,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+   // The row's archive button. A running family would come straight back, so
+   // it is not archived (the row offers no button for it either).
+   const archiveFamily = useCallback((family: SessionFamily) => {
++    if (isOptchatMainSession(family.root)) return;
+     if (familyIds(family).some((id) => runningSessionIds.has(id))) return;
+     archiveFamilies([family]);
+   }, [archiveFamilies, runningSessionIds]);
+@@ -1861,7 +1908,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    const performDelete = useCallback(async (family: SessionFamily) => {
      const session = family.root;
@@ -481,7 +498,7 @@ index 2fec0df..d4b141c 100644
      setConfirmDeleteRootId((current) => (current === session.id ? null : current));
      try {
        // The server deletes the family's subagent sessions with it.
-@@ -1875,6 +1921,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1875,6 +1922,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
    const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
@@ -489,9 +506,16 @@ index 2fec0df..d4b141c 100644
      if (shiftKey) {
        void performDelete(family);
      } else {
-@@ -1998,7 +2045,11 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1996,9 +2044,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+       case "fork": void forkFamily(row); break;
+       case "mark-read": markFamilyRead(family, true); break;
        case "mark-unread": markFamilyRead(family, false); break;
-       case "archive": archiveFamily(family); break;
+-      case "archive": archiveFamily(family); break;
++      case "archive": {
++        if (isOptchatMainSession(family.root)) return;
++        archiveFamily(family);
++        break;
++      }
        case "unarchive": restoreFamily(family); break;
 -      case "delete": requestDelete(family, shiftKey); break;
 +      case "delete": {
@@ -502,7 +526,7 @@ index 2fec0df..d4b141c 100644
      }
    };
  
-@@ -2303,21 +2354,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2303,21 +2359,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
    }, [filesShown, filesFocusRequest]);
  
@@ -524,7 +548,7 @@ index 2fec0df..d4b141c 100644
 +  const sessionMenuItems = (row: SessionRow): SidebarMenuItem[] => {
 +    const isMain = isOptchatMainSession(row.family.root);
 +    return sessionMenuEntries(row.context, row.status)
-+      .filter((entry) => !isMain || entry.kind !== "action" || entry.id !== "delete")
++      .filter((entry) => !isMain || entry.kind !== "action" || (entry.id !== "delete" && entry.id !== "archive"))
 +      .map((entry, index) => {
 +        if (entry.kind === "separator") return { type: "separator", id: `separator-${index}` };
 +        const label = t(SESSION_ACTION_LABEL_KEYS[entry.id]);
@@ -544,7 +568,7 @@ index 2fec0df..d4b141c 100644
  
    const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
      const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
-@@ -2597,6 +2653,92 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2597,6 +2658,92 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      menuItems = archiveMenuItems();
      if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
      menuWidth = 280;
@@ -637,7 +661,7 @@ index 2fec0df..d4b141c 100644
    }
  
    // The tree row (and the button in it) that the open menu belongs to.
-@@ -2847,6 +2989,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2847,6 +2994,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
            </div>
          )}
          <span className="sidebar-header-spacer" />
@@ -656,6 +680,30 @@ index 2fec0df..d4b141c 100644
          <button
            type="button"
            className="sidebar-new-button"
+diff --git a/components/SessionTree.tsx b/components/SessionTree.tsx
+index f96a924..b226805 100644
+--- a/components/SessionTree.tsx
++++ b/components/SessionTree.tsx
+@@ -29,6 +29,7 @@ import {
+   type SidebarRow,
+ } from "@/lib/session-tree";
+ import type { SessionInfo } from "@/lib/types";
++import { isOptchatMainSession } from "@/lib/optchat-shared";
+ import { isPlainActivation, sessionDeepLink } from "@/lib/session-links";
+ import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
+ import { skillExpansionToCommand } from "@/lib/slash-display";
+@@ -609,8 +610,9 @@ const SessionRowView = memo(function SessionRowView({
+   }
+ 
+   // Archive (or restore) one click away: desktop only, never for a running
+-  // family, which would come straight back.
+-  const quickAction = layout === "desktop" && (context === "archive" || !status.running);
++  // family, which would come straight back, nor for an OptChat main profile session.
++  const isMain = isOptchatMainSession(family.root);
++  const quickAction = layout === "desktop" && (context === "archive" || (!status.running && !isMain));
+ 
+   const mainContent = (
+     <>
 diff --git a/hooks/useAgentSession.ts b/hooks/useAgentSession.ts
 index 6764739..b9a3b1e 100644
 --- a/hooks/useAgentSession.ts
@@ -1953,7 +2001,7 @@ index 6b8ee45..48499cb 100644
    // authoritative so future layouts and malformed files use the full fallback.
    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
 diff --git a/lib/session-tree.ts b/lib/session-tree.ts
-index 89560fb..22d9069 100644
+index 89560fb..08ed115 100644
 --- a/lib/session-tree.ts
 +++ b/lib/session-tree.ts
 @@ -21,6 +21,7 @@ import { listSessionFamilies, type SessionFamily } from "./session-family";
@@ -1964,7 +2012,23 @@ index 89560fb..22d9069 100644
  
  export type SidebarLayout = "desktop" | "mobile";
  export type SidebarRowKind =
-@@ -667,7 +668,7 @@ export function familiesToDelete(
+@@ -149,6 +150,7 @@ function isMember(family: SessionFamily, sessionId: string | null): boolean {
+  * unparsable root.modified likewise keeps the family archived.
+  */
+ export function isFamilyArchived(family: SessionFamily, state: SessionUiState, runningIds: ReadonlySet<string>): boolean {
++  if (isOptchatMainSession(family.root)) return false;
+   const archivedAt = finiteNumber(familyEntry(state, family.root.id)?.archivedAt);
+   if (archivedAt === null) return false;
+   if (anyMemberIn(family, runningIds)) return false;
+@@ -619,6 +621,7 @@ export function familiesToArchive(
+   const ids: string[] = [];
+   for (const family of listSessionFamilies(input.sessions)) {
+     if (familyProjectKey(family) !== projectKey) continue;
++    if (isOptchatMainSession(family.root)) continue;
+     if (isFamilyArchived(family, input.uiState, input.runningIds)) continue;
+     if (isFamilyPinned(family, input.uiState, input.runningIds)) continue;
+     const status = familyStatus(family, input);
+@@ -667,7 +670,7 @@ export function familiesToDelete(
    const ids: string[] = [];
    let running = 0;
    for (const family of listSessionFamilies(input.sessions)) {
