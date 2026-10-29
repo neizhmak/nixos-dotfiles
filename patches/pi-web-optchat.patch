@@ -74,8 +74,72 @@ index 0a9184a..f394d33 100644
      // Use a one-time key so startRpcSession's lock doesn't conflict with real session ids
      const { provider, modelId, toolNames, thinkingLevel, ...promptCommand } = command as { provider?: string; modelId?: string; toolNames?: string[]; thinkingLevel?: unknown; [key: string]: unknown };
      if ((provider && !modelId) || (!provider && modelId)) {
+diff --git a/app/api/optchat/profiles/route.ts b/app/api/optchat/profiles/route.ts
+new file mode 100644
+index 0000000..dc9514c
+--- /dev/null
++++ b/app/api/optchat/profiles/route.ts
+@@ -0,0 +1,58 @@
++import { NextResponse } from "next/server";
++import {
++  listOptchatProfiles,
++  getActiveOptchatProfile,
++  setActiveOptchatProfile,
++  createOptchatProfile,
++  isOptchatEnabled,
++} from "@/lib/optchat-bridge";
++import { invalidateSessionListCache } from "@/lib/session-reader";
++
++export async function GET() {
++  if (!isOptchatEnabled()) {
++    return NextResponse.json({ profiles: ["default"], active: "default" });
++  }
++  return NextResponse.json({
++    profiles: listOptchatProfiles(),
++    active: getActiveOptchatProfile(),
++  });
++}
++
++export async function POST(req: Request) {
++  if (!isOptchatEnabled()) {
++    return NextResponse.json({ error: "OptChat is not enabled" }, { status: 400 });
++  }
++  try {
++    const body = (await req.json()) as { action?: string; name?: string };
++    const action = body.action || "create";
++    const name = (body.name || "").trim().toLowerCase();
++
++    if (!name) {
++      return NextResponse.json({ error: "Profile name is required" }, { status: 400 });
++    }
++
++    if (action === "select") {
++      setActiveOptchatProfile(name);
++      return NextResponse.json({ success: true, active: name });
++    }
++
++    if (action === "create") {
++      createOptchatProfile(name);
++      setActiveOptchatProfile(name);
++      invalidateSessionListCache();
++      return NextResponse.json({
++        success: true,
++        name,
++        profiles: listOptchatProfiles(),
++        active: name,
++      });
++    }
++
++    return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
++  } catch (error) {
++    return NextResponse.json(
++      { error: error instanceof Error ? error.message : String(error) },
++      { status: 400 },
++    );
++  }
++}
 diff --git a/app/api/sessions/[id]/context/route.ts b/app/api/sessions/[id]/context/route.ts
-index 3b870da..a9f9ab7 100644
+index 3b870da..353b6d0 100644
 --- a/app/api/sessions/[id]/context/route.ts
 +++ b/app/api/sessions/[id]/context/route.ts
 @@ -2,6 +2,11 @@ import { NextResponse } from "next/server";
@@ -90,7 +154,17 @@ index 3b870da..a9f9ab7 100644
  import type { SessionEntry } from "@/lib/types";
  
  export async function GET(
-@@ -46,6 +51,10 @@ export async function GET(
+@@ -25,6 +30,9 @@ export async function GET(
+     const liveRpc = rpc?.isAlive() ? rpc : undefined;
+     const filePath = liveRpc ? null : await resolveSessionPath(id);
+     if (!liveRpc && !filePath) {
++      if (isOptchatEnabled() && id.startsWith("optchat_main_")) {
++        return NextResponse.json({ context: { messages: [], entryIds: [] }, tail, before: null });
++      }
+       return NextResponse.json({ error: "Session not found" }, { status: 404 });
+     }
+ 
+@@ -46,6 +54,10 @@ export async function GET(
        sessionId: id,
      }), transcriptNotices);
  
@@ -102,10 +176,10 @@ index 3b870da..a9f9ab7 100644
    } catch (error) {
      return NextResponse.json({ error: String(error) }, { status: 500 });
 diff --git a/app/api/sessions/[id]/route.ts b/app/api/sessions/[id]/route.ts
-index 6ec5ca7..c5a3b43 100644
+index 6ec5ca7..32fdaa8 100644
 --- a/app/api/sessions/[id]/route.ts
 +++ b/app/api/sessions/[id]/route.ts
-@@ -21,6 +21,12 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
+@@ -21,6 +21,14 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
  import { jsonResponse } from "@/lib/json-response";
  import { deleteSessions } from "@/lib/session-delete";
  import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
@@ -114,11 +188,37 @@ index 6ec5ca7..c5a3b43 100644
 +  cleanOptchatFirstMessage,
 +  findOptchatSessionPath,
 +  isOptchatEnabled,
++  isOptchatMainSessionId,
 +} from "@/lib/optchat-bridge";
++import { homedir } from "node:os";
  
  export async function GET(
    req: Request,
-@@ -79,6 +85,10 @@ export async function GET(
+@@ -48,6 +56,23 @@ export async function GET(
+     const liveRpc = liveWrapper;
+     const resolvedPath = liveRpc ? null : await resolveSessionPath(id);
+     if (!liveRpc && !resolvedPath) {
++      if (isOptchatEnabled() && id.startsWith("optchat_main_")) {
++        const profileName = id.replace("optchat_main_", "");
++        return NextResponse.json({
++          id,
++          path: "",
++          cwd: homedir(),
++          name: `OptChat (${profileName})`,
++          context: { messages: [], entryIds: [] },
++          tree: [],
++          entries: [],
++          modified: new Date().toISOString(),
++          totalActiveMs: 0,
++          stats: { totalCost: 0, totalTokens: 0 },
++          revision: 1,
++          header: { id, timestamp: new Date().toISOString(), cwd: homedir() },
++        });
++      }
+       return NextResponse.json({ error: "Session not found" }, { status: 404 });
+     }
+ 
+@@ -79,6 +104,10 @@ export async function GET(
        sessionId: id, // local: lazy URLs for historical tool-result images
      }), transcriptNotices);
      perf?.span("context");
@@ -129,7 +229,7 @@ index 6ec5ca7..c5a3b43 100644
      const totalActiveMs = computeSessionTotalActiveMs(entries);
      // Cumulative usage over ALL entries, including history compacted away —
      // the same aggregation the SDK's getSessionStats() uses. Lets the client
-@@ -123,7 +133,8 @@ export async function GET(
+@@ -123,7 +152,8 @@ export async function GET(
        firstMessage: firstUserMessage
          ? (() => {
              const c = (firstUserMessage as { content: unknown }).content;
@@ -139,6 +239,16 @@ index 6ec5ca7..c5a3b43 100644
            })()
          : "(no messages)",
        parentSessionId,
+@@ -206,6 +236,9 @@ export async function DELETE(
+   { params }: { params: Promise<{ id: string }> }
+ ) {
+   const { id } = await params;
++  if (isOptchatEnabled() && (id.startsWith("optchat_main_") || isOptchatMainSessionId(id))) {
++    return NextResponse.json({ error: "Cannot delete OptChat main profile session" }, { status: 403 });
++  }
+   try {
+     const { missing } = await deleteSessions([id]);
+     if (missing.length > 0) {
 diff --git a/app/api/sessions/route.ts b/app/api/sessions/route.ts
 index 909cd98..5ce1151 100644
 --- a/app/api/sessions/route.ts
@@ -196,6 +306,64 @@ index 909cd98..5ce1151 100644
          completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        },
        { headers: { "Cache-Control": "no-store" } },
+diff --git a/app/sidebar.css b/app/sidebar.css
+index 0b8f66a..426aa7c 100644
+--- a/app/sidebar.css
++++ b/app/sidebar.css
+@@ -940,6 +940,7 @@ a.session-tree-main {
+ /* The chat bar's cells: a 2px line on top that takes the accent when the
+    cell is the one chosen (a tab, the open search). */
+ .sidebar-tab,
++.sidebar-profile-button,
+ .sidebar-new-button,
+ .sidebar-search-toggle {
+   display: flex;
+@@ -960,10 +961,45 @@ a.session-tree-main {
+ }
+ 
+ .sidebar-tab,
++.sidebar-profile-button,
+ .sidebar-new-button {
+   border-right: 1px solid var(--border);
+ }
+ 
++.sidebar-profile-button {
++  margin-left: -1px;
++  border-left: 1px solid var(--border);
++  gap: 4px;
++  padding: 0 8px;
++}
++
++.sidebar-profile-badge {
++  font-size: 10px;
++  font-weight: 600;
++  color: var(--text-dim);
++  text-transform: uppercase;
++  letter-spacing: 0.5px;
++}
++
++.sidebar-profile-name {
++  font-size: 11px;
++  font-weight: 500;
++  color: var(--text);
++  max-width: 70px;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++
++.sidebar-profile-chevron {
++  color: var(--text-dim);
++  margin-top: 1px;
++}
++
++.sidebar-profile-button:hover {
++  background: var(--bg-hover);
++  color: var(--text);
++}
++
+ /* New closes its own left side in both layouts, so New and the search read
+    as two cells, as the chat bar's right-end cell does: the brand before it
+    is no cell, and in the tabs layout the spacer leaves a gap after the last
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
 index ef7a23f..16d848e 100644
 --- a/components/ChatWindow.tsx
@@ -224,6 +392,270 @@ index 37ce576..ac52c1f 100644
    const copyTarget = commandText ?? content;
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
+diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
+index 2fec0df..d4b141c 100644
+--- a/components/SessionSidebar.tsx
++++ b/components/SessionSidebar.tsx
+@@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
+ import { newSessionDeepLink, sessionDeepLink } from "@/lib/session-links";
+ import { getProjectActivity, getRecentProjects } from "@/lib/project-groups";
+ import { workspaceKeyOf } from "@/lib/workspace-memory";
++import { isOptchatMainSession } from "@/lib/optchat-shared";
+ import {
+   adjacentProjectMove,
+   archivedFamilyIds,
+@@ -292,7 +293,8 @@ type SidebarMenuState =
+   | { kind: "row"; row: SessionRow; anchor: SidebarMenuAnchor; opener: HTMLElement | null }
+   | { kind: "group"; project: SidebarProject; olderCount: number; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
+   | { kind: "archive-group"; project: SidebarProject; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
+-  | { kind: "archive"; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: ArchiveDeleteScope };
++  | { kind: "archive"; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: ArchiveDeleteScope }
++  | { kind: "optchat-profiles"; anchor: SidebarMenuAnchor; opener: HTMLElement };
+ 
+ /** The archive bar's deletes: every archived session, or those archived over 30 days ago. */
+ type ArchiveDeleteScope = "all" | "old";
+@@ -1294,6 +1296,40 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+     setSelectedCwd(cwd);
+   }, []);
+ 
++  const [optchatProfiles, setOptchatProfiles] = useState<string[]>(["default"]);
++  const [activeProfile, setActiveProfile] = useState<string>("default");
++
++  const refreshOptchatProfiles = useCallback(async () => {
++    try {
++      const res = await fetch("/api/optchat/profiles");
++      if (res.ok) {
++        const data = (await res.json()) as { profiles?: string[]; active?: string };
++        if (Array.isArray(data.profiles) && data.profiles.length > 0) {
++          setOptchatProfiles(data.profiles);
++        }
++        if (typeof data.active === "string") {
++          setActiveProfile(data.active);
++        }
++      }
++    } catch {
++      // ignore
++    }
++  }, []);
++
++  useEffect(() => {
++    void refreshOptchatProfiles();
++  }, [refreshOptchatProfiles]);
++
++  const handleOpenProfileMenu = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
++    event.stopPropagation();
++    const button = event.currentTarget;
++    setMenu({
++      kind: "optchat-profiles",
++      anchor: buttonAnchor(button, "start"),
++      opener: button,
++    });
++  }, []);
++
+   // Clicking a session moves the effective cwd to that session's worktree.
+   // Done on the click path (not via the selectedCwd prop sync) so it also
+   // works when the prop value won't change — e.g. re-clicking the already
+@@ -1301,6 +1337,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+   const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number, options?: SelectSessionOptions) => {
+     setAllSessions((current) => current.some((session) => session.id === s.id) ? current : [s, ...current]);
+     if (s.cwd) setSelectedCwd(s.cwd);
++    const profileMatch = s.name?.match(/^OptChat\s*\(([^)]+)\)$/);
++    if (profileMatch && profileMatch[1]) {
++      const prof = profileMatch[1];
++      setActiveProfile(prof);
++      void fetch("/api/optchat/profiles", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ action: "select", name: prof }),
++      }).catch(() => {});
++    }
+     onSelectSession(s, false, entryId, blockIndex, options);
+   }, [onSelectSession]);
+ 
+@@ -1861,7 +1907,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+ 
+   const performDelete = useCallback(async (family: SessionFamily) => {
+     const session = family.root;
+-    if (session.transient) return;
++    if (session.transient || isOptchatMainSession(session)) return;
+     setConfirmDeleteRootId((current) => (current === session.id ? null : current));
+     try {
+       // The server deletes the family's subagent sessions with it.
+@@ -1875,6 +1921,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+ 
+   // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
+   const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
++    if (isOptchatMainSession(family.root)) return;
+     if (shiftKey) {
+       void performDelete(family);
+     } else {
+@@ -1998,7 +2045,11 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+       case "mark-unread": markFamilyRead(family, false); break;
+       case "archive": archiveFamily(family); break;
+       case "unarchive": restoreFamily(family); break;
+-      case "delete": requestDelete(family, shiftKey); break;
++      case "delete": {
++        if (isOptchatMainSession(family.root)) return;
++        requestDelete(family, shiftKey);
++        break;
++      }
+     }
+   };
+ 
+@@ -2303,21 +2354,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+     else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
+   }, [filesShown, filesFocusRequest]);
+ 
+-  const sessionMenuItems = (row: SessionRow): SidebarMenuItem[] => sessionMenuEntries(row.context, row.status).map((entry, index) => {
+-    if (entry.kind === "separator") return { type: "separator", id: `separator-${index}` };
+-    const label = t(SESSION_ACTION_LABEL_KEYS[entry.id]);
+-    return {
+-      type: "item",
+-      id: entry.id,
+-      label: entry.id === "delete" ? `${label}…` : label,
+-      icon: sessionActionIcon(entry.id),
+-      shortcut: entry.shortcut,
+-      danger: entry.id === "delete",
+-      disabled: entry.disabledReason !== undefined,
+-      disabledReason: entry.disabledReason === "running" ? t("sidebar.cannotArchiveRunning") : undefined,
+-      onSelect: ({ shiftKey }) => runSessionAction(entry.id, row, shiftKey),
+-    };
+-  });
++  const sessionMenuItems = (row: SessionRow): SidebarMenuItem[] => {
++    const isMain = isOptchatMainSession(row.family.root);
++    return sessionMenuEntries(row.context, row.status)
++      .filter((entry) => !isMain || entry.kind !== "action" || entry.id !== "delete")
++      .map((entry, index) => {
++        if (entry.kind === "separator") return { type: "separator", id: `separator-${index}` };
++        const label = t(SESSION_ACTION_LABEL_KEYS[entry.id]);
++        return {
++          type: "item",
++          id: entry.id,
++          label: entry.id === "delete" ? `${label}…` : label,
++          icon: sessionActionIcon(entry.id),
++          shortcut: entry.shortcut,
++          danger: entry.id === "delete",
++          disabled: entry.disabledReason !== undefined,
++          disabledReason: entry.disabledReason === "running" ? t("sidebar.cannotArchiveRunning") : undefined,
++          onSelect: ({ shiftKey }) => runSessionAction(entry.id, row, shiftKey),
++        };
++      });
++  };
+ 
+   const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
+     const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
+@@ -2597,6 +2653,92 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+     menuItems = archiveMenuItems();
+     if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
+     menuWidth = 280;
++  } else if (menu?.kind === "optchat-profiles") {
++    menuTitle = "OptChat Profiles";
++    menuLabel = "OptChat Profiles";
++    menuWidth = 220;
++    menuItems = [
++      ...optchatProfiles.map((p): SidebarMenuItem => ({
++        type: "item",
++        id: `profile-${p}`,
++        label: p === activeProfile ? `${p} (active)` : p,
++        icon: p === activeProfile ? <CheckIcon size={12} /> : <DotIcon size={8} />,
++        onSelect: async () => {
++          try {
++            await fetch("/api/optchat/profiles", {
++              method: "POST",
++              headers: { "Content-Type": "application/json" },
++              body: JSON.stringify({ action: "select", name: p }),
++            });
++            setActiveProfile(p);
++            await loadSessions();
++            const target = allSessions.find((s) => s.name === `OptChat (${p})` || s.id === `optchat_main_${p}`);
++            if (target) {
++              handleSelectSessionFromList(target);
++            } else {
++              handleSelectSessionFromList({
++                id: `optchat_main_${p}`,
++                name: `OptChat (${p})`,
++                path: "",
++                cwd: selectedCwd || "",
++                created: new Date().toISOString(),
++                modified: new Date().toISOString(),
++                messageCount: 0,
++                firstMessage: "",
++                transient: false,
++              });
++            }
++          } catch (e) {
++            showToast(`Failed to switch profile: ${String(e)}`);
++          }
++        },
++      })),
++      { type: "separator", id: "sep-profile-create" },
++      {
++        type: "item",
++        id: "create-profile",
++        label: "+ Create Profile…",
++        icon: <PlusIcon size={12} />,
++        onSelect: async () => {
++          const name = window.prompt("New OptChat profile name (1–64 letters, digits, _, -):");
++          if (!name || !name.trim()) return;
++          const trimmed = name.trim().toLowerCase();
++          try {
++            const res = await fetch("/api/optchat/profiles", {
++              method: "POST",
++              headers: { "Content-Type": "application/json" },
++              body: JSON.stringify({ action: "create", name: trimmed }),
++            });
++            const data = (await res.json()) as { success?: boolean; error?: string };
++            if (res.ok && data.success) {
++              showToast(`Profile "${trimmed}" created`);
++              await refreshOptchatProfiles();
++              await loadSessions();
++              const target = allSessions.find((s) => s.name === `OptChat (${trimmed})` || s.id === `optchat_main_${trimmed}`);
++              if (target) {
++                handleSelectSessionFromList(target);
++              } else {
++                handleSelectSessionFromList({
++                  id: `optchat_main_${trimmed}`,
++                  name: `OptChat (${trimmed})`,
++                  path: "",
++                  cwd: selectedCwd || "",
++                  created: new Date().toISOString(),
++                  modified: new Date().toISOString(),
++                  messageCount: 0,
++                  firstMessage: "",
++                  transient: false,
++                });
++              }
++            } else {
++              showToast(`Error: ${data.error || "Failed to create profile"}`);
++            }
++          } catch (e) {
++            showToast(`Error creating profile: ${String(e)}`);
++          }
++        },
++      },
++    ];
+   }
+ 
+   // The tree row (and the button in it) that the open menu belongs to.
+@@ -2847,6 +2989,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+           </div>
+         )}
+         <span className="sidebar-header-spacer" />
++        <button
++          type="button"
++          className="sidebar-profile-button"
++          onClick={handleOpenProfileMenu}
++          title={`OptChat Profile: ${activeProfile}`}
++          aria-haspopup="menu"
++          aria-label={`OptChat Profile: ${activeProfile}`}
++        >
++          <span className="sidebar-profile-badge">OptChat</span>
++          <span className="sidebar-profile-name">{activeProfile}</span>
++          <ChevronIcon size={10} className="sidebar-profile-chevron" />
++        </button>
+         <button
+           type="button"
+           className="sidebar-new-button"
 diff --git a/hooks/useAgentSession.ts b/hooks/useAgentSession.ts
 index 6764739..b9a3b1e 100644
 --- a/hooks/useAgentSession.ts
@@ -262,11 +694,11 @@ index 6764739..b9a3b1e 100644
            setIsCompacting(true);
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..365fdac
+index 0000000..25eab6b
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,959 @@
-+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+@@ -0,0 +1,1141 @@
++import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 +import { basename, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
 +import { createConnection, type Socket } from "node:net";
@@ -281,28 +713,38 @@ index 0000000..365fdac
 +import { allowFileRoot } from "./file-access";
 +import { attachSessionProjectInfo, invalidateSessionListCache } from "./session-reader";
 +
++let activeOptchatProfile: string = process.env.PI_OPTCHAT_DEFAULT_PROFILE || "default";
++
 +export function getOptchatDir(): string {
 +  return process.env.OPTCHAT_HOME ? resolve(process.env.OPTCHAT_HOME) : join(homedir(), ".optchat");
 +}
 +
++export function getActiveOptchatProfile(): string {
++  return activeOptchatProfile;
++}
++
++export function setActiveOptchatProfile(name: string): void {
++  activeOptchatProfile = name;
++}
++
 +export function getOptchatProfile(): string {
-+  return process.env.PI_OPTCHAT_DEFAULT_PROFILE || "default";
++  return activeOptchatProfile;
 +}
 +
-+export function getProfileDir(): string {
-+  return join(getOptchatDir(), "profiles", getOptchatProfile());
++export function getProfileDir(profile: string = getOptchatProfile()): string {
++  return join(getOptchatDir(), "profiles", profile);
 +}
 +
-+export function getRunsDir(): string {
-+  return join(getProfileDir(), "runs");
++export function getRunsDir(profile: string = getOptchatProfile()): string {
++  return join(getProfileDir(profile), "runs");
 +}
 +
-+export function getWindowsSock(): string {
-+  return join(getProfileDir(), "windows.sock");
++export function getWindowsSock(profile: string = getOptchatProfile()): string {
++  return join(getProfileDir(profile), "windows.sock");
 +}
 +
-+export function getLockSock(): string {
-+  return join(getProfileDir(), "lock.sock");
++export function getLockSock(profile: string = getOptchatProfile()): string {
++  return join(getProfileDir(profile), "lock.sock");
 +}
 +
 +export const OPTCHAT_DIR = getOptchatDir();
@@ -310,6 +752,63 @@ index 0000000..365fdac
 +export const RUNS_DIR = getRunsDir();
 +export const WINDOWS_SOCK = getWindowsSock();
 +export const LOCK_SOCK = getLockSock();
++
++export function listOptchatProfiles(): string[] {
++  const root = join(getOptchatDir(), "profiles");
++  if (!existsSync(root)) return ["default"];
++  try {
++    const list = readdirSync(root, { withFileTypes: true })
++      .filter((f) => f.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(f.name))
++      .map((f) => f.name)
++      .sort();
++    return list.includes("default") ? list : ["default", ...list];
++  } catch {
++    return ["default"];
++  }
++}
++
++export function createOptchatProfile(name: string): void {
++  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name)) {
++    throw new Error("Profile names: 1–64 lowercase letters, digits, hyphens, or underscores.");
++  }
++  const dir = join(getOptchatDir(), "profiles", name);
++  if (existsSync(dir)) throw new Error(`Profile already exists: ${name}`);
++  mkdirSync(resolve(dir, ".."), { recursive: true, mode: 0o700 });
++  mkdirSync(dir, { mode: 0o700 });
++  const defaultConfig = {
++    compactor: { provider: "cliproxyapi", model: "gemini-3.8-flash-high", thinking: "high" },
++    subagent: { provider: "cliproxyapi", model: "gemini-3.8-flash-high", thinking: "high" },
++    main: { provider: "cliproxyapi", model: "gemini-3.8-flash-high", thinking: "high" },
++    subagentLevels: 2,
++    maxAgents: 8,
++    groupReports: false,
++    previousExchange: true,
++    previousExchangeKB: 16,
++    memorySearch: false,
++    summaryAcceptBytes: 640,
++    jobs: 8,
++    refreshAt: 0.3,
++  };
++  writeFileSync(join(dir, "config.json"), JSON.stringify(defaultConfig, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
++  writeFileSync(join(dir, "AGENTS.md"), `# ${name}\n\nThis is the ${name} profile.\nAdd your personal instructions here.\n`, { encoding: "utf8", mode: 0o600 });
++}
++
++import { isOptchatMainSession } from "./optchat-shared";
++export { isOptchatMainSession };
++
++export function isOptchatMainSessionId(id: string): boolean {
++  if (id.startsWith("optchat_main_")) return true;
++  try {
++    const sessionsDir = join(getAgentDir(), "sessions");
++    for (const p of listOptchatProfiles()) {
++      const main = findMainOptchatSession(sessionsDir, p);
++      if (main && main.sessionId === id) return true;
++    }
++  } catch {
++    // ignore
++  }
++  return false;
++}
 +
 +export interface OptchatRunInfo {
 +  id: string;
@@ -366,47 +865,73 @@ index 0000000..365fdac
 +  return null;
 +}
 +
-+/**
-+ * Finds a subagent's *.jsonl file path in ~/.optchat/profiles/default/runs/
-+ * given either its OptChat run ID (e.g. "a27f4702") or its Pi session ID (UUID).
-+ */
-+export function findOptchatSessionPath(sessionId: string): string | null {
-+  const runsDir = getRunsDir();
-+  if (!existsSync(runsDir)) return null;
-+
++export function findOptchatSubagentProfile(sessionId: string): string | null {
 +  const resolvedId = provisionalMap.get(sessionId)?.realId ?? sessionId;
-+
-+  // Direct check by run ID: runs/<sessionId>.optchat.json
-+  const metadataPath = join(runsDir, `${resolvedId}.optchat.json`);
-+  if (existsSync(metadataPath)) {
++  const profiles = listOptchatProfiles();
++  for (const p of profiles) {
++    const runsDir = getRunsDir(p);
++    if (!existsSync(runsDir)) continue;
++    if (existsSync(join(runsDir, `${resolvedId}.optchat.json`))) return p;
 +    try {
-+      const info = JSON.parse(readFileSync(metadataPath, "utf8")) as OptchatRunInfo;
-+      if (info.sessionFile && existsSync(info.sessionFile)) {
-+        return info.sessionFile;
++      const files = readdirSync(runsDir);
++      const suffix = `_${resolvedId}.jsonl`;
++      for (const f of files) {
++        if (f.endsWith(suffix) || f === `${resolvedId}.jsonl`) return p;
 +      }
-+      const directCandidate = join(runsDir, `${resolvedId}.jsonl`);
-+      if (existsSync(directCandidate)) return directCandidate;
 +    } catch {
 +      // ignore
 +    }
 +  }
++  return null;
++}
 +
-+  // Check by UUID suffix in filename: *_<sessionId>.jsonl
-+  const files = readdirSync(runsDir);
-+  const suffix = `_${resolvedId}.jsonl`;
-+  for (const f of files) {
-+    if (f.endsWith(suffix) || f === `${resolvedId}.jsonl`) {
-+      const full = join(runsDir, f);
-+      return full;
++/**
++ * Finds a subagent's *.jsonl file path in ~/.optchat/profiles/[profile]/runs/
++ * given either its OptChat run ID (e.g. "a27f4702") or its Pi session ID (UUID).
++ */
++export function findOptchatSessionPath(sessionId: string): string | null {
++  const resolvedId = provisionalMap.get(sessionId)?.realId ?? sessionId;
++  const profiles = listOptchatProfiles();
++
++  for (const p of profiles) {
++    const runsDir = getRunsDir(p);
++    if (!existsSync(runsDir)) continue;
++
++    // Direct check by run ID: runs/<sessionId>.optchat.json
++    const metadataPath = join(runsDir, `${resolvedId}.optchat.json`);
++    if (existsSync(metadataPath)) {
++      try {
++        const info = JSON.parse(readFileSync(metadataPath, "utf8")) as OptchatRunInfo;
++        if (info.sessionFile && existsSync(info.sessionFile)) {
++          return info.sessionFile;
++        }
++        const directCandidate = join(runsDir, `${resolvedId}.jsonl`);
++        if (existsSync(directCandidate)) return directCandidate;
++      } catch {
++        // ignore
++      }
 +    }
-+  }
 +
-+  // Check header ID of candidate files
-+  for (const f of files) {
-+    if (!f.endsWith(".jsonl")) continue;
-+    const full = join(runsDir, f);
-+    if (readHeaderId(full) === resolvedId) {
-+      return full;
++    // Check by UUID suffix in filename: *_<sessionId>.jsonl
++    try {
++      const files = readdirSync(runsDir);
++      const suffix = `_${resolvedId}.jsonl`;
++      for (const f of files) {
++        if (f.endsWith(suffix) || f === `${resolvedId}.jsonl`) {
++          return join(runsDir, f);
++        }
++      }
++
++      // Check header ID of candidate files
++      for (const f of files) {
++        if (!f.endsWith(".jsonl")) continue;
++        const full = join(runsDir, f);
++        if (readHeaderId(full) === resolvedId) {
++          return full;
++        }
++      }
++    } catch {
++      // ignore
 +    }
 +  }
 +
@@ -420,39 +945,49 @@ index 0000000..365fdac
 +}
 +
 +/**
-+ * Lists all subagents recorded in ~/.optchat/profiles/default/runs/.
++ * Lists all subagents recorded in ~/.optchat/profiles/<profile>/runs/.
 + */
-+export function listOptchatSubagents(): OptchatSubagentItem[] {
-+  const runsDir = getRunsDir();
-+  if (!existsSync(runsDir)) return [];
-+  const files = readdirSync(runsDir);
++export function listOptchatSubagents(targetProfile?: string): OptchatSubagentItem[] {
++  const profiles = targetProfile ? [targetProfile] : listOptchatProfiles();
 +  const result: OptchatSubagentItem[] = [];
 +
-+  for (const file of files) {
-+    if (!file.endsWith(".optchat.json")) continue;
++  for (const p of profiles) {
++    const runsDir = getRunsDir(p);
++    if (!existsSync(runsDir)) continue;
++    let files: string[];
 +    try {
-+      const content = readFileSync(join(runsDir, file), "utf8");
-+      const run = JSON.parse(content) as OptchatRunInfo;
-+      if (!run || typeof run.id !== "string" || typeof run.task !== "string") continue;
-+
-+      let sessionPath = run.sessionFile;
-+      if (!sessionPath || !existsSync(sessionPath)) {
-+        sessionPath = findOptchatSessionPath(run.id) ?? undefined;
-+      }
-+      if (!sessionPath || !existsSync(sessionPath)) continue;
-+
-+      const headerId = readHeaderId(sessionPath) ?? run.id;
-+      result.push({
-+        run,
-+        sessionId: run.id, // Primary key: use OptChat run ID
-+        sessionPath,
-+      });
++      files = readdirSync(runsDir);
 +    } catch {
-+      // skip
++      continue;
++    }
++
++    for (const file of files) {
++      if (!file.endsWith(".optchat.json")) continue;
++      try {
++        const content = readFileSync(join(runsDir, file), "utf8");
++        const run = JSON.parse(content) as OptchatRunInfo;
++        if (!run || typeof run.id !== "string" || typeof run.task !== "string") continue;
++
++        let sessionPath = run.sessionFile;
++        if (!sessionPath || !existsSync(sessionPath)) {
++          sessionPath = findOptchatSessionPath(run.id) ?? undefined;
++        }
++        if (!sessionPath || !existsSync(sessionPath)) continue;
++
++        const headerId = readHeaderId(sessionPath) ?? run.id;
++        result.push({
++          run,
++          sessionId: headerId,
++          sessionPath,
++        });
++      } catch {
++        // ignore
++      }
 +    }
 +  }
 +
-+  return result.sort((a, b) => (b.run.ended ?? b.run.started) - (a.run.ended ?? a.run.started));
++  result.sort((a, b) => b.run.started - a.run.started);
++  return result;
 +}
 +
 +/**
@@ -492,9 +1027,9 @@ index 0000000..365fdac
 +}
 +
 +/**
-+ * Scans sessionsDir for the main session that is bound to OptChat default profile.
++ * Scans sessionsDir for the main session that is bound to OptChat profile.
 + */
-+export function findMainOptchatSession(sessionsDir: string): { sessionId: string; sessionPath: string } | null {
++export function findMainOptchatSession(sessionsDir: string, profileName: string = getOptchatProfile()): { sessionId: string; sessionPath: string } | null {
 +  if (!existsSync(sessionsDir)) return null;
 +  let candidate: { sessionId: string; sessionPath: string; mtime: number } | null = null;
 +
@@ -514,7 +1049,6 @@ index 0000000..365fdac
 +        const filePath = join(projectPath, f);
 +        try {
 +          const content = readFileSync(filePath, "utf8");
-+          const profileName = getOptchatProfile();
 +          // Fast check before parsing JSON
 +          if (!content.includes('"optchat.profile"') || !content.includes(`"${profileName}"`)) continue;
 +
@@ -603,10 +1137,14 @@ index 0000000..365fdac
 +  private pending = new Map<number, { resolve: (text?: string) => void; reject: (err: Error) => void; timer: NodeJS.Timeout }>();
 +  private closed = false;
 +
++  constructor(private profileName: string = getOptchatProfile()) {
++    super();
++  }
++
 +  async connect(timeoutMs = 5000): Promise<void> {
-+    const sockPath = getWindowsSock();
++    const sockPath = getWindowsSock(this.profileName);
 +    if (!existsSync(sockPath)) {
-+      throw new Error(`OptChat windows.sock does not exist at ${sockPath}. Is ${getOptchatProfile()} profile running?`);
++      throw new Error(`OptChat windows.sock does not exist at ${sockPath}. Is ${this.profileName} profile running?`);
 +    }
 +
 +    return new Promise<void>((resolve, reject) => {
@@ -719,10 +1257,12 @@ index 0000000..365fdac
 +  readonly cwd: string;
 +  private lastStreamingText = "";
 +  private seenToolIds = new Set<string>();
++  private profileName: string;
 +
 +  constructor(subagentId: string, cwd: string) {
 +    this.subagentId = subagentId;
 +    this.cwd = cwd;
++    this.profileName = findOptchatSubagentProfile(subagentId) ?? getOptchatProfile();
 +  }
 +
 +  setRealSubagentId(realId: string) {
@@ -844,7 +1384,8 @@ index 0000000..365fdac
 +    if (this.subagentId.startsWith("subagent_")) {
 +      return;
 +    }
-+    const client = new OptchatSocketClient();
++    this.profileName = findOptchatSubagentProfile(this.subagentId) ?? this.profileName;
++    const client = new OptchatSocketClient(this.profileName);
 +    await client.connect();
 +    this.adoptClient(client);
 +
@@ -1028,8 +1569,30 @@ index 0000000..365fdac
 +  task: string,
 +  cwd: string,
 +  existingSession?: OptchatSubagentSession,
++  profile: string = getOptchatProfile(),
 +): Promise<{ subagentId: string; session: OptchatSubagentSession }> {
-+  const client = new OptchatSocketClient();
++  const sockPath = getWindowsSock(profile);
++  if (!existsSync(sockPath)) {
++    try {
++      const { startRpcSession } = await import("./rpc-manager");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const mainOpt = findMainOptchatSession(sessionsDir, profile);
++      if (mainOpt) {
++        await startRpcSession(mainOpt.sessionId, mainOpt.sessionPath, homedir()).catch(() => {});
++      } else {
++        const tempKey = `__init_optchat_${profile}_${randomUUID().slice(0, 8)}`;
++        await startRpcSession(tempKey, "", homedir(), { profile }).catch(() => {});
++      }
++      for (let i = 0; i < 30; i++) {
++        if (existsSync(sockPath)) break;
++        await new Promise((r) => setTimeout(r, 100));
++      }
++    } catch {
++      // ignore
++    }
++  }
++
++  const client = new OptchatSocketClient(profile);
 +  await client.connect();
 +
 +  let childId = "";
@@ -1083,6 +1646,41 @@ index 0000000..365fdac
 + */
 +export async function handleOptchatAgentPost(id: string, body: any): Promise<NextResponse | null> {
 +  if (!isOptchatEnabled()) return null;
++
++  if (id.startsWith("optchat_main_")) {
++    const profileName = id.replace("optchat_main_", "");
++    const provCwd = typeof body?.cwd === "string" ? body.cwd : homedir();
++    if (body?.type === "get_state") {
++      return NextResponse.json({
++        running: false,
++        state: {
++          model: { provider: "cliproxyapi", id: "gemini-3.8-flash-high" },
++          thinkingLevel: "high",
++          isStreaming: false,
++          isPromptRunning: false,
++        },
++      });
++    }
++    if (body?.type === "prompt") {
++      const { startRpcSession } = await import("./rpc-manager");
++      const tempKey = `__new__${randomUUID()}`;
++      const { session, realSessionId } = await startRpcSession(tempKey, "", provCwd, {
++        profile: profileName,
++      });
++      const result = await session.send(body);
++      invalidateSessionListCache();
++      return NextResponse.json({
++        success: true,
++        sessionId: realSessionId,
++        data: result,
++      });
++    }
++    if (body?.type === "get_tools" || body?.type === "get_commands") {
++      return NextResponse.json({ success: true, data: [] });
++    }
++    return NextResponse.json({ success: true });
++  }
++
 +  const isSubagent = id.startsWith("subagent_") || !!findOptchatSessionPath(id);
 +  if (!isSubagent) return null;
 +
@@ -1091,7 +1689,7 @@ index 0000000..365fdac
 +    const provCwd = getProvisionalCwd(id);
 +    const cwd = typeof body.cwd === "string" ? body.cwd : provCwd ?? homedir();
 +    const existingSession = getSubagentSession(id);
-+    const { subagentId, session } = await startOptchatSubagent(task, cwd, existingSession);
++    const { subagentId, session } = await startOptchatSubagent(task, cwd, existingSession, getOptchatProfile());
 +    bindProvisionalSubagent(id, subagentId, session);
 +    invalidateSessionListCache();
 +    return NextResponse.json({ success: true, data: { sessionId: subagentId } });
@@ -1108,6 +1706,17 @@ index 0000000..365fdac
 + */
 +export async function handleOptchatAgentGet(id: string): Promise<NextResponse | null> {
 +  if (!isOptchatEnabled()) return null;
++  if (id.startsWith("optchat_main_")) {
++    return NextResponse.json({
++      running: false,
++      state: {
++        model: { provider: "cliproxyapi", id: "gemini-3.8-flash-high" },
++        thinkingLevel: "high",
++        isStreaming: false,
++        isPromptRunning: false,
++      },
++    });
++  }
 +  const isSubagent = id.startsWith("subagent_") || !!findOptchatSessionPath(id);
 +  if (!isSubagent) return null;
 +
@@ -1187,44 +1796,111 @@ index 0000000..365fdac
 +): Promise<SessionInfo[]> {
 +  if (!isOptchatEnabled()) return sessions;
 +
-+  const profileName = getOptchatProfile();
++  const profiles = listOptchatProfiles();
 +  const sessionsDir = join(getAgentDir(), "sessions");
-+  const mainOptchat = findMainOptchatSession(sessionsDir);
-+  const defaultId = mainOptchat?.sessionId;
-+  const mainSession = (defaultId ? sessions.find((s) => s.id === defaultId) : null)
-+    ?? (profileName === "default" ? sessions.find((s) => s.id === "01a18094-8531-7697-9955-ebdb1c062c43") : null);
++  const result: SessionInfo[] = [];
 +
-+  let labeledMain: SessionInfo;
-+  if (mainSession) {
-+    labeledMain = {
-+      ...mainSession,
-+      name: `OptChat (${profileName})`,
-+    };
-+  } else {
-+    labeledMain = {
-+      id: `optchat_main_${profileName}`,
-+      path: "",
-+      cwd: homedir(),
-+      name: `OptChat (${profileName})`,
-+      created: new Date().toISOString(),
-+      modified: new Date().toISOString(),
-+      messageCount: 0,
-+      firstMessage: "",
-+      transient: false,
-+    };
++  for (const profileName of profiles) {
++    const mainOptchat = findMainOptchatSession(sessionsDir, profileName);
++    const defaultId = mainOptchat?.sessionId;
++    const mainSession = (defaultId ? sessions.find((s) => s.id === defaultId) : null)
++      ?? (profileName === "default" ? sessions.find((s) => s.id === "01a18777-3808-7690-af6f-a0e2fd9ffed4" || s.id === "01a18094-8531-7697-9955-ebdb1c062c43") : null);
++
++    let labeledMain: SessionInfo;
++    if (mainSession) {
++      labeledMain = {
++        ...mainSession,
++        name: `OptChat (${profileName})`,
++      };
++    } else {
++      labeledMain = {
++        id: `optchat_main_${profileName}`,
++        path: "",
++        cwd: homedir(),
++        name: `OptChat (${profileName})`,
++        created: new Date().toISOString(),
++        modified: new Date().toISOString(),
++        messageCount: 0,
++        firstMessage: "",
++        transient: false,
++      };
++    }
++    result.push(labeledMain);
++
++    const subagentsList = listOptchatSubagents(profileName);
++    for (const item of subagentsList) {
++      if (item.run.state === "running") runningSessionIds.add(item.sessionId);
++      if (item.run.state === "waiting") awaitingInputSessionIds.add(item.sessionId);
++      result.push(optchatSubagentToSessionInfo(item, labeledMain.id));
++    }
 +  }
 +
-+  const subagentsList = listOptchatSubagents();
-+  const subagents = subagentsList.map((item) => {
-+    if (item.run.state === "running") runningSessionIds.add(item.sessionId);
-+    if (item.run.state === "waiting") awaitingInputSessionIds.add(item.sessionId);
-+    return optchatSubagentToSessionInfo(item, labeledMain.id);
-+  });
-+
-+  const subagentsWithProjects = await attachSessionProjectInfo(subagents);
-+  return [labeledMain, ...subagentsWithProjects];
++  const subagentsWithProjects = await attachSessionProjectInfo(result);
++  return subagentsWithProjects;
 +}
 +
+diff --git a/lib/optchat-shared.ts b/lib/optchat-shared.ts
+new file mode 100644
+index 0000000..c09d2e7
+--- /dev/null
++++ b/lib/optchat-shared.ts
+@@ -0,0 +1,14 @@
++/**
++ * Shared OptChat helpers safe for both client and server components.
++ */
++
++export function isOptchatMainSession(
++  session: { id?: string; name?: string } | null | undefined,
++): boolean {
++  if (!session) return false;
++  const id = session.id ?? "";
++  const name = session.name ?? "";
++  if (id.startsWith("optchat_main_")) return true;
++  if (/^OptChat\s*\([^)]+\)$/.test(name.trim())) return true;
++  return false;
++}
+diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
+index 5119d66..4daa984 100644
+--- a/lib/rpc-manager.ts
++++ b/lib/rpc-manager.ts
+@@ -222,6 +222,7 @@ export interface RpcSessionStartOptions {
+   initialModel?: { provider: string; modelId: string };
+   allowInitialModelFallback?: boolean;
+   thinkingLevel?: ThinkingLevel;
++  profile?: string;
+ }
+ 
+ const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
+@@ -2468,6 +2469,9 @@ export async function startRpcSession(
+   } else {
+     if (!cwd) throw new Error("cwd is required for a new session");
+     sessionManager = SessionManager.create(cwd, undefined);
++    if (options.profile) {
++      sessionManager.appendCustomEntry("optchat.profile", { name: options.profile });
++    }
+   }
+   const sessionCwd = sessionManager.getCwd();
+   const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
+diff --git a/lib/session-delete.ts b/lib/session-delete.ts
+index e7736d7..470fb80 100644
+--- a/lib/session-delete.ts
++++ b/lib/session-delete.ts
+@@ -15,6 +15,7 @@
+ 
+ import { readdirSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+ import { dirname, join } from "path";
++import { isOptchatMainSessionId } from "./optchat-bridge";
+ import { abortSubagent, getRpcSession, getRpcSessionInfos, getRunningRpcSessionIds } from "./rpc-manager";
+ import {
+   invalidateSessionListCache,
+@@ -60,6 +61,7 @@ export async function deleteSessions(
+   const targets = new Map<string, string>();
+   const missing: string[] = [];
+   for (const id of new Set(ids)) {
++    if (isOptchatMainSessionId(id)) continue;
+     const filePath = await resolveSessionPath(id);
+     if (filePath) targets.set(id, filePath);
+     else missing.push(id);
 diff --git a/lib/session-reader.ts b/lib/session-reader.ts
 index 6b8ee45..48499cb 100644
 --- a/lib/session-reader.ts
@@ -1276,6 +1952,27 @@ index 6b8ee45..48499cb 100644
    // The filename is only a candidate hint; the bounded header check remains
    // authoritative so future layouts and malformed files use the full fallback.
    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
+diff --git a/lib/session-tree.ts b/lib/session-tree.ts
+index 89560fb..22d9069 100644
+--- a/lib/session-tree.ts
++++ b/lib/session-tree.ts
+@@ -21,6 +21,7 @@ import { listSessionFamilies, type SessionFamily } from "./session-family";
+ import { storedProjectName, type ProjectMovePosition, type SessionUiFamilyState, type SessionUiState } from "./session-ui-state-shared";
+ import type { SessionInfo } from "./types";
+ import { workspaceKeyOf } from "./workspace-memory";
++import { isOptchatMainSession } from "./optchat-shared";
+ 
+ export type SidebarLayout = "desktop" | "mobile";
+ export type SidebarRowKind =
+@@ -667,7 +668,7 @@ export function familiesToDelete(
+   const ids: string[] = [];
+   let running = 0;
+   for (const family of listSessionFamilies(input.sessions)) {
+-    if (familyProjectKey(family) !== projectKey || family.root.transient) continue;
++    if (familyProjectKey(family) !== projectKey || family.root.transient || isOptchatMainSession(family.root)) continue;
+     if (anyMemberIn(family, input.runningIds) || (input.awaitingIds && anyMemberIn(family, input.awaitingIds))) {
+       running++;
+       continue;
 diff --git a/lib/sidebar-actions.test.mjs b/lib/sidebar-actions.test.mjs
 index 8a086d9..d55da8a 100644
 --- a/lib/sidebar-actions.test.mjs
