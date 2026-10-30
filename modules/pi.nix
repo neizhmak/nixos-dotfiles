@@ -31,15 +31,11 @@ let
       url = piOptchatData.tarball;
       hash = piOptchatData.hash;
     };
-    nativeBuildInputs = [ pkgs.gnutar ];
+    nativeBuildInputs = [ pkgs.gnutar pkgs.patch ];
     dontBuild = true;
-    postPatch = ''
-      substituteInPlace src/profiles.ts \
-        --replace-fail "provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium'" "provider: 'cliproxyapi', model: 'gemini-3.5-flash-lite', thinking: 'low'" \
-        --replace-fail "provider: 'anthropic', model: 'claude-opus-5-5', thinking: 'high'" "provider: 'cliproxyapi', model: 'claude-sonnet-4-6', thinking: 'high'"
-      substituteInPlace src/index.ts \
-        --replace-fail "const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {" "const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => { const autoProfile = listProfiles().includes('default') ? 'default' : undefined; if (ctx.mode !== 'tui') return process.env.PI_OPTCHAT_DEFAULT_PROFILE ?? autoProfile;"
-    '';
+    patches = [
+      cfg.piOptchat.patchFile
+    ];
     installPhase = ''
       mkdir -p "$out/lib/node_modules/pi-optchat"
       cp -r . "$out/lib/node_modules/pi-optchat/"
@@ -78,7 +74,9 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider" ]; then
       ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider"
     fi
-    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-optchat" ]; then
+    if [ -d "${cfg.piOptchat.packageDir}" ]; then
+      ln -sfn "${cfg.piOptchat.packageDir}" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
+    elif [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-optchat" ]; then
       ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
     fi
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/append-brief.ts" ]; then
@@ -204,7 +202,11 @@ in {
       ${pkgs.coreutils}/bin/ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$agent_dir/extensions/pi-cliproxyapi-provider"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-cliproxyapi-provider"
 
-      ${pkgs.coreutils}/bin/ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$agent_dir/extensions/pi-optchat"
+      if [ -d "${cfg.piOptchat.packageDir}" ]; then
+        ${pkgs.coreutils}/bin/ln -sfn "${cfg.piOptchat.packageDir}" "$agent_dir/extensions/pi-optchat"
+      else
+        ${pkgs.coreutils}/bin/ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$agent_dir/extensions/pi-optchat"
+      fi
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-optchat"
 
       ${pkgs.coreutils}/bin/ln -sfn "${appendBriefExt}" "$agent_dir/extensions/append-brief.ts"

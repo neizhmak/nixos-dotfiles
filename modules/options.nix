@@ -18,6 +18,18 @@ in {
       enable = mkOption { type = types.bool; default = cfg.platform == "wsl"; };
       reconcileOnSwitch = mkOption { type = types.bool; default = true; };
     };
+    piOptchat = {
+      packageDir = mkOption {
+        type = types.str;
+        default = "/home/${cfg.user}/workspaces/pi-optchat";
+        description = "Path to pi-optchat workspace fork";
+      };
+      patchFile = mkOption {
+        type = types.path;
+        default = ../patches/pi-optchat.patch;
+        description = "Resilience and persistence patch for pi-optchat";
+      };
+    };
     piWeb = {
       enable = mkOption { type = types.bool; default = true; description = "Enable Pi Web UI service"; };
       port = mkOption { type = types.port; default = 30141; description = "Pi Web UI port"; };
