@@ -517,7 +517,7 @@ index 909cd98..7ea6e4e 100644
        },
        { headers: { "Cache-Control": "no-store" } },
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..0b87978 100644
+index 0b8f66a..42d25da 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
 @@ -940,6 +940,7 @@ a.session-tree-main {
@@ -581,7 +581,7 @@ index 0b8f66a..0b87978 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1099,6 +1142,26 @@ a.session-tree-main {
+@@ -1099,6 +1142,51 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
@@ -603,6 +603,31 @@ index 0b8f66a..0b87978 100644
 +  overflow: hidden;
 +  clip: rect(0 0 0 0);
 +  white-space: nowrap;
++}
++
++/* On mobile (drawer width 280px), tabs and new collapse at fit 2 leaving plenty of room for profile name */
++@media (max-width: 640px) {
++  .sidebar-header[data-fit="2"] .sidebar-profile-button {
++    width: auto;
++    padding: 0 6px;
++  }
++
++  .sidebar-header[data-fit="2"] .sidebar-profile-name {
++    position: static;
++    width: auto;
++    height: auto;
++    overflow: hidden;
++    clip: auto;
++    max-width: 80px;
++    white-space: nowrap;
++  }
++
++  .sidebar-header[data-fit="2"] .sidebar-profile-chevron {
++    position: static;
++    width: auto;
++    height: auto;
++    clip: auto;
++  }
 +}
 +
  .sidebar-new-button:focus-visible,
