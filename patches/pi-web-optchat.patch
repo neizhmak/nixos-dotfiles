@@ -76,10 +76,10 @@ index 0a9184a..f394d33 100644
      if ((provider && !modelId) || (!provider && modelId)) {
 diff --git a/app/api/optchat/profiles/route.ts b/app/api/optchat/profiles/route.ts
 new file mode 100644
-index 0000000..15eecc3
+index 0000000..ae67329
 --- /dev/null
 +++ b/app/api/optchat/profiles/route.ts
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,144 @@
 +import { NextResponse } from "next/server";
 +import {
 +  listOptchatProfiles,
@@ -94,11 +94,23 @@ index 0000000..15eecc3
 +import { invalidateSessionListCache } from "@/lib/session-reader";
 +import { join } from "node:path";
 +
++export const dynamic = "force-dynamic";
++
++function noCacheJson(data: unknown, init?: ResponseInit) {
++  return NextResponse.json(data, {
++    ...init,
++    headers: {
++      "Cache-Control": "no-store, no-cache, must-revalidate",
++      ...(init?.headers || {}),
++    },
++  });
++}
++
 +export async function GET() {
 +  if (!isOptchatEnabled()) {
-+    return NextResponse.json({ profiles: ["default"], active: "default" });
++    return noCacheJson({ profiles: ["default"], active: "default" });
 +  }
-+  return NextResponse.json({
++  return noCacheJson({
 +    profiles: listOptchatProfiles(),
 +    active: getActiveOptchatProfile(),
 +  });
@@ -106,7 +118,7 @@ index 0000000..15eecc3
 +
 +export async function POST(req: Request) {
 +  if (!isOptchatEnabled()) {
-+    return NextResponse.json({ error: "OptChat is not enabled" }, { status: 400 });
++    return noCacheJson({ error: "OptChat is not enabled" }, { status: 400 });
 +  }
 +  try {
 +    const body = (await req.json()) as { action?: string; name?: string };
@@ -114,15 +126,19 @@ index 0000000..15eecc3
 +    const name = (body.name || "").trim().toLowerCase();
 +
 +    if (!name) {
-+      return NextResponse.json({ error: "Profile name is required" }, { status: 400 });
++      return noCacheJson({ error: "Profile name is required" }, { status: 400 });
 +    }
 +
 +    if (action === "select") {
++      const existing = listOptchatProfiles();
++      if (!existing.includes(name)) {
++        return noCacheJson({ error: `Profile "${name}" does not exist`, profiles: existing }, { status: 404 });
++      }
 +      setActiveOptchatProfile(name);
 +      const sessionsDir = join(getAgentDir(), "sessions");
 +      const main = ensureMainOptchatSession(sessionsDir, name);
 +      invalidateSessionListCache();
-+      return NextResponse.json({ success: true, active: name, sessionId: main.sessionId });
++      return noCacheJson({ success: true, active: name, profiles: existing, sessionId: main.sessionId });
 +    }
 +
 +    if (action === "create") {
@@ -131,7 +147,7 @@ index 0000000..15eecc3
 +      const sessionsDir = join(getAgentDir(), "sessions");
 +      const main = ensureMainOptchatSession(sessionsDir, name);
 +      invalidateSessionListCache();
-+      return NextResponse.json({
++      return noCacheJson({
 +        success: true,
 +        name,
 +        profiles: listOptchatProfiles(),
@@ -142,14 +158,14 @@ index 0000000..15eecc3
 +
 +    if (action === "delete") {
 +      if (name === "default") {
-+        return NextResponse.json({ error: "Cannot delete the default profile" }, { status: 400 });
++        return noCacheJson({ error: "Cannot delete the default profile" }, { status: 400 });
 +      }
 +      deleteOptchatProfile(name);
 +      const active = getActiveOptchatProfile();
 +      const sessionsDir = join(getAgentDir(), "sessions");
 +      const main = ensureMainOptchatSession(sessionsDir, active);
 +      invalidateSessionListCache();
-+      return NextResponse.json({
++      return noCacheJson({
 +        success: true,
 +        deleted: name,
 +        profiles: listOptchatProfiles(),
@@ -158,9 +174,9 @@ index 0000000..15eecc3
 +      });
 +    }
 +
-+    return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
++    return noCacheJson({ error: `Unknown action: ${action}` }, { status: 400 });
 +  } catch (error) {
-+    return NextResponse.json(
++    return noCacheJson(
 +      { error: error instanceof Error ? error.message : String(error) },
 +      { status: 400 },
 +    );
@@ -169,7 +185,7 @@ index 0000000..15eecc3
 +
 +export async function DELETE(req: Request) {
 +  if (!isOptchatEnabled()) {
-+    return NextResponse.json({ error: "OptChat is not enabled" }, { status: 400 });
++    return noCacheJson({ error: "OptChat is not enabled" }, { status: 400 });
 +  }
 +  try {
 +    const url = new URL(req.url);
@@ -184,17 +200,17 @@ index 0000000..15eecc3
 +      }
 +    }
 +    if (!name) {
-+      return NextResponse.json({ error: "Profile name is required" }, { status: 400 });
++      return noCacheJson({ error: "Profile name is required" }, { status: 400 });
 +    }
 +    if (name === "default") {
-+      return NextResponse.json({ error: "Cannot delete the default profile" }, { status: 400 });
++      return noCacheJson({ error: "Cannot delete the default profile" }, { status: 400 });
 +    }
 +    deleteOptchatProfile(name);
 +    const active = getActiveOptchatProfile();
 +    const sessionsDir = join(getAgentDir(), "sessions");
 +    const main = ensureMainOptchatSession(sessionsDir, active);
 +    invalidateSessionListCache();
-+    return NextResponse.json({
++    return noCacheJson({
 +      success: true,
 +      deleted: name,
 +      profiles: listOptchatProfiles(),
@@ -202,7 +218,7 @@ index 0000000..15eecc3
 +      sessionId: main.sessionId,
 +    });
 +  } catch (error) {
-+    return NextResponse.json(
++    return noCacheJson(
 +      { error: error instanceof Error ? error.message : String(error) },
 +      { status: 400 },
 +    );
@@ -604,7 +620,7 @@ index 37ce576..ac52c1f 100644
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
 diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
-index 2fec0df..9bb1703 100644
+index 2fec0df..d572a8c 100644
 --- a/components/SessionSidebar.tsx
 +++ b/components/SessionSidebar.tsx
 @@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -648,7 +664,7 @@ index 2fec0df..9bb1703 100644
            setSelectedCwd(target.cwd);
            onSelectSession(target, true);
            return;
-@@ -1294,6 +1302,41 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1294,6 +1302,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      setSelectedCwd(cwd);
    }, []);
  
@@ -657,7 +673,32 @@ index 2fec0df..9bb1703 100644
 +
 +  const refreshOptchatProfiles = useCallback(async () => {
 +    try {
-+      const res = await fetch("/api/optchat/profiles");
++      const res = await fetch("/api/optchat/profiles", { cache: "no-store" });
++      if (res.ok) {
++        const data = (await res.json()) as { profiles?: string[]; active?: string };
++        if (Array.isArray(data.profiles) && data.profiles.length > 0) {
++          setOptchatProfiles(data.profiles);
++        }
++        if (typeof data.active === "string") {
++          setActiveProfile(data.active);
++        }
++        return data;
++      }
++    } catch {
++      // ignore
++    }
++    return null;
++  }, []);
++
++  useEffect(() => {
++    void refreshOptchatProfiles();
++  }, [refreshOptchatProfiles]);
++
++  const handleOpenProfileMenu = useCallback(async (event: ReactMouseEvent<HTMLButtonElement>) => {
++    event.stopPropagation();
++    const button = event.currentTarget;
++    try {
++      const res = await fetch("/api/optchat/profiles", { cache: "no-store" });
 +      if (res.ok) {
 +        const data = (await res.json()) as { profiles?: string[]; active?: string };
 +        if (Array.isArray(data.profiles) && data.profiles.length > 0) {
@@ -670,27 +711,17 @@ index 2fec0df..9bb1703 100644
 +    } catch {
 +      // ignore
 +    }
-+  }, []);
-+
-+  useEffect(() => {
-+    void refreshOptchatProfiles();
-+  }, [refreshOptchatProfiles]);
-+
-+  const handleOpenProfileMenu = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
-+    event.stopPropagation();
-+    void refreshOptchatProfiles();
-+    const button = event.currentTarget;
 +    setMenu({
 +      kind: "optchat-profiles",
 +      anchor: buttonAnchor(button, "start"),
 +      opener: button,
 +    });
-+  }, [refreshOptchatProfiles]);
++  }, []);
 +
    // Clicking a session moves the effective cwd to that session's worktree.
    // Done on the click path (not via the selectedCwd prop sync) so it also
    // works when the prop value won't change — e.g. re-clicking the already
-@@ -1301,6 +1344,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1301,6 +1359,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number, options?: SelectSessionOptions) => {
      setAllSessions((current) => current.some((session) => session.id === s.id) ? current : [s, ...current]);
      if (s.cwd) setSelectedCwd(s.cwd);
@@ -707,7 +738,7 @@ index 2fec0df..9bb1703 100644
      onSelectSession(s, false, entryId, blockIndex, options);
    }, [onSelectSession]);
  
-@@ -1732,7 +1785,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1732,7 +1800,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    }, []);
  
    const archiveFamilies = useCallback((families: readonly SessionFamily[]) => {
@@ -716,7 +747,7 @@ index 2fec0df..9bb1703 100644
      if (archivable.length === 0) return;
      const snapshot = snapshotUiState(archivable.map((family) => family.root.id));
      // Archived means dealt with: its unread markers go, and Undo brings them back.
-@@ -1780,6 +1833,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1780,6 +1848,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // The row's archive button. A running family would come straight back, so
    // it is not archived (the row offers no button for it either).
    const archiveFamily = useCallback((family: SessionFamily) => {
@@ -724,7 +755,7 @@ index 2fec0df..9bb1703 100644
      if (familyIds(family).some((id) => runningSessionIds.has(id))) return;
      archiveFamilies([family]);
    }, [archiveFamilies, runningSessionIds]);
-@@ -1861,7 +1915,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1861,7 +1930,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    const performDelete = useCallback(async (family: SessionFamily) => {
      const session = family.root;
@@ -733,7 +764,7 @@ index 2fec0df..9bb1703 100644
      setConfirmDeleteRootId((current) => (current === session.id ? null : current));
      try {
        // The server deletes the family's subagent sessions with it.
-@@ -1875,6 +1929,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1875,6 +1944,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
    const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
@@ -741,7 +772,7 @@ index 2fec0df..9bb1703 100644
      if (shiftKey) {
        void performDelete(family);
      } else {
-@@ -1996,9 +2051,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1996,9 +2066,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        case "fork": void forkFamily(row); break;
        case "mark-read": markFamilyRead(family, true); break;
        case "mark-unread": markFamilyRead(family, false); break;
@@ -761,7 +792,7 @@ index 2fec0df..9bb1703 100644
      }
    };
  
-@@ -2303,21 +2366,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2303,21 +2381,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
    }, [filesShown, filesFocusRequest]);
  
@@ -803,7 +834,7 @@ index 2fec0df..9bb1703 100644
  
    const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
      const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
-@@ -2597,6 +2665,138 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2597,6 +2680,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      menuItems = archiveMenuItems();
      if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
      menuWidth = 280;
@@ -832,10 +863,14 @@ index 2fec0df..9bb1703 100644
 +                headers: { "Content-Type": "application/json" },
 +                body: JSON.stringify({ action: "delete", name: p }),
 +              });
-+              const data = (await res.json()) as { success?: boolean; error?: string; active?: string };
++              const data = (await res.json()) as { success?: boolean; error?: string; profiles?: string[]; active?: string };
 +              if (res.ok && data.success) {
 +                showToast(`Profile "${p}" deleted`);
-+                await refreshOptchatProfiles();
++                if (Array.isArray(data.profiles) && data.profiles.length > 0) {
++                  setOptchatProfiles(data.profiles);
++                } else {
++                  await refreshOptchatProfiles();
++                }
 +                const nextActive = data.active || "default";
 +                setActiveProfile(nextActive);
 +                const fresh = await loadSessions(false, true);
@@ -857,6 +892,7 @@ index 2fec0df..9bb1703 100644
 +                }
 +              } else {
 +                showToast(`Error: ${data.error || "Failed to delete profile"}`);
++                await refreshOptchatProfiles();
 +              }
 +            } catch (e) {
 +              showToast(`Error deleting profile: ${String(e)}`);
@@ -865,11 +901,21 @@ index 2fec0df..9bb1703 100644
 +        } : undefined,
 +        onSelect: async () => {
 +          try {
-+            await fetch("/api/optchat/profiles", {
++            const res = await fetch("/api/optchat/profiles", {
 +              method: "POST",
 +              headers: { "Content-Type": "application/json" },
 +              body: JSON.stringify({ action: "select", name: p }),
 +            });
++            const data = (await res.json()) as { success?: boolean; error?: string; profiles?: string[]; active?: string };
++            if (!res.ok || !data.success) {
++              showToast(`Error: ${data.error || "Profile does not exist"}`);
++              if (Array.isArray(data.profiles)) setOptchatProfiles(data.profiles);
++              else await refreshOptchatProfiles();
++              return;
++            }
++            if (Array.isArray(data.profiles) && data.profiles.length > 0) {
++              setOptchatProfiles(data.profiles);
++            }
 +            setActiveProfile(p);
 +            const fresh = await loadSessions(false, true);
 +            const target = (fresh || []).find((s) => s.name === `OptChat (${p})` || s.id === `optchat_main_${p}`);
@@ -909,10 +955,15 @@ index 2fec0df..9bb1703 100644
 +              headers: { "Content-Type": "application/json" },
 +              body: JSON.stringify({ action: "create", name: trimmed }),
 +            });
-+            const data = (await res.json()) as { success?: boolean; error?: string };
++            const data = (await res.json()) as { success?: boolean; error?: string; profiles?: string[] };
 +            if (res.ok && data.success) {
 +              showToast(`Profile "${trimmed}" created`);
-+              await refreshOptchatProfiles();
++              if (Array.isArray(data.profiles) && data.profiles.length > 0) {
++                setOptchatProfiles(data.profiles);
++              } else {
++                await refreshOptchatProfiles();
++              }
++              setActiveProfile(trimmed);
 +              const fresh = await loadSessions(false, true);
 +              const target = (fresh || []).find((s) => s.name === `OptChat (${trimmed})` || s.id === `optchat_main_${trimmed}`);
 +              if (target) {
@@ -942,7 +993,7 @@ index 2fec0df..9bb1703 100644
    }
  
    // The tree row (and the button in it) that the open menu belongs to.
-@@ -2847,6 +3047,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2847,6 +3082,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
            </div>
          )}
          <span className="sidebar-header-spacer" />
@@ -1023,11 +1074,11 @@ index 6764739..b9a3b1e 100644
            setIsCompacting(true);
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..976913a
+index 0000000..e8823b7
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1287 @@
-+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+@@ -0,0 +1,1297 @@
++import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
 +import { createConnection, type Socket } from "node:net";
@@ -1190,7 +1241,12 @@ index 0000000..976913a
 +          if (!f.endsWith(".jsonl")) continue;
 +          const filePath = join(projectPath, f);
 +          try {
-+            const content = readFileSync(filePath, "utf8");
++            // Read first 64KB where optchat.profile entry is stored
++            const fd = openSync(filePath, "r");
++            const buf = Buffer.alloc(65536);
++            const bytesRead = readSync(fd, buf, 0, 65536, 0);
++            closeSync(fd);
++            const content = buf.toString("utf8", 0, bytesRead);
 +            if (content.includes('"optchat.profile"') && (content.includes(`"${name}"`) || content.includes(`"name":"${name}"`) || content.includes(`"name": "${name}"`))) {
 +              rmSync(filePath, { force: true });
 +            }
@@ -1521,6 +1577,11 @@ index 0000000..976913a
 +): { sessionId: string; sessionPath: string } {
 +  const existing = findMainOptchatSession(sessionsDir, profileName);
 +  if (existing) return existing;
++
++  // Do not create ghost session files on disk for profiles that do not exist
++  if (profileName !== "default" && !listOptchatProfiles().includes(profileName)) {
++    return { sessionId: `optchat_main_${profileName}`, sessionPath: "" };
++  }
 +
 +  const sm = SessionManager.create(homedir(), undefined);
 +  sm.appendCustomEntry("optchat.profile", { name: profileName });
