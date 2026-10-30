@@ -84,6 +84,10 @@ let
           PATCH_SUCCESS=0
           if $GIT apply --3way "$PATCH_FILE"; then
             echo "[pi-web-sync] 3-way patch applied successfully. Verifying build..."
+            if [ -f "$PACKAGE_DIR/scripts/merge-theme.mjs" ]; then
+              echo "[pi-web-sync] Running theme merge script..."
+              $NODE "$PACKAGE_DIR/scripts/merge-theme.mjs"
+            fi
             $GIT add -A
             $GIT commit -m "chore(optchat): auto-patch upstream $TARGET_REF ($TARGET_SHA)" || true
 
@@ -129,6 +133,9 @@ let
     if [ ! -d "$PACKAGE_DIR/.next" ]; then
       echo "[pi-web-sync] Building pi-web in $PACKAGE_DIR..."
       cd "$PACKAGE_DIR"
+      if [ -f "$PACKAGE_DIR/scripts/merge-theme.mjs" ]; then
+        $NODE "$PACKAGE_DIR/scripts/merge-theme.mjs"
+      fi
       $NPM run build
     fi
   '';
