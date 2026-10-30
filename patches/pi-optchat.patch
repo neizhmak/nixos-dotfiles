@@ -1,8 +1,8 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..d7bd6c3 100644
+index d80e546..0a4f045 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
-@@ -399,11 +399,23 @@ export class Children {
+@@ -399,11 +399,19 @@ export class Children {
    private async execute(live: LiveRun, prompt: string) {
      const { session, info } = live;
      try {
@@ -17,29 +17,22 @@ index d80e546..d7bd6c3 100644
 +      try {
 +        await session.prompt(prompt);
 +      } catch (err) {
-+        if (info.connected) {
-+          this.warn(`Initial subagent prompt error for ${info.id}: ${String(err)}`);
-+          transition(info, 'paused');
-+          this.save(info);
-+        } else {
-+          throw err;
-+        }
++        this.warn(`Initial subagent prompt error for ${info.id}: ${String(err)}`);
++        transition(info, 'paused');
++        this.save(info);
 +      }
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -440,12 +452,29 @@ export class Children {
+@@ -440,17 +448,37 @@ export class Children {
          }
          const last = session.messages.findLast(m => m.role === 'assistant');
          // An error ends the turn, not the run: children still at work report to it and it answers them, as the main agent does.
 -        if (!paused && last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') && !live.pendingReports.length && !this.directChildren(info.id).length) break;
 +        if (!paused && last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted')) {
-+          if (info.connected) {
-+            transition(info, 'paused');
-+            this.save(info);
-+            continue;
-+          }
-+          if (!live.pendingReports.length && !this.directChildren(info.id).length) break;
++          transition(info, 'paused');
++          this.save(info);
++          continue;
 +        }
          if (live.pendingGuidance.length) {
            transition(info, 'running'); this.save(info);
@@ -49,28 +42,74 @@ index d80e546..d7bd6c3 100644
 +          try {
 +            await session.prompt(live.prompting.text);
 +          } catch (err) {
-+            if (info.connected) {
-+              this.warn(`Subagent prompt error for ${info.id}: ${String(err)}`);
-+              transition(info, 'paused');
-+              this.save(info);
-+              continue;
-+            }
-+            throw err;
++            this.warn(`Subagent prompt error for ${info.id}: ${String(err)}`);
++            transition(info, 'paused');
++            this.save(info);
++            continue;
 +          } finally { live.prompting = undefined; }
            continue;
          }
          if (live.pendingReports.length) {
-@@ -476,8 +505,7 @@ export class Children {
+           transition(info, 'running'); this.save(info);
+-          await session.prompt(live.pendingReports.splice(0).join('\n\n'));
++          const reports = live.pendingReports.splice(0).join('\n\n');
++          try {
++            await session.prompt(reports);
++          } catch (err) {
++            this.warn(`Subagent report prompt error for ${info.id}: ${String(err)}`);
++            live.pendingReports.unshift(reports);
++            transition(info, 'paused');
++            this.save(info);
++            continue;
++          }
+           continue;
+         }
+         const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
+@@ -466,8 +494,14 @@ export class Children {
+       info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
+         : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
+     } catch (error) {
+-      transition(info, info.state === 'stopping' ? 'stopped' : 'failed');
+-      info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, session.getLastAssistantText()) : `${info.state}: ${String(error)}`;
++      if (this.closing || info.state === 'stopping') {
++        transition(info, 'stopped');
++        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, session.getLastAssistantText()) : `Stopped: ${String(error)}`;
++      } else {
++        this.warn(`Subagent ${info.id} unexpected error: ${String(error)}`);
++        transition(info, 'paused');
++        this.save(info);
++      }
+     } finally {
+       const children = this.directChildren(info.id);
+       await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
+@@ -476,8 +510,7 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
 -        if (info.connected) {
 -          info.handoff ??= { reason: 'failed' };
-+        if (info.connected && info.handoff) {
++        if (info.connected && info.handoff && !info.cutOff && !this.closing) {
            // Pi's queue must be empty before the handoff turn, or it would take a cancelled message as new input. Guidance in it is
            // already marked undelivered; the rest (a child's message) joins the reports the window never read.
            await live.requeueing;
-@@ -541,7 +569,7 @@ export class Children {
+@@ -494,10 +527,13 @@ export class Children {
+         this.dispose(session); this.running.delete(info.id);
+       }
+     }
+-    if (info.cutOff) {
++    if (info.cutOff || this.closing) {
+       // Aborted by Pi closing, not by anyone's choice: no report now, the next start resumes it.
+-      if (info.state === 'stopped' && transition(info, 'interrupted')) { info.report = CUT_OFF; this.save(info); return; }
+-      delete info.cutOff; // It finished on its own while Pi was closing.
++      info.cutOff = true;
++      transition(info, 'interrupted');
++      info.report = CUT_OFF;
++      this.save(info);
++      return;
+     }
+     // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
+     if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
+@@ -541,7 +577,7 @@ export class Children {
    async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {
      if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
      const live = this.running.get(id);
@@ -79,7 +118,7 @@ index d80e546..d7bd6c3 100644
      if (live && !['running', 'waiting', 'paused'].includes(live.info.state)) throw new Error(`${id} is finishing. Its report will arrive on its own${live.info.connected || source === 'user' ? '' : '; tell it again after that to resume it'}.`);
      if (!live) throw new Error(`No running subagent ${id}.`);
      const text = live.info.connected && source === 'manager' ? `[Main agent guidance]\n${message.trim()}` : message.trim(); if (!message.trim()) throw new Error('Message is empty.');
-@@ -615,12 +643,11 @@ export class Children {
+@@ -615,12 +651,11 @@ export class Children {
      return work;
    }
    /** Reopens a finished child from its saved transcript, same ID, parent and model, and gives it a new message. */
@@ -95,7 +134,7 @@ index d80e546..d7bd6c3 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -637,10 +664,10 @@ export class Children {
+@@ -637,18 +672,18 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -108,7 +147,8 @@ index d80e546..d7bd6c3 100644
          await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
        }
        // The finished record stays untouched (and resumable) unless the new one is saved.
-@@ -648,7 +675,7 @@ export class Children {
+-      const { ended: _ended, cutOff: _cutOff, ...rest } = run;
++      const { ended: _ended, cutOff: _cutOff, handoff: _handoff, report: _report, ...rest } = run;
        const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff).map(r => r.id);
        const prompt = cutOffChildren(text, cut);
        const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession,
@@ -117,26 +157,72 @@ index d80e546..d7bd6c3 100644
        try { this.save(info); } catch (error) { this.history.records.set(id, run); await this.shutdown(session); this.dispose(session); throw error; }
        const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
        this.running.set(id, live);
-@@ -675,6 +702,10 @@ export class Children {
+@@ -668,26 +703,21 @@ export class Children {
+    */
+   async resumeCutOff() {
+     const cut = [...this.history.records.values()].filter(run => run.cutOff).sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
+-    const resumed: string[] = [], lines: string[] = [], orphans: string[] = [];
++    const resumed: string[] = [], lines: string[] = [];
+     // Always the current record: a `tell` during startup may have resumed the run and replaced it meanwhile.
+     const current = (id: string) => { const run = this.history.records.get(id); return run?.cutOff ? run : undefined; };
+-    const drop = (run: RunInfo) => { delete run.cutOff; this.save(run); };
      for (const id of cut) {
        const run = current(id);
        if (!run) continue;
-+      if (run.connected) {
-+        drop(run);
-+        continue;
+-      if (run.parentId) {
+-        // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
+-        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
+-        continue;
+-      }
+-      try { await this.track(this.resume(id, RESTARTED, undefined)); resumed.push(id); }
+-      catch (error) {
++      try {
++        await this.track(this.resume(id, RESTARTED, undefined));
++        resumed.push(id);
++      } catch (error) {
+         const still = current(id);
+         if (!still) continue; // Resumed by someone else meanwhile.
+-        lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`); drop(still);
++        lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`);
+       }
+     }
+-    if (orphans.length) lines.push(`Also cut off, but not resumed because their parent agent is not running: ${orphans.join(', ')}.`);
+     if (!resumed.length && !lines.length) return;
+     await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
+       ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
+@@ -702,7 +732,7 @@ export class Children {
+     return this.history.records.get(id)?.handoff;
+   }
+   async recoverHandoffs() {
+-    const eligible = [...this.history.records.values()].filter(run => run.connected && !this.running.has(run.id) && !run.handoff?.delivered);
++    const eligible = [...this.history.records.values()].filter(run => run.connected && !this.running.has(run.id) && !run.handoff?.delivered && !run.cutOff);
+     const recovery = (async () => {
+       for (const run of eligible) {
+         run.handoff ??= { reason: 'owner-stopped' };
+@@ -805,8 +835,11 @@ export class Children {
+     collect(live);
+     const stopping = descendants.filter(run => transition(run.info, 'stopping'));
+     for (const run of stopping) {
+-      if (run.info.connected) run.info.handoff ??= { reason: 'owner-stopped' };
+-      else run.stoppedBy ??= run === live ? cause : 'parent';
++      if (run.info.connected) {
++        if (cause !== 'pi') run.info.handoff ??= { reason: 'owner-stopped' };
++      } else {
++        run.stoppedBy ??= run === live ? cause : 'parent';
 +      }
-       if (run.parentId) {
-         // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
-         if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
-@@ -845,8 +876,11 @@ export class Children {
+       run.wake?.();
+       try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
+     }
+@@ -845,8 +878,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
 -    // Only work in progress is picked up at the next start: not paused runs waiting for the user, runs being stopped, or connected windows (they hand off).
 -    for (const { info } of this.running.values()) if (!info.connected && (info.state === 'running' || info.state === 'waiting')) info.cutOff = true;
 +    for (const { info } of this.running.values()) {
-+      if (info.state === 'running' || info.state === 'waiting' || (info.connected && info.state === 'paused')) {
++      if (info.state === 'running' || info.state === 'waiting' || info.state === 'paused') {
 +        info.cutOff = true;
++        this.save(info);
 +      }
 +    }
      await Promise.allSettled([...this.running.keys()].map(id => this.stop(id, 'pi')));
@@ -184,21 +270,31 @@ index 7ea6c43..bab906d 100644
  };
  export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 diff --git a/src/runs.ts b/src/runs.ts
-index 2364329..e034ed9 100644
+index 2364329..6135034 100644
 --- a/src/runs.ts
 +++ b/src/runs.ts
-@@ -90,9 +90,11 @@ export class RunHistory {
+@@ -31,8 +31,11 @@ const moves: Record<RunState, readonly RunState[]> = {
+   waiting: ['running', 'paused', 'stopping', 'completed', 'failed', 'stopped', 'interrupted'],
+   paused: ['running', 'stopping', 'failed', 'stopped', 'interrupted'],
+   stopping: ['stopped', 'failed', 'interrupted'],
+-  // A finished run only takes the outcome of a connected handoff.
+-  completed: ['interrupted'], failed: ['completed', 'interrupted'], stopped: ['completed', 'interrupted'], interrupted: ['completed'],
++  // A finished run only takes the outcome of a connected handoff or resumption.
++  completed: ['running', 'interrupted'],
++  failed: ['running', 'completed', 'interrupted'],
++  stopped: ['running', 'completed', 'interrupted'],
++  interrupted: ['running', 'completed'],
+ };
+ /** Every run state change goes through here, so a late stop cannot rewrite a finished run. Returns whether the run is now in `to` (true for a repeat, so a second stop can still abort a child that ignored the first). */
+ export function transition(run: RunInfo, to: RunState) {
+@@ -90,9 +93,7 @@ export class RunHistory {
          if (run.sessionFile) run.sessionFile = join(this.directory, basename(run.sessionFile));
          this.records.set(run.id, run);
          if (isActiveRun(run)) {
 -          if (run.connected) run.handoff ??= { reason: 'owner-stopped' };
 -          // Paused runs wait for the user and stopping ones were stopped on purpose: neither is picked up again by itself.
 -          else if (run.state === 'running' || run.state === 'waiting') run.cutOff = true;
-+          if (run.connected) {
-+            run.cutOff = true;
-+          } else if (run.state === 'running' || run.state === 'waiting') {
-+            run.cutOff = true;
-+          }
++          run.cutOff = true;
            transition(run, 'interrupted'); run.ended = Date.now();
            run.report = CUT_OFF;
            for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
