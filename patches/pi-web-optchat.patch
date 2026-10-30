@@ -517,7 +517,7 @@ index 909cd98..7ea6e4e 100644
        },
        { headers: { "Cache-Control": "no-store" } },
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..426aa7c 100644
+index 0b8f66a..26a2743 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
 @@ -940,6 +940,7 @@ a.session-tree-main {
@@ -528,7 +528,7 @@ index 0b8f66a..426aa7c 100644
  .sidebar-new-button,
  .sidebar-search-toggle {
    display: flex;
-@@ -960,10 +961,45 @@ a.session-tree-main {
+@@ -960,10 +961,52 @@ a.session-tree-main {
  }
  
  .sidebar-tab,
@@ -542,6 +542,13 @@ index 0b8f66a..426aa7c 100644
 +  border-left: 1px solid var(--border);
 +  gap: 4px;
 +  padding: 0 8px;
++  min-width: 0;
++  flex: 0 1 auto;
++}
++
++.sidebar-new-button,
++.sidebar-search-toggle {
++  flex: 0 0 auto;
 +}
 +
 +.sidebar-profile-badge {
@@ -574,6 +581,50 @@ index 0b8f66a..426aa7c 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
+@@ -1099,6 +1142,43 @@ a.session-tree-main {
+   white-space: nowrap;
+ }
+ 
++/* OptChat profile responsive adaptation */
++.sidebar-header[data-fit="1"] .sidebar-profile-badge,
++.sidebar-header[data-fit="2"] .sidebar-profile-badge {
++  display: none;
++}
++
++.sidebar-header[data-fit="2"] .sidebar-profile-button {
++  padding: 0 4px;
++  gap: 2px;
++}
++
++.sidebar-header[data-fit="2"] .sidebar-profile-name {
++  max-width: 38px;
++}
++
++/* In tabs mode or mobile, eliminate empty spacer rectangle and let profile button fill the space */
++@media (max-width: 640px) {
++  .sidebar-header .sidebar-header-spacer {
++    display: none;
++  }
++  .sidebar-profile-button {
++    flex: 1 1 auto;
++    min-width: 0;
++    justify-content: center;
++  }
++}
++
++.sidebar-header:has(.sidebar-tabs-list) .sidebar-header-spacer {
++  display: none;
++}
++
++.sidebar-header:has(.sidebar-tabs-list) .sidebar-profile-button {
++  flex: 1 1 auto;
++  min-width: 0;
++  justify-content: center;
++}
++
+ .sidebar-new-button:focus-visible,
+ .sidebar-search-toggle:focus-visible,
+ .sidebar-tab:focus-visible,
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
 index bcc3807..206d7ac 100644
 --- a/components/AppShell.tsx
