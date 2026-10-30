@@ -639,10 +639,28 @@ index 0b8f66a..42d25da 100644
  .sidebar-search-toggle:focus-visible,
  .sidebar-tab:focus-visible,
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index bcc3807..206d7ac 100644
+index bcc3807..b053756 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
-@@ -1606,84 +1606,7 @@ export function AppShell() {
+@@ -312,7 +312,8 @@ export function AppShell() {
+   const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
+   const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
+   const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
+-  const sessionHasBranches = hasSessionBranches(branchTree);
++  // OptChat memory is strictly linear: branching and in-session tree navigation are disabled.
++  const sessionHasBranches = false;
+ 
+   const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
+     setBranchTree(tree);
+@@ -404,6 +405,7 @@ export function AppShell() {
+     keepMobileToolbarOpen = false,
+   ) => {
+     if (isMobile) setSidebarOpen(false);
++    if (panel === "branches") return;
+     setActiveTopPanel((cur) => cur === panel ? null : panel);
+     if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
+   }, [isMobile, isNarrowMobile]);
+@@ -1606,84 +1608,7 @@ export function AppShell() {
            </svg>
            {!mobile && <span>{translate("history.label")}</span>}
          </button>
@@ -728,7 +746,7 @@ index bcc3807..206d7ac 100644
          {hasSubagentSessions && (
            <button
              type="button"
-@@ -2361,19 +2284,21 @@ export function AppShell() {
+@@ -2361,19 +2286,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -758,7 +776,7 @@ index bcc3807..206d7ac 100644
                      ];
                      const section = (
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..8930415 100644
+index ef7a23f..eb89856 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -729,11 +729,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
@@ -797,18 +815,22 @@ index ef7a23f..8930415 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1153,8 +1153,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1153,19 +1153,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
 -                    onFork={bashRunning || isNew ? undefined : handleFork}
 -                    forking={forkingEntryId === entryIds[idx]}
+-                    onEditContent={sessionBusy ? undefined : handleEditContent}
+-                    onCancelEdit={cancelEdit}
+-                    isEditing={editEntryId === entryIds[idx]}
 +                    onFork={undefined}
 +                    forking={false}
-                     onEditContent={sessionBusy ? undefined : handleEditContent}
-                     onCancelEdit={cancelEdit}
-                     isEditing={editEntryId === entryIds[idx]}
-@@ -1163,9 +1163,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
++                    onEditContent={undefined}
++                    onCancelEdit={undefined}
++                    isEditing={false}
+                     showTimestamp={showTimestamp}
+                     prevTimestamp={idx > 0 ? (messages[idx - 1] as AgentMessage & { timestamp?: number }).timestamp : undefined}
                      sessionId={session?.id ?? sessionIdRef.current ?? undefined}
                      writtenFiles={options.writtenFiles}
                      turnDurationMs={options.turnDurationMs}
@@ -822,7 +844,7 @@ index ef7a23f..8930415 100644
                  );
                  const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
 diff --git a/components/MessageView.tsx b/components/MessageView.tsx
-index 37ce576..ac52c1f 100644
+index 37ce576..736afc8 100644
 --- a/components/MessageView.tsx
 +++ b/components/MessageView.tsx
 @@ -374,7 +374,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
@@ -834,6 +856,17 @@ index 37ce576..ac52c1f 100644
    const copyTarget = commandText ?? content;
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
+@@ -404,8 +404,8 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
+       })}
+     </div>
+   );
+-  const canEdit = !!entryId && !!onEditContent;
+-  const canCancelEdit = !!isEditing && !!onCancelEdit;
++  const canEdit = false;
++  const canCancelEdit = false;
+ 
+   const copyContent = () => {
+     copyText(copyTarget).then(() => {
 diff --git a/components/SessionSidebar.test.mjs b/components/SessionSidebar.test.mjs
 index 20f5a90..fa111ce 100644
 --- a/components/SessionSidebar.test.mjs
