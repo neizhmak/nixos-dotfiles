@@ -76,19 +76,22 @@ index 0a9184a..f394d33 100644
      if ((provider && !modelId) || (!provider && modelId)) {
 diff --git a/app/api/optchat/profiles/route.ts b/app/api/optchat/profiles/route.ts
 new file mode 100644
-index 0000000..dc9514c
+index 0000000..96b7450
 --- /dev/null
 +++ b/app/api/optchat/profiles/route.ts
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,67 @@
 +import { NextResponse } from "next/server";
 +import {
 +  listOptchatProfiles,
 +  getActiveOptchatProfile,
 +  setActiveOptchatProfile,
 +  createOptchatProfile,
++  ensureMainOptchatSession,
++  getAgentDir,
 +  isOptchatEnabled,
 +} from "@/lib/optchat-bridge";
 +import { invalidateSessionListCache } from "@/lib/session-reader";
++import { join } from "node:path";
 +
 +export async function GET() {
 +  if (!isOptchatEnabled()) {
@@ -115,18 +118,24 @@ index 0000000..dc9514c
 +
 +    if (action === "select") {
 +      setActiveOptchatProfile(name);
-+      return NextResponse.json({ success: true, active: name });
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, name);
++      invalidateSessionListCache();
++      return NextResponse.json({ success: true, active: name, sessionId: main.sessionId });
 +    }
 +
 +    if (action === "create") {
 +      createOptchatProfile(name);
 +      setActiveOptchatProfile(name);
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, name);
 +      invalidateSessionListCache();
 +      return NextResponse.json({
 +        success: true,
 +        name,
 +        profiles: listOptchatProfiles(),
 +        active: name,
++        sessionId: main.sessionId,
 +      });
 +    }
 +
@@ -176,27 +185,49 @@ index 3b870da..353b6d0 100644
    } catch (error) {
      return NextResponse.json({ error: String(error) }, { status: 500 });
 diff --git a/app/api/sessions/[id]/route.ts b/app/api/sessions/[id]/route.ts
-index 6ec5ca7..32fdaa8 100644
+index 6ec5ca7..f46ac64 100644
 --- a/app/api/sessions/[id]/route.ts
 +++ b/app/api/sessions/[id]/route.ts
-@@ -21,6 +21,14 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
+@@ -21,6 +21,17 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
  import { jsonResponse } from "@/lib/json-response";
  import { deleteSessions } from "@/lib/session-delete";
  import { attachTranscriptNotices, readSessionTranscriptNotices } from "@/lib/transcript-notices-server";
 +import {
 +  cleanOptchatContextMessages,
 +  cleanOptchatFirstMessage,
++  ensureMainOptchatSession,
 +  findOptchatSessionPath,
++  getAgentDir,
 +  isOptchatEnabled,
 +  isOptchatMainSessionId,
 +} from "@/lib/optchat-bridge";
 +import { homedir } from "node:os";
++import { join } from "node:path";
  
  export async function GET(
    req: Request,
-@@ -48,6 +56,23 @@ export async function GET(
+@@ -30,7 +41,14 @@ export async function GET(
+   const perf = startServerPerf("GET /api/sessions/[id]");
+   try {
+     perf?.span("resolve");
+-    const rpc = getRpcSession(id);
++    let targetId = id;
++    if (isOptchatEnabled() && id.startsWith("optchat_main_")) {
++      const profileName = id.replace("optchat_main_", "");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      targetId = main.sessionId;
++    }
++    const rpc = getRpcSession(targetId);
+     const searchParams = new URL(req.url).searchParams;
+     const force = searchParams.get("force") === "1";
+ 
+@@ -46,8 +64,33 @@ export async function GET(
+       liveWrapper = undefined;
+     }
      const liveRpc = liveWrapper;
-     const resolvedPath = liveRpc ? null : await resolveSessionPath(id);
+-    const resolvedPath = liveRpc ? null : await resolveSessionPath(id);
++    const resolvedPath = liveRpc ? null : await resolveSessionPath(targetId);
      if (!liveRpc && !resolvedPath) {
 +      if (isOptchatEnabled() && id.startsWith("optchat_main_")) {
 +        const profileName = id.replace("optchat_main_", "");
@@ -210,7 +241,15 @@ index 6ec5ca7..32fdaa8 100644
 +          entries: [],
 +          modified: new Date().toISOString(),
 +          totalActiveMs: 0,
-+          stats: { totalCost: 0, totalTokens: 0 },
++          stats: {
++            userMessages: 0,
++            assistantMessages: 0,
++            toolCalls: 0,
++            toolResults: 0,
++            totalMessages: 0,
++            tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++            cost: 0,
++          },
 +          revision: 1,
 +          header: { id, timestamp: new Date().toISOString(), cwd: homedir() },
 +        });
@@ -218,7 +257,7 @@ index 6ec5ca7..32fdaa8 100644
        return NextResponse.json({ error: "Session not found" }, { status: 404 });
      }
  
-@@ -79,6 +104,10 @@ export async function GET(
+@@ -79,6 +122,10 @@ export async function GET(
        sessionId: id, // local: lazy URLs for historical tool-result images
      }), transcriptNotices);
      perf?.span("context");
@@ -229,7 +268,7 @@ index 6ec5ca7..32fdaa8 100644
      const totalActiveMs = computeSessionTotalActiveMs(entries);
      // Cumulative usage over ALL entries, including history compacted away —
      // the same aggregation the SDK's getSessionStats() uses. Lets the client
-@@ -123,7 +152,8 @@ export async function GET(
+@@ -123,7 +170,8 @@ export async function GET(
        firstMessage: firstUserMessage
          ? (() => {
              const c = (firstUserMessage as { content: unknown }).content;
@@ -239,7 +278,20 @@ index 6ec5ca7..32fdaa8 100644
            })()
          : "(no messages)",
        parentSessionId,
-@@ -206,6 +236,9 @@ export async function DELETE(
+@@ -135,6 +183,12 @@ export async function GET(
+       transient: !filePath || !existsSync(filePath),
+     }]))[0] : null;
+ 
++    if (info && isOptchatEnabled() && id.startsWith("optchat_main_")) {
++      const profileName = id.replace("optchat_main_", "");
++      info.id = id;
++      info.name = `OptChat (${profileName})`;
++    }
++
+     return perf?.attach(jsonResponse(
+       req,
+       {
+@@ -206,6 +260,9 @@ export async function DELETE(
    { params }: { params: Promise<{ id: string }> }
  ) {
    const { id } = await params;
@@ -249,8 +301,47 @@ index 6ec5ca7..32fdaa8 100644
    try {
      const { missing } = await deleteSessions([id]);
      if (missing.length > 0) {
+diff --git a/app/api/sessions/[id]/state/route.ts b/app/api/sessions/[id]/state/route.ts
+index d279240..e67b8bb 100644
+--- a/app/api/sessions/[id]/state/route.ts
++++ b/app/api/sessions/[id]/state/route.ts
+@@ -1,6 +1,8 @@
+ import { NextResponse } from "next/server";
+ import { getRpcSession } from "@/lib/rpc-manager";
+ import { resolveSessionPath } from "@/lib/session-reader";
++import { isOptchatEnabled, ensureMainOptchatSession, getAgentDir } from "@/lib/optchat-bridge";
++import { join } from "node:path";
+ 
+ export async function GET(
+   _req: Request,
+@@ -8,13 +10,23 @@ export async function GET(
+ ) {
+   const { id } = await params;
+   try {
+-    const rpc = getRpcSession(id);
++    let targetId = id;
++    let knownPath: string | null = null;
++    if (isOptchatEnabled() && id.startsWith("optchat_main_")) {
++      const profileName = id.replace("optchat_main_", "");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      targetId = main.sessionId;
++      knownPath = main.sessionPath;
++    }
++
++    const rpc = getRpcSession(targetId);
+     if (rpc?.isAlive()) {
+       const state = await rpc.send({ type: "get_state" });
+       return NextResponse.json({ running: true, state });
+     }
+ 
+-    if (!await resolveSessionPath(id)) {
++    if (!knownPath && !await resolveSessionPath(targetId)) {
+       return NextResponse.json({ error: "Session not found" }, { status: 404 });
+     }
+     return NextResponse.json({ running: false });
 diff --git a/app/api/sessions/route.ts b/app/api/sessions/route.ts
-index 909cd98..5ce1151 100644
+index 909cd98..7ea6e4e 100644
 --- a/app/api/sessions/route.ts
 +++ b/app/api/sessions/route.ts
 @@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
@@ -265,11 +356,11 @@ index 909cd98..5ce1151 100644
    getRunningRpcSessionIds,
  } from "@/lib/rpc-manager";
  import { startServerPerf } from "@/lib/perf";
-+import { isOptchatEnabled, transformSessionsForOptchat } from "@/lib/optchat-bridge";
++import { isOptchatEnabled, transformSessionsForOptchat, setActiveOptchatProfile } from "@/lib/optchat-bridge";
  
  export const dynamic = "force-dynamic";
  
-@@ -36,14 +38,22 @@ export async function GET(req: Request) {
+@@ -36,14 +38,31 @@ export async function GET(req: Request) {
        attachSessionProjectInfo(getRpcSessionInfos()),
      ]);
      perf?.span("scan+projects");
@@ -280,7 +371,16 @@ index 909cd98..5ce1151 100644
 +    const awaitingInputSessionIds = new Set(getAwaitingInputRpcSessionIds());
 +
 +    if (isOptchatEnabled()) {
-+      sessions = await transformSessionsForOptchat(sessions, runningSessionIds, awaitingInputSessionIds);
++      const profileParam = searchParams.get("profile");
++      if (profileParam) {
++        setActiveOptchatProfile(profileParam);
++      }
++      sessions = await transformSessionsForOptchat(
++        sessions,
++        runningSessionIds,
++        awaitingInputSessionIds,
++        profileParam || undefined,
++      );
 +    }
 +
      return perf?.attach(jsonResponse(
@@ -295,7 +395,7 @@ index 909cd98..5ce1151 100644
          completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        },
        { headers: { "Cache-Control": "no-store" } },
-@@ -52,8 +62,8 @@ export async function GET(req: Request) {
+@@ -52,8 +71,8 @@ export async function GET(req: Request) {
        {
          sessions,
          sessionListVersion,
@@ -364,10 +464,60 @@ index 0b8f66a..426aa7c 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
+diff --git a/components/AppShell.tsx b/components/AppShell.tsx
+index bcc3807..515fa4b 100644
+--- a/components/AppShell.tsx
++++ b/components/AppShell.tsx
+@@ -2361,19 +2361,21 @@ export function AppShell() {
+                        [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
+                     ];
+                     const tokenRows = [
+-                       [translate("session.input"), sessionStats.tokens.input.toLocaleString(locale)],
+-                       [translate("session.output"), sessionStats.tokens.output.toLocaleString(locale)],
+-                       ...(sessionStats.tokens.cacheRead > 0 ? [[translate("session.cacheRead"), sessionStats.tokens.cacheRead.toLocaleString(locale)]] : []),
+-                       ...(sessionStats.tokens.cacheWrite > 0 ? [[translate("session.cacheWrite"), sessionStats.tokens.cacheWrite.toLocaleString(locale)]] : []),
+-                       [translate("session.total"), sessionStats.tokens.total.toLocaleString(locale)],
++                       [translate("session.input"), (sessionStats.tokens?.input ?? 0).toLocaleString(locale)],
++                       [translate("session.output"), (sessionStats.tokens?.output ?? 0).toLocaleString(locale)],
++                       ...((sessionStats.tokens?.cacheRead ?? 0) > 0 ? [[translate("session.cacheRead"), (sessionStats.tokens?.cacheRead ?? 0).toLocaleString(locale)]] : []),
++                       ...((sessionStats.tokens?.cacheWrite ?? 0) > 0 ? [[translate("session.cacheWrite"), (sessionStats.tokens?.cacheWrite ?? 0).toLocaleString(locale)]] : []),
++                       [translate("session.total"), (sessionStats.tokens?.total ?? 0).toLocaleString(locale)],
+                     ];
+                     const ctx = contextUsage ?? sessionStats.contextUsage;
++                    const cacheSum = (sessionStats.tokens?.cacheRead ?? 0) + (sessionStats.tokens?.cacheWrite ?? 0);
++                    const cacheInputTotal = cacheSum + (sessionStats.tokens?.input ?? 0);
+                     const extraTokenRows = [
+                        ...(sessionStats.cost > 0 ? [[translate("session.cost"), `$${sessionStats.cost.toFixed(4)}`]] : []),
+                        ...(ctx?.contextWindow ? [[translate("session.context"), `${ctx.percent !== null ? `${ctx.percent.toFixed(1)}%` : "?"} / ${formatCompactCount(ctx.contextWindow)}`]] : []),
+                        // Cache hit rate = cache reads / (input + cache writes + cache reads) — the denominator covers all input-class tokens.
+-                       ...(sessionStats.tokens.cacheRead + sessionStats.tokens.cacheWrite > 0 && sessionStats.tokens.cacheRead + sessionStats.tokens.cacheWrite + sessionStats.tokens.input > 0
+-                         ? [[translate("session.cacheHitRate"), `${(sessionStats.tokens.cacheRead / (sessionStats.tokens.cacheRead + sessionStats.tokens.cacheWrite + sessionStats.tokens.input) * 100).toFixed(1)}%`]]
++                       ...(cacheSum > 0 && cacheInputTotal > 0
++                         ? [[translate("session.cacheHitRate"), `${((sessionStats.tokens?.cacheRead ?? 0) / cacheInputTotal * 100).toFixed(1)}%`]]
+                          : []),
+                     ];
+                     const section = (
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..16d848e 100644
+index ef7a23f..066cd1d 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
+@@ -729,11 +729,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+       sessionStats.toolCalls,
+       sessionStats.toolResults,
+       sessionStats.totalMessages,
+-      sessionStats.tokens.input,
+-      sessionStats.tokens.output,
+-      sessionStats.tokens.cacheRead,
+-      sessionStats.tokens.cacheWrite,
+-      sessionStats.tokens.total,
++      sessionStats.tokens?.input ?? 0,
++      sessionStats.tokens?.output ?? 0,
++      sessionStats.tokens?.cacheRead ?? 0,
++      sessionStats.tokens?.cacheWrite ?? 0,
++      sessionStats.tokens?.total ?? 0,
+       sessionStats.cost ?? 0,
+       sessionStats.totalActiveMs ?? 0,
+     ].join("|")
 @@ -1153,8 +1153,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
@@ -393,7 +543,7 @@ index 37ce576..ac52c1f 100644
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
 diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
-index 2fec0df..4e4ca96 100644
+index 2fec0df..013d43a 100644
 --- a/components/SessionSidebar.tsx
 +++ b/components/SessionSidebar.tsx
 @@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -414,7 +564,30 @@ index 2fec0df..4e4ca96 100644
  
  /** The archive bar's deletes: every archived session, or those archived over 30 days ago. */
  type ArchiveDeleteScope = "all" | "old";
-@@ -1294,6 +1296,40 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -777,6 +779,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+         return next.size === prev.size ? prev : next;
+       });
+       setError(null);
++      return data.sessions;
+     } catch (e) {
+       if (loadId === sessionLoadIdRef.current) setError(String(e));
+     } finally {
+@@ -1139,8 +1142,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+       // If restoring a session, set cwd to match that session
+       if (initialSessionId && !restoredRef.current) {
+         restoredRef.current = true;
+-        const target = allSessions.find((s) => s.id === initialSessionId);
++        const target = allSessions.find((s) => s.id === initialSessionId
++          || (initialSessionId.startsWith("optchat_main_") && s.name === `OptChat (${initialSessionId.replace("optchat_main_", "")})`));
+         if (target) {
++          const profileMatch = target.name?.match(/^OptChat\s*\(([^)]+)\)$/);
++          if (profileMatch && profileMatch[1]) {
++            setActiveProfile(profileMatch[1]);
++          }
+           setSelectedCwd(target.cwd);
+           onSelectSession(target, true);
+           return;
+@@ -1294,6 +1302,40 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      setSelectedCwd(cwd);
    }, []);
  
@@ -455,7 +628,7 @@ index 2fec0df..4e4ca96 100644
    // Clicking a session moves the effective cwd to that session's worktree.
    // Done on the click path (not via the selectedCwd prop sync) so it also
    // works when the prop value won't change — e.g. re-clicking the already
-@@ -1301,6 +1337,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1301,6 +1343,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number, options?: SelectSessionOptions) => {
      setAllSessions((current) => current.some((session) => session.id === s.id) ? current : [s, ...current]);
      if (s.cwd) setSelectedCwd(s.cwd);
@@ -472,7 +645,7 @@ index 2fec0df..4e4ca96 100644
      onSelectSession(s, false, entryId, blockIndex, options);
    }, [onSelectSession]);
  
-@@ -1732,7 +1778,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1732,7 +1784,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    }, []);
  
    const archiveFamilies = useCallback((families: readonly SessionFamily[]) => {
@@ -481,7 +654,7 @@ index 2fec0df..4e4ca96 100644
      if (archivable.length === 0) return;
      const snapshot = snapshotUiState(archivable.map((family) => family.root.id));
      // Archived means dealt with: its unread markers go, and Undo brings them back.
-@@ -1780,6 +1826,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1780,6 +1832,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // The row's archive button. A running family would come straight back, so
    // it is not archived (the row offers no button for it either).
    const archiveFamily = useCallback((family: SessionFamily) => {
@@ -489,7 +662,7 @@ index 2fec0df..4e4ca96 100644
      if (familyIds(family).some((id) => runningSessionIds.has(id))) return;
      archiveFamilies([family]);
    }, [archiveFamilies, runningSessionIds]);
-@@ -1861,7 +1908,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1861,7 +1914,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    const performDelete = useCallback(async (family: SessionFamily) => {
      const session = family.root;
@@ -498,7 +671,7 @@ index 2fec0df..4e4ca96 100644
      setConfirmDeleteRootId((current) => (current === session.id ? null : current));
      try {
        // The server deletes the family's subagent sessions with it.
-@@ -1875,6 +1922,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1875,6 +1928,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
    const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
@@ -506,7 +679,7 @@ index 2fec0df..4e4ca96 100644
      if (shiftKey) {
        void performDelete(family);
      } else {
-@@ -1996,9 +2044,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1996,9 +2050,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        case "fork": void forkFamily(row); break;
        case "mark-read": markFamilyRead(family, true); break;
        case "mark-unread": markFamilyRead(family, false); break;
@@ -526,7 +699,7 @@ index 2fec0df..4e4ca96 100644
      }
    };
  
-@@ -2303,21 +2359,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2303,21 +2365,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
    }, [filesShown, filesFocusRequest]);
  
@@ -568,7 +741,7 @@ index 2fec0df..4e4ca96 100644
  
    const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
      const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
-@@ -2597,6 +2658,92 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2597,6 +2664,92 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      menuItems = archiveMenuItems();
      if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
      menuWidth = 280;
@@ -590,8 +763,8 @@ index 2fec0df..4e4ca96 100644
 +              body: JSON.stringify({ action: "select", name: p }),
 +            });
 +            setActiveProfile(p);
-+            await loadSessions();
-+            const target = allSessions.find((s) => s.name === `OptChat (${p})` || s.id === `optchat_main_${p}`);
++            const fresh = await loadSessions(false, true);
++            const target = (fresh || []).find((s) => s.name === `OptChat (${p})` || s.id === `optchat_main_${p}`);
 +            if (target) {
 +              handleSelectSessionFromList(target);
 +            } else {
@@ -632,8 +805,8 @@ index 2fec0df..4e4ca96 100644
 +            if (res.ok && data.success) {
 +              showToast(`Profile "${trimmed}" created`);
 +              await refreshOptchatProfiles();
-+              await loadSessions();
-+              const target = allSessions.find((s) => s.name === `OptChat (${trimmed})` || s.id === `optchat_main_${trimmed}`);
++              const fresh = await loadSessions(false, true);
++              const target = (fresh || []).find((s) => s.name === `OptChat (${trimmed})` || s.id === `optchat_main_${trimmed}`);
 +              if (target) {
 +                handleSelectSessionFromList(target);
 +              } else {
@@ -661,7 +834,7 @@ index 2fec0df..4e4ca96 100644
    }
  
    // The tree row (and the button in it) that the open menu belongs to.
-@@ -2847,6 +2994,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2847,6 +3000,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
            </div>
          )}
          <span className="sidebar-header-spacer" />
@@ -742,26 +915,41 @@ index 6764739..b9a3b1e 100644
            setIsCompacting(true);
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..25eab6b
+index 0000000..53e76fd
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1141 @@
+@@ -0,0 +1,1230 @@
 +import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-+import { basename, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
++import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
 +import { createConnection, type Socket } from "node:net";
 +import { EventEmitter } from "node:events";
 +import { randomUUID } from "node:crypto";
 +import { NextResponse } from "next/server";
 +import type { AgentMessage } from "@earendil-works/pi-agent-core";
-+import { getAgentDir } from "@earendil-works/pi-coding-agent";
++import { getAgentDir, SessionManager } from "@earendil-works/pi-coding-agent";
++export { getAgentDir };
 +import type { SessionInfo, SubagentSessionStatus } from "./types";
 +import type { AgentEventLike } from "./agent-event-wire";
 +import { createAgentEventStream, type AgentEventStreamSession } from "./agent-event-stream";
 +import { allowFileRoot } from "./file-access";
 +import { attachSessionProjectInfo, invalidateSessionListCache } from "./session-reader";
 +
-+let activeOptchatProfile: string = process.env.PI_OPTCHAT_DEFAULT_PROFILE || "default";
++function getInitialActiveProfile(): string {
++  try {
++    const dir = process.env.OPTCHAT_HOME ? resolve(process.env.OPTCHAT_HOME) : join(homedir(), ".optchat");
++    const file = join(dir, "last-profile");
++    if (existsSync(file)) {
++      const name = readFileSync(file, "utf8").trim();
++      if (name) return name;
++    }
++  } catch {
++    // ignore
++  }
++  return process.env.PI_OPTCHAT_DEFAULT_PROFILE || "default";
++}
++
++let activeOptchatProfile: string = getInitialActiveProfile();
 +
 +export function getOptchatDir(): string {
 +  return process.env.OPTCHAT_HOME ? resolve(process.env.OPTCHAT_HOME) : join(homedir(), ".optchat");
@@ -773,6 +961,11 @@ index 0000000..25eab6b
 +
 +export function setActiveOptchatProfile(name: string): void {
 +  activeOptchatProfile = name;
++  try {
++    writeFileSync(join(getOptchatDir(), "last-profile"), name, "utf8");
++  } catch {
++    // ignore
++  }
 +}
 +
 +export function getOptchatProfile(): string {
@@ -939,6 +1132,14 @@ index 0000000..25eab6b
 + */
 +export function findOptchatSessionPath(sessionId: string): string | null {
 +  const resolvedId = provisionalMap.get(sessionId)?.realId ?? sessionId;
++
++  if (resolvedId.startsWith("optchat_main_")) {
++    const profileName = resolvedId.replace("optchat_main_", "");
++    const sessionsDir = join(getAgentDir(), "sessions");
++    const main = ensureMainOptchatSession(sessionsDir, profileName);
++    return main.sessionPath;
++  }
++
 +  const profiles = listOptchatProfiles();
 +
 +  for (const p of profiles) {
@@ -1130,6 +1331,32 @@ index 0000000..25eab6b
 +  }
 +
 +  return candidate ? { sessionId: candidate.sessionId, sessionPath: candidate.sessionPath } : null;
++}
++
++export function ensureMainOptchatSession(
++  sessionsDir: string = join(getAgentDir(), "sessions"),
++  profileName: string = getOptchatProfile(),
++): { sessionId: string; sessionPath: string } {
++  const existing = findMainOptchatSession(sessionsDir, profileName);
++  if (existing) return existing;
++
++  const sm = SessionManager.create(homedir(), undefined);
++  sm.appendCustomEntry("optchat.profile", { name: profileName });
++  const sessionId = sm.getSessionId();
++  const sessionPath = sm.getSessionFile() || "";
++  if (sessionPath) {
++    try {
++      mkdirSync(dirname(sessionPath), { recursive: true });
++      const entries = (sm as any).fileEntries || [];
++      const content = entries.map((e: any) => JSON.stringify(e)).join("\n") + "\n";
++      writeFileSync(sessionPath, content, "utf8");
++      (sm as any).flushed = true;
++    } catch {
++      // ignore
++    }
++  }
++  invalidateSessionListCache();
++  return { sessionId, sessionPath };
 +}
 +
 +// ============================================================================
@@ -1818,6 +2045,27 @@ index 0000000..25eab6b
 + */
 +export async function handleOptchatEventStream(req: Request, id: string): Promise<Response | null> {
 +  if (!isOptchatEnabled()) return null;
++
++  if (id.startsWith("optchat_main_")) {
++    const profileName = id.replace("optchat_main_", "");
++    const sessionsDir = join(getAgentDir(), "sessions");
++    const main = ensureMainOptchatSession(sessionsDir, profileName);
++    const { startRpcSession, getRpcSession } = await import("./rpc-manager");
++    const existing = getRpcSession(main.sessionId);
++    const sessionPromise = existing?.isAlive()
++      ? Promise.resolve(existing)
++      : startRpcSession(main.sessionId, main.sessionPath, undefined).then((r) => r.session);
++    const stream = createAgentEventStream(req, id, sessionPromise);
++    return new Response(stream, {
++      headers: {
++        "Content-Type": "text/event-stream",
++        "Cache-Control": "no-cache, no-transform",
++        Connection: "keep-alive",
++        "X-Accel-Buffering": "no",
++      },
++    });
++  }
++
 +  const isSubagent = id.startsWith("subagent_") || !!findOptchatSessionPath(id);
 +  if (!isSubagent) return null;
 +
@@ -1841,48 +2089,62 @@ index 0000000..25eab6b
 +  sessions: SessionInfo[],
 +  runningSessionIds: Set<string>,
 +  awaitingInputSessionIds: Set<string>,
++  targetProfile: string = getActiveOptchatProfile(),
 +): Promise<SessionInfo[]> {
 +  if (!isOptchatEnabled()) return sessions;
 +
-+  const profiles = listOptchatProfiles();
 +  const sessionsDir = join(getAgentDir(), "sessions");
-+  const result: SessionInfo[] = [];
++  const mainOptchat = ensureMainOptchatSession(sessionsDir, targetProfile);
 +
-+  for (const profileName of profiles) {
-+    const mainOptchat = findMainOptchatSession(sessionsDir, profileName);
-+    const defaultId = mainOptchat?.sessionId;
-+    const mainSession = (defaultId ? sessions.find((s) => s.id === defaultId) : null)
-+      ?? (profileName === "default" ? sessions.find((s) => s.id === "01a18777-3808-7690-af6f-a0e2fd9ffed4" || s.id === "01a18094-8531-7697-9955-ebdb1c062c43") : null);
-+
-+    let labeledMain: SessionInfo;
-+    if (mainSession) {
-+      labeledMain = {
-+        ...mainSession,
-+        name: `OptChat (${profileName})`,
-+      };
-+    } else {
-+      labeledMain = {
-+        id: `optchat_main_${profileName}`,
-+        path: "",
-+        cwd: homedir(),
-+        name: `OptChat (${profileName})`,
-+        created: new Date().toISOString(),
-+        modified: new Date().toISOString(),
-+        messageCount: 0,
-+        firstMessage: "",
-+        transient: false,
-+      };
-+    }
-+    result.push(labeledMain);
-+
-+    const subagentsList = listOptchatSubagents(profileName);
-+    for (const item of subagentsList) {
-+      if (item.run.state === "running") runningSessionIds.add(item.sessionId);
-+      if (item.run.state === "waiting") awaitingInputSessionIds.add(item.sessionId);
-+      result.push(optchatSubagentToSessionInfo(item, labeledMain.id));
++  // Collect other OptChat profile session IDs to exclude them from the current view
++  const allProfiles = listOptchatProfiles();
++  const otherProfileSessionIds = new Set<string>();
++  for (const p of allProfiles) {
++    if (p !== targetProfile) {
++      const otherMain = findMainOptchatSession(sessionsDir, p);
++      if (otherMain) otherProfileSessionIds.add(otherMain.sessionId);
 +    }
 +  }
 +
++  // Filter upstream sessions: exclude other OptChat profiles and old synthetic IDs
++  const filteredSessions = sessions.filter((s) => {
++    if (s.id.startsWith("optchat_main_")) return false;
++    if (otherProfileSessionIds.has(s.id)) return false;
++    if (s.id === mainOptchat.sessionId) return false;
++    return true;
++  });
++
++  const existingMain = sessions.find((s) => s.id === mainOptchat.sessionId);
++  let labeledMain: SessionInfo;
++  if (existingMain) {
++    labeledMain = {
++      ...existingMain,
++      name: `OptChat (${targetProfile})`,
++    };
++  } else {
++    labeledMain = {
++      id: mainOptchat.sessionId,
++      path: mainOptchat.sessionPath,
++      cwd: homedir(),
++      name: `OptChat (${targetProfile})`,
++      created: new Date().toISOString(),
++      modified: new Date().toISOString(),
++      messageCount: 0,
++      firstMessage: "",
++      transient: false,
++    };
++  }
++
++  // Subagents ONLY for targetProfile
++  const subagentsList = listOptchatSubagents(targetProfile);
++  const subagentInfos: SessionInfo[] = [];
++  for (const item of subagentsList) {
++    if (item.run.state === "running") runningSessionIds.add(item.sessionId);
++    if (item.run.state === "waiting") awaitingInputSessionIds.add(item.sessionId);
++    subagentInfos.push(optchatSubagentToSessionInfo(item, labeledMain.id));
++  }
++
++  const result: SessionInfo[] = [labeledMain, ...subagentInfos, ...filteredSessions];
 +  const subagentsWithProjects = await attachSessionProjectInfo(result);
 +  return subagentsWithProjects;
 +}
@@ -2000,6 +2262,44 @@ index 6b8ee45..48499cb 100644
    // The filename is only a candidate hint; the bounded header check remains
    // authoritative so future layouts and malformed files use the full fallback.
    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
+diff --git a/lib/session-stats.ts b/lib/session-stats.ts
+index ea96bc0..18be5e9 100644
+--- a/lib/session-stats.ts
++++ b/lib/session-stats.ts
+@@ -87,22 +87,23 @@ export function mergeSessionStats(
+ 
+   const loaded = computeMessageStats(loadedMessages);
+   const delta = (now: number, before: number) => Math.max(0, now - before);
++  const fileTokens = fileStats.tokens || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+   const tokens = {
+-    input: fileStats.tokens.input + delta(current.tokens.input, loaded.tokens.input),
+-    output: fileStats.tokens.output + delta(current.tokens.output, loaded.tokens.output),
+-    cacheRead: fileStats.tokens.cacheRead + delta(current.tokens.cacheRead, loaded.tokens.cacheRead),
+-    cacheWrite: fileStats.tokens.cacheWrite + delta(current.tokens.cacheWrite, loaded.tokens.cacheWrite),
++    input: (fileTokens.input ?? 0) + delta(current.tokens.input, loaded.tokens.input),
++    output: (fileTokens.output ?? 0) + delta(current.tokens.output, loaded.tokens.output),
++    cacheRead: (fileTokens.cacheRead ?? 0) + delta(current.tokens.cacheRead, loaded.tokens.cacheRead),
++    cacheWrite: (fileTokens.cacheWrite ?? 0) + delta(current.tokens.cacheWrite, loaded.tokens.cacheWrite),
+     total: 0,
+   };
+   tokens.total = tokens.input + tokens.output + tokens.cacheRead + tokens.cacheWrite;
+   return {
+-    userMessages: fileStats.userMessages + delta(current.userMessages, loaded.userMessages),
+-    assistantMessages: fileStats.assistantMessages + delta(current.assistantMessages, loaded.assistantMessages),
+-    toolCalls: fileStats.toolCalls + delta(current.toolCalls, loaded.toolCalls),
+-    toolResults: fileStats.toolResults + delta(current.toolResults, loaded.toolResults),
+-    totalMessages: fileStats.totalMessages + delta(current.totalMessages, loaded.totalMessages),
++    userMessages: (fileStats.userMessages ?? 0) + delta(current.userMessages, loaded.userMessages),
++    assistantMessages: (fileStats.assistantMessages ?? 0) + delta(current.assistantMessages, loaded.assistantMessages),
++    toolCalls: (fileStats.toolCalls ?? 0) + delta(current.toolCalls, loaded.toolCalls),
++    toolResults: (fileStats.toolResults ?? 0) + delta(current.toolResults, loaded.toolResults),
++    totalMessages: (fileStats.totalMessages ?? 0) + delta(current.totalMessages, loaded.totalMessages),
+     tokens,
+-    cost: fileStats.cost + delta(current.cost, loaded.cost),
++    cost: (fileStats.cost ?? 0) + delta(current.cost, loaded.cost),
+   };
+ }
+ 
 diff --git a/lib/session-tree.ts b/lib/session-tree.ts
 index 89560fb..08ed115 100644
 --- a/lib/session-tree.ts
