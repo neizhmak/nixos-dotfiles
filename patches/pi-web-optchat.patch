@@ -1753,7 +1753,7 @@ index 9a0a1b7..621fe63 100644
                    }}
                    onMouseEnter={(e) => {
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..9006997 100644
+index ef7a23f..eeb408f 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
@@ -1790,12 +1790,13 @@ index ef7a23f..9006997 100644
        sessionStats.cost ?? 0,
        sessionStats.totalActiveMs ?? 0,
      ].join("|")
-@@ -788,18 +789,23 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -788,18 +789,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      }
    }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
  
 +  const isSubagent = isOptchatSubagentSession(session);
-+  const isInactiveSubagent = isSubagent && !sessionRunning && !agentRunning;
++  const isTerminalSubagent = session?.subagentStatus === "completed" || session?.subagentStatus === "interrupted" || session?.subagentStatus === "failed";
++  const isInactiveSubagent = isSubagent && (isTerminalSubagent || (!sessionRunning && !agentRunning));
 +
    const onDrop = useCallback((items: DroppedItem[]) => {
 +    if (typeof isInactiveSubagent !== "undefined" && isInactiveSubagent) return;
@@ -1816,7 +1817,7 @@ index ef7a23f..9006997 100644
  
    const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
  
-@@ -947,11 +953,42 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -947,11 +954,42 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
      : null;
  
@@ -1859,7 +1860,7 @@ index ef7a23f..9006997 100644
        onSteer={agentRunning ? handleSteer : undefined}
        onFollowUp={agentRunning ? handleFollowUp : undefined}
        onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined}
-@@ -966,12 +1003,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -966,12 +1004,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        modelSwitching={modelSwitching}
        defaultModel={defaultModel}
        onSetDefaultModel={handleSetDefaultModel}
@@ -1878,7 +1879,7 @@ index ef7a23f..9006997 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1153,19 +1190,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1153,19 +1191,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
@@ -2441,7 +2442,7 @@ index 2fec0df..4ff50a0 100644
            type="button"
            className="sidebar-new-button"
 diff --git a/components/SessionTree.tsx b/components/SessionTree.tsx
-index f96a924..353b31e 100644
+index f96a924..e7a0008 100644
 --- a/components/SessionTree.tsx
 +++ b/components/SessionTree.tsx
 @@ -29,6 +29,7 @@ import {
@@ -2457,13 +2458,14 @@ index f96a924..353b31e 100644
    const title = sessionRowTitle(root);
    const nowDate = new Date(now);
 +  const isSubagent = isOptchatSubagentSession(root);
-+  const isInactiveSubagent = isSubagent && !status.running;
++  const isTerminalSubagent = root.subagentStatus === "completed" || root.subagentStatus === "interrupted" || root.subagentStatus === "failed";
++  const isSubagentRunning = isSubagent && !isTerminalSubagent && status.running;
++  const isInactiveSubagent = isSubagent && !isSubagentRunning;
    const className = [
      "session-tree-row session-tree-session",
      status.selected ? "is-selected" : "",
-     status.running ? "is-running" : "",
-+    isInactiveSubagent ? "is-subagent-inactive" : "",
-+    isSubagent && status.running ? "is-subagent-active" : "",
+-    status.running ? "is-running" : "",
++    isSubagent ? (isSubagentRunning ? "is-running is-subagent-active" : "is-subagent-inactive") : (status.running ? "is-running" : ""),
      context === "archive" ? "is-archived" : "",
      menuOpen ? "is-menu-open" : "",
      confirming ? "is-confirming" : "",
@@ -2755,10 +2757,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..7967a55
+index 0000000..cd59fbc
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1465 @@
+@@ -0,0 +1,1487 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -3264,8 +3266,7 @@ index 0000000..7967a55
 +
 +  const subagents = listOptchatSubagents(targetProfile);
 +  for (const item of subagents) {
-+    const isLive = subagentRegistry.get(item.run.id)?.isAlive() || subagentRegistry.get(item.sessionId)?.isAlive();
-+    if (item.run.state === "running" || isLive) {
++    if (item.run.state === "running") {
 +      running.add(item.sessionId);
 +      running.add(item.run.id);
 +    } else if (item.run.state === "waiting") {
@@ -3312,6 +3313,7 @@ index 0000000..7967a55
 +      kind: "fork",
 +      originSessionId: parentSessionId,
 +    },
++    subagentStatus: status,
 +    transient: false,
 +  };
 +}
@@ -3441,6 +3443,7 @@ index 0000000..7967a55
 +  action: "list-agents" | "attach" | "start" | "say" | "tell-main" | "answer" | "interrupt" | "withdraw" | "complete";
 +  text?: string;
 +  cwd?: string;
++  images?: any[];
 +  activeOnly?: boolean;
 +}
 +
@@ -3532,20 +3535,38 @@ index 0000000..7967a55
 +  async request(
 +    action: SocketRequest["action"],
 +    text?: string,
-+    cwd?: string,
++    cwdOrOptions?: string | { cwd?: string; images?: any[] },
++    imagesOrTimeout?: any[] | number,
 +    timeoutMs = 60000,
 +  ): Promise<string | undefined> {
 +    if (this.closed || !this.socket || this.socket.destroyed) {
 +      throw new Error("OptChat socket is not connected");
 +    }
 +    const id = this.nextId++;
-+    const req: SocketRequest = { kind: "request", id, action, text, cwd };
++    let cwd: string | undefined;
++    let images: any[] | undefined;
++    let timeout = timeoutMs;
++
++    if (typeof cwdOrOptions === "object" && cwdOrOptions !== null) {
++      cwd = cwdOrOptions.cwd;
++      images = cwdOrOptions.images;
++      if (typeof imagesOrTimeout === "number") timeout = imagesOrTimeout;
++    } else {
++      cwd = cwdOrOptions;
++      if (Array.isArray(imagesOrTimeout)) {
++        images = imagesOrTimeout;
++      } else if (typeof imagesOrTimeout === "number") {
++        timeout = imagesOrTimeout;
++      }
++    }
++
++    const req: SocketRequest = { kind: "request", id, action, text, cwd, images };
 +
 +    return new Promise<string | undefined>((resolve, reject) => {
 +      const timer = setTimeout(() => {
 +        this.pending.delete(id);
-+        reject(new Error(`OptChat action '${action}' timed out after ${timeoutMs}ms`));
-+      }, timeoutMs);
++        reject(new Error(`OptChat action '${action}' timed out after ${timeout}ms`));
++      }, timeout);
 +
 +      this.pending.set(id, { resolve, reject, timer });
 +      this.socket?.write(JSON.stringify(req) + "\n");
@@ -3746,7 +3767,8 @@ index 0000000..7967a55
 +        if (!text.trim()) throw new Error("Prompt message cannot be empty");
 +        this._isStreaming = true;
 +        this.emitAgentEvent({ type: "agent_start" });
-+        return await this.client.request("say", text);
++        const images = Array.isArray(command.images) ? command.images : undefined;
++        return await this.client.request("say", text, undefined, images);
 +      }
 +      case "continue": {
 +        this._isStreaming = true;
@@ -3925,6 +3947,7 @@ index 0000000..7967a55
 +  cwd: string,
 +  existingSession?: OptchatSubagentSession,
 +  profile: string = getOptchatProfile(),
++  images?: any[],
 +): Promise<{ subagentId: string; session: OptchatSubagentSession }> {
 +  const sockPath = getWindowsSock(profile);
 +  if (!existsSync(sockPath)) {
@@ -3963,7 +3986,7 @@ index 0000000..7967a55
 +    });
 +  });
 +
-+  await client.request("start", task, cwd);
++  await client.request("start", task, { cwd, images });
 +  childId = await startedPromise;
 +
 +  const session = existingSession ?? getSubagentSession(childId, cwd);
@@ -4043,12 +4066,14 @@ index 0000000..7967a55
 +  const isSubagent = id.startsWith("subagent_") || !!findOptchatSessionPath(id);
 +  if (!isSubagent) return null;
 +
++  const images = Array.isArray(body?.images) ? body.images : undefined;
++
 +  if (id.startsWith("subagent_") && body?.type === "prompt") {
 +    const task = typeof body.message === "string" ? body.message : "";
 +    const provCwd = getProvisionalCwd(id);
 +    const cwd = typeof body.cwd === "string" ? body.cwd : provCwd ?? homedir();
 +    const existingSession = getSubagentSession(id);
-+    const { subagentId, session } = await startOptchatSubagent(task, cwd, existingSession, getOptchatProfile());
++    const { subagentId, session } = await startOptchatSubagent(task, cwd, existingSession, getOptchatProfile(), images);
 +    bindProvisionalSubagent(id, subagentId, session);
 +    invalidateSessionListCache();
 +    return NextResponse.json({ success: true, data: { sessionId: subagentId } });
@@ -4206,8 +4231,7 @@ index 0000000..7967a55
 +  const subagentsList = listOptchatSubagents(targetProfile);
 +  const subagentInfos: SessionInfo[] = [];
 +  for (const item of subagentsList) {
-+    const isLive = subagentRegistry.get(item.run.id)?.isAlive() || subagentRegistry.get(item.sessionId)?.isAlive();
-+    if (item.run.state === "running" || isLive) {
++    if (item.run.state === "running") {
 +      runningSessionIds.add(item.sessionId);
 +      runningSessionIds.add(item.run.id);
 +    }
@@ -4647,6 +4671,19 @@ index d3e54cb..11ff64e 100644
  ] as const;
  
  export type ThemePreference = (typeof THEME_OPTIONS)[number]["id"];
+diff --git a/lib/types.ts b/lib/types.ts
+index 20aa3e2..40745f6 100644
+--- a/lib/types.ts
++++ b/lib/types.ts
+@@ -387,6 +387,8 @@ export interface SessionInfo {
+   projectKey?: string;
+   /** Current git branch for any git repo (undefined for non-git or detached HEAD) */
+   branch?: string;
++  /** Subagent execution status (completed, running, interrupted, etc.) */
++  subagentStatus?: SubagentSessionStatus;
+   /** True when cwd is a linked git worktree (not the main checkout) */
+   isWorktree?: boolean;
+   /** True while the runtime session exists only in memory and its JSONL file
 diff --git a/package.json b/package.json
 index 23f89ee..b1a131b 100644
 --- a/package.json
