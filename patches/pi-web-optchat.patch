@@ -74,6 +74,52 @@ index 0a9184a..f394d33 100644
      // Use a one-time key so startRpcSession's lock doesn't conflict with real session ids
      const { provider, modelId, toolNames, thinkingLevel, ...promptCommand } = command as { provider?: string; modelId?: string; toolNames?: string[]; thinkingLevel?: unknown; [key: string]: unknown };
      if ((provider && !modelId) || (!provider && modelId)) {
+diff --git a/app/api/agent/running/route.ts b/app/api/agent/running/route.ts
+index 1d0ba89..7629640 100644
+--- a/app/api/agent/running/route.ts
++++ b/app/api/agent/running/route.ts
+@@ -6,6 +6,11 @@ import {
+   getRunningRpcSessionIds,
+ } from "@/lib/rpc-manager";
+ import { getSessionUiStateRevision } from "@/lib/session-ui-state";
++import {
++  isOptchatEnabled,
++  getOptchatRunningState,
++  checkOptchatRunsMembership,
++} from "@/lib/optchat-bridge";
+ 
+ export const dynamic = "force-dynamic";
+ 
+@@ -13,11 +18,27 @@ export const dynamic = "force-dynamic";
+ // sessionUiStateRevision (null when unreadable) tells the sidebar its pins and
+ // archive changed elsewhere; it costs one stat while the file is unchanged.
+ export async function GET() {
++  if (isOptchatEnabled()) {
++    checkOptchatRunsMembership();
++  }
++
++  const rpcRunning = getRunningRpcSessionIds();
++  const rpcAwaiting = getAwaitingInputRpcSessionIds();
++
++  let runningSessionIds = rpcRunning;
++  let awaitingInputSessionIds = rpcAwaiting;
++
++  if (isOptchatEnabled()) {
++    const optchatRunning = getOptchatRunningState();
++    runningSessionIds = Array.from(new Set([...rpcRunning, ...optchatRunning.runningSessionIds]));
++    awaitingInputSessionIds = Array.from(new Set([...rpcAwaiting, ...optchatRunning.awaitingInputSessionIds]));
++  }
++
+   return NextResponse.json(
+     {
+       sessionListVersion: getSessionListVersion(),
+-      runningSessionIds: getRunningRpcSessionIds(),
+-      awaitingInputSessionIds: getAwaitingInputRpcSessionIds(),
++      runningSessionIds,
++      awaitingInputSessionIds,
+       completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
+       sessionUiStateRevision: getSessionUiStateRevision(),
+     },
 diff --git a/app/api/optchat/profiles/route.ts b/app/api/optchat/profiles/route.ts
 new file mode 100644
 index 0000000..ae67329
@@ -772,10 +818,76 @@ index f0e2e95..06ccdb2 100644
  
  .settings-theme-swatch {
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..3574979 100644
+index 0b8f66a..5ef0248 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
-@@ -940,6 +940,7 @@ a.session-tree-main {
+@@ -317,6 +317,65 @@ a.session-tree-main {
+   color: var(--text-muted);
+ }
+ 
++/* Subagents in session tree */
++.session-tree-session.is-subagent-inactive {
++  opacity: 0.65;
++}
++
++.session-tree-session.is-subagent-inactive:hover {
++  opacity: 0.95;
++}
++
++.session-tree-session.is-subagent-inactive.is-selected {
++  opacity: 1;
++}
++
++.session-tree-subagent-title {
++  display: flex;
++  align-items: center;
++  min-width: 0;
++  gap: 5px;
++}
++
++.session-tree-subagent-badge {
++  display: inline-flex;
++  align-items: center;
++  flex: 0 0 auto;
++  font-size: 10px;
++  font-weight: 500;
++  line-height: 1.2;
++  padding: 1px 5px;
++  border-radius: 4px;
++}
++
++.session-tree-subagent-badge.is-inactive {
++  background: var(--bg-hover);
++  color: var(--text-dim);
++  border: 1px solid var(--border);
++}
++
++.session-tree-subagent-badge.is-active {
++  background: color-mix(in srgb, var(--accent) 14%, transparent);
++  color: var(--accent);
++  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
++}
++
++.session-tree-subagent-text {
++  flex: 1 1 auto;
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.session-tree-session.is-subagent-inactive .session-tree-subagent-text {
++  color: var(--text-muted);
++}
++
++.session-tree-session.is-subagent-inactive.is-selected .session-tree-subagent-text {
++  color: var(--text);
++}
++
+ /* A Fork's copy: the ellipsis cuts its title before the suffix that tells it
+    from its source ("… · 3f9a"), never the suffix. */
+ .session-tree-title.has-fork-suffix {
+@@ -940,6 +999,7 @@ a.session-tree-main {
  /* The chat bar's cells: a 2px line on top that takes the accent when the
     cell is the one chosen (a tab, the open search). */
  .sidebar-tab,
@@ -783,7 +895,7 @@ index 0b8f66a..3574979 100644
  .sidebar-new-button,
  .sidebar-search-toggle {
    display: flex;
-@@ -960,10 +961,52 @@ a.session-tree-main {
+@@ -960,10 +1020,52 @@ a.session-tree-main {
  }
  
  .sidebar-tab,
@@ -836,7 +948,7 @@ index 0b8f66a..3574979 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1099,6 +1142,85 @@ a.session-tree-main {
+@@ -1099,6 +1201,85 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
@@ -1274,11 +1386,263 @@ index bcc3807..3263ee1 100644
                           : []),
                      ];
                      const section = (
+diff --git a/components/ChatInput.tsx b/components/ChatInput.tsx
+index 9a0a1b7..0b71800 100644
+--- a/components/ChatInput.tsx
++++ b/components/ChatInput.tsx
+@@ -100,6 +100,8 @@ interface Props {
+   cwd?: string | null;
+   /** Files picked with the attach button, handled like files dropped onto the chat. Without it the button takes images only. */
+   onAttachFiles?: (files: File[]) => void;
++  disabled?: boolean;
++  disabledPlaceholder?: string;
+ }
+ 
+ export interface ChatInputHandle {
+@@ -663,6 +665,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+   cwd,
+   onAttachFiles,
+   compact = false,
++  disabled = false,
++  disabledPlaceholder,
+ }: Props, ref) {
+   const { t } = useI18n();
+   const { fontSize } = useChatAppearance();
+@@ -727,6 +731,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+ 
+   useImperativeHandle(ref, () => ({
+     insertIfEmpty(text: string) {
++      if (disabled) return;
+       const ta = textareaRef.current;
+       const current = ta ? ta.value : value;
+       if (current.trim()) return;
+@@ -741,6 +746,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+       });
+     },
+     replaceMessage(message: UserMessage) {
++      if (disabled) return;
+       const ta = textareaRef.current;
+       const current = ta ? ta.value : value;
+       if (!canRestoreUserMessage(current, attachedImagesRef.current.length, pendingImageCountRef.current)) return;
+@@ -764,6 +770,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+       });
+     },
+     prependText(text: string) {
++      if (disabled) return;
+       if (!text.trim()) return;
+       const ta = textareaRef.current;
+       const current = ta ? ta.value : value;
+@@ -878,6 +885,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+       });
+     },
+     insertText(text: string) {
++      if (disabled) return;
+       const ta = textareaRef.current;
+       if (!ta) {
+         setValue((v) => v + (v ? " " : "") + text);
+@@ -891,6 +899,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+       setAtQuery(null);
+     },
+     addImages(files: File[]) {
++      if (disabled) return;
+       processImageFiles(files);
+     },
+   }));
+@@ -1063,6 +1072,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+   }, [attachedImages.length, clearInput, onBuiltinCommand]);
+ 
+   const handleSend = useCallback(async () => {
++    if (typeof disabled !== "undefined" && disabled) return;
+     const msg = value.trim();
+     if (!msg && !attachedImages.length) return;
+     onAudioUnlock?.();
+@@ -1365,6 +1375,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+ 
+   const handleKeyDown = useCallback(
+     (e: KeyboardEvent<HTMLTextAreaElement>) => {
++      if (typeof disabled !== "undefined" && disabled) {
++        e.preventDefault();
++        return;
++      }
+       const nativeEvent = e.nativeEvent;
+       const enterKey = e.key === "Enter" && !e.shiftKey;
+       const sendShortcut = isMobile || enterSendMode === "ctrlEnter"
+@@ -1513,6 +1527,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+   }, []);
+ 
+   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
++    if (disabled) {
++      e.preventDefault();
++      return;
++    }
+     const items = Array.from(e.clipboardData?.items ?? []);
+     const imageItems = items.filter((item) => item.type.startsWith("image/"));
+     if (!compact && imageItems.length) {
+@@ -1705,7 +1723,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+ 
+   return (
+     <fieldset
+-      disabled={builtinCommandPending}
++      disabled={disabled || builtinCommandPending}
+       aria-busy={builtinCommandPending}
+       className={compact ? undefined : "chat-input-shell"}
+       style={{
+@@ -1716,7 +1734,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+         background: "transparent",
+         padding: compact ? 0 : "0 16px 8px",
+         paddingRight: compact ? 0 : isMobile ? 16 : 52, // desktop: 16px base + 36px for ChatMinimap alignment
+-        opacity: builtinCommandPending ? 0.5 : 1,
++        opacity: disabled ? 0.6 : builtinCommandPending ? 0.5 : 1,
+         transition: "opacity 0.15s",
+       }}
+     >
+@@ -2258,6 +2276,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+           <textarea
+             ref={textareaRef}
+             className="chat-input-textarea"
++            disabled={disabled}
++            aria-disabled={disabled}
+             aria-label={compact ? t("chat.quoteQuestion") : undefined}
+             value={value}
+             onChange={(e) => {
+@@ -2283,10 +2303,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+             onInput={handleInput}
+             onPaste={handlePaste}
+             placeholder={
+-              isStreaming && (onSteer || onFollowUp)
+-                ? t("chat.steerPlaceholder")
+-                : isStreaming ? t("chat.agentPlaceholder")
+-                : t("chat.messagePlaceholder")
++              disabled
++                ? (disabledPlaceholder ?? t("subagent.completed"))
++                : isStreaming && (onSteer || onFollowUp)
++                  ? t("chat.steerPlaceholder")
++                  : isStreaming ? t("chat.agentPlaceholder")
++                  : t("chat.messagePlaceholder")
+             }
+             rows={1}
+             style={{
+@@ -2297,7 +2319,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+               border: "none",
+               outline: "none",
+               resize: "none",
+-              color: "var(--text)",
++              color: disabled ? "var(--text-dim)" : "var(--text)",
++              cursor: disabled ? "not-allowed" : "text",
+               fontSize: "var(--chat-content-font-size, 14px)",
+               lineHeight: 1.6,
+               fontFamily: "inherit",
+@@ -2361,7 +2384,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+           ) : (
+             <button
+               onClick={handleSend}
+-              disabled={!value.trim() && !attachedImages.length}
++              disabled={disabled || (!value.trim() && !attachedImages.length)}
+               title={t("chat.send")}
+               aria-label={t("chat.send")}
+               style={{
+@@ -2370,15 +2393,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                 display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+                 // Mobile: icon-only so the placeholder and draft keep the width.
+                 ...(isMobile ? { width: 36, height: 36, padding: 0 } : { padding: "7px 14px" }),
+-                background: (value.trim() || attachedImages.length) ? "var(--accent)" : "var(--bg-panel)",
++                background: (value.trim() || attachedImages.length) && !disabled ? "var(--accent)" : "var(--bg-panel)",
+                 border: "none",
+                 borderRadius: 8,
+-                color: (value.trim() || attachedImages.length) ? "var(--accent-contrast)" : "var(--text-dim)",
+-                cursor: (value.trim() || attachedImages.length) ? "pointer" : "not-allowed",
++                color: (value.trim() || attachedImages.length) && !disabled ? "var(--accent-contrast)" : "var(--text-dim)",
++                cursor: (value.trim() || attachedImages.length) && !disabled ? "pointer" : "not-allowed",
+                 fontSize: 13,
+                 fontWeight: 600,
+                 letterSpacing: "-0.01em",
+-                boxShadow: (value.trim() || attachedImages.length) ? "0 1px 3px color-mix(in srgb, var(--accent) 25%, transparent)" : "none",
++                boxShadow: (value.trim() || attachedImages.length) && !disabled ? "0 1px 3px color-mix(in srgb, var(--accent) 25%, transparent)" : "none",
+                 transition: "background 0.15s, box-shadow 0.15s",
+               }}
+             >
+@@ -2411,16 +2434,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+           {/* LEFT: attach + model selector (idle) or steer/followup toggle (streaming) */}
+           <div style={{ flex: isMobile ? "1 1 auto" : "0 0 auto", minWidth: 0, display: "flex", alignItems: "center", gap: 2 }}>
+             <button
+-              onClick={() => fileInputRef.current?.click()}
+-             title={t("chat.attachFiles")}
++              onClick={() => {
++                if (disabled) return;
++                fileInputRef.current?.click();
++              }}
++              disabled={disabled}
++             title={disabled ? undefined : t("chat.attachFiles")}
+               style={{
+                 flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center",
+                 width: 32, height: 32, padding: 0,
+                 background: "none", border: "none",
+                 borderRadius: 9,
+                 color: attachedImages.length ? "var(--accent)" : "var(--text-muted)",
+-                cursor: "pointer",
+-                opacity: 1,
++                cursor: disabled ? "not-allowed" : "pointer",
++                opacity: disabled ? 0.35 : 1,
+                 transition: "background 0.12s, color 0.12s",
+               }}
+               onMouseEnter={(e) => {
+@@ -2444,7 +2471,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                 options={modelOptions}
+                 value={model}
+                 onChange={onModelChange}
+-                disabled={isStreaming}
++                disabled={disabled || isStreaming}
+                 busy={modelSwitching}
+                 isAutoSelection={isAutoModelSelection}
+                 defaultValue={defaultModel}
+@@ -2532,7 +2559,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+             {onThinkingLevelChange && (
+               <div ref={thinkingDropdownRef} style={{ position: "relative" }}>
+                 <button
+-                  onClick={() => setThinkingDropdownOpen((v) => !v)}
++                  onClick={() => {
++                    if (!disabled) setThinkingDropdownOpen((v) => !v);
++                  }}
++                  disabled={disabled || isStreaming}
+                   title={isStreaming
+                     ? t("chat.currentReasoning", { level: thinkingDisplayLabel })
+                     : t("chat.changeReasoning", { level: thinkingDisplayLabel })}
+@@ -2626,8 +2656,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+             {!isStreaming && onToolPresetChange && (
+               <div ref={toolDropdownRef} style={{ position: "relative" }}>
+                 <button
+-                  onClick={(e) => { if (!isStreaming && !isStrayClick(e)) setToolDropdownOpen((v) => !v); }}
+-                  disabled={isStreaming}
++                  onClick={(e) => { if (!disabled && !isStreaming && !isStrayClick(e)) setToolDropdownOpen((v) => !v); }}
++                  disabled={disabled || isStreaming}
+                   title={t("chat.changeToolPreset") + `: ${toolPresetLabel}`}
+                   aria-label={t("chat.changeToolPreset")}
+                   style={{
+@@ -2639,9 +2669,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                     border: "none",
+                     borderRadius: 9,
+                     color: "var(--text-muted)",
+-                    cursor: isStreaming ? "not-allowed" : "pointer",
++                    cursor: disabled || isStreaming ? "not-allowed" : "pointer",
+                     fontSize: 12,
+-                    opacity: isStreaming ? 0.5 : 1,
++                    opacity: disabled || isStreaming ? 0.5 : 1,
+                     transition: "background 0.12s, color 0.12s",
+                   }}
+                   onMouseEnter={(e) => {
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..eb89856 100644
+index ef7a23f..f419a96 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
-@@ -729,11 +729,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
+ import { getFinalAnswerViews, keepWrittenFiles, type FinalAnswerViews } from "@/lib/turn-views";
+ import { formatTurnDuration, getTurnDurationMs } from "@/lib/turn-duration";
+ import { buildQuotedSelection } from "@/lib/quoted-selection";
++import { isOptchatSubagentSession } from "@/lib/optchat-shared";
+ import { dropMentionText, splitDroppedItems, uploadFiles, type DroppedItem } from "@/lib/file-upload-client";
+ import { MessageView } from "./MessageView";
+ import { MarkdownBody } from "./MarkdownBody";
+@@ -729,11 +730,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        sessionStats.toolCalls,
        sessionStats.toolResults,
        sessionStats.totalMessages,
@@ -1295,7 +1659,42 @@ index ef7a23f..eb89856 100644
        sessionStats.cost ?? 0,
        sessionStats.totalActiveMs ?? 0,
      ].join("|")
-@@ -966,12 +966,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -788,18 +789,23 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+     }
+   }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
+ 
++  const isSubagent = isOptchatSubagentSession(session);
++  const isInactiveSubagent = isSubagent && !sessionRunning && !agentRunning;
++
+   const onDrop = useCallback((items: DroppedItem[]) => {
++    if (isInactiveSubagent) return;
+     const { images, files, folders } = splitDroppedItems(items);
+     if (images.length > 0) chatInputRef?.current?.addImages(images);
+     if (folders.length > 0) {
+       addNotice({ type: "warning", message: t("chat.dropFoldersUnsupported", { names: folders.join(", ") }) });
+     }
+     if (files.length > 0) void uploadDroppedFiles(files);
+-  }, [addNotice, chatInputRef, t, uploadDroppedFiles]);
++  }, [addNotice, chatInputRef, isInactiveSubagent, t, uploadDroppedFiles]);
+ 
+   const onAttachFiles = useCallback((files: File[]) => {
++    if (isInactiveSubagent) return;
+     onDrop(files.map((file) => ({ kind: "file", file })));
+-  }, [onDrop]);
++  }, [isInactiveSubagent, onDrop]);
+ 
+   const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
+ 
+@@ -950,6 +956,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+   const chatInputElement = (
+     <ChatInput
+       ref={chatInputRef}
++      disabled={isInactiveSubagent}
++      disabledPlaceholder={t("subagent.completed")}
+       onSend={handleSend}
+       onAbort={handleAbort}
+       onSteer={agentRunning ? handleSteer : undefined}
+@@ -966,12 +974,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        modelSwitching={modelSwitching}
        defaultModel={defaultModel}
        onSetDefaultModel={handleSetDefaultModel}
@@ -1314,7 +1713,7 @@ index ef7a23f..eb89856 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1153,19 +1153,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1153,19 +1161,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
@@ -1877,18 +2276,33 @@ index 2fec0df..4ff50a0 100644
            type="button"
            className="sidebar-new-button"
 diff --git a/components/SessionTree.tsx b/components/SessionTree.tsx
-index f96a924..b226805 100644
+index f96a924..353b31e 100644
 --- a/components/SessionTree.tsx
 +++ b/components/SessionTree.tsx
 @@ -29,6 +29,7 @@ import {
    type SidebarRow,
  } from "@/lib/session-tree";
  import type { SessionInfo } from "@/lib/types";
-+import { isOptchatMainSession } from "@/lib/optchat-shared";
++import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
  import { isPlainActivation, sessionDeepLink } from "@/lib/session-links";
  import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
  import { skillExpansionToCommand } from "@/lib/slash-display";
-@@ -609,8 +610,9 @@ const SessionRowView = memo(function SessionRowView({
+@@ -517,10 +518,14 @@ const SessionRowView = memo(function SessionRowView({
+   const root = family.root;
+   const title = sessionRowTitle(root);
+   const nowDate = new Date(now);
++  const isSubagent = isOptchatSubagentSession(root);
++  const isInactiveSubagent = isSubagent && !status.running;
+   const className = [
+     "session-tree-row session-tree-session",
+     status.selected ? "is-selected" : "",
+     status.running ? "is-running" : "",
++    isInactiveSubagent ? "is-subagent-inactive" : "",
++    isSubagent && status.running ? "is-subagent-active" : "",
+     context === "archive" ? "is-archived" : "",
+     menuOpen ? "is-menu-open" : "",
+     confirming ? "is-confirming" : "",
+@@ -609,12 +614,23 @@ const SessionRowView = memo(function SessionRowView({
    }
  
    // Archive (or restore) one click away: desktop only, never for a running
@@ -1897,9 +2311,24 @@ index f96a924..b226805 100644
 +  // family, which would come straight back, nor for an OptChat main profile session.
 +  const isMain = isOptchatMainSession(family.root);
 +  const quickAction = layout === "desktop" && (context === "archive" || (!status.running && !isMain));
++
++  const isSubagentTitle = isSubagent && title.startsWith("[Subagent]");
++  const subagentTask = isSubagentTitle ? title.replace(/^\[Subagent\]\s*/, "") : null;
  
    const mainContent = (
      <>
+-      {forkTitle ? (
++      {subagentTask !== null ? (
++        <span className={`session-tree-title session-tree-subagent-title ${isInactiveSubagent ? "is-inactive" : "is-active"}`}>
++          <span className={`session-tree-subagent-badge ${isInactiveSubagent ? "is-inactive" : "is-active"}`}>
++            {t("agentSwitcher.subagent")}
++          </span>
++          <span className="session-tree-subagent-text">{subagentTask}</span>
++        </span>
++      ) : forkTitle ? (
+         <span className="session-tree-title has-fork-suffix">
+           <span className="session-tree-title-base">{forkTitle.base}</span>
+           <span className="session-tree-title-suffix">{forkTitle.suffix}</span>
 diff --git a/components/SettingsPanel.tsx b/components/SettingsPanel.tsx
 index c5f4676..1c64682 100644
 --- a/components/SettingsPanel.tsx
@@ -2102,10 +2531,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..c094e50
+index 0000000..bbde5fe
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1394 @@
+@@ -0,0 +1,1460 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -2566,6 +2995,65 @@ index 0000000..c094e50
 +
 +  result.sort((a, b) => b.run.started - a.run.started);
 +  return result;
++}
++
++let lastOptchatRunsHash = "";
++
++/**
++ * Checks if ~/.optchat/profiles/<profile>/runs/ has changed (files added, deleted, or mtimes updated).
++ * If changed, invalidates session list cache so the sidebar reloads.
++ */
++export function checkOptchatRunsMembership(): boolean {
++  try {
++    const profile = getActiveOptchatProfile();
++    const runsDir = getRunsDir(profile);
++    if (!existsSync(runsDir)) return false;
++    const files = readdirSync(runsDir);
++    let hash = `${profile}:${files.length}:`;
++    for (const f of files) {
++      if (!f.endsWith(".optchat.json")) continue;
++      const s = statSync(join(runsDir, f));
++      hash += `${f}:${s.mtimeMs};`;
++    }
++    if (lastOptchatRunsHash !== "" && hash !== lastOptchatRunsHash) {
++      lastOptchatRunsHash = hash;
++      invalidateSessionListCache();
++      return true;
++    }
++    lastOptchatRunsHash = hash;
++  } catch {
++    // ignore
++  }
++  return false;
++}
++
++/**
++ * Returns session IDs of subagents that are currently running or awaiting input.
++ */
++export function getOptchatRunningState(targetProfile: string = getActiveOptchatProfile()): {
++  runningSessionIds: string[];
++  awaitingInputSessionIds: string[];
++} {
++  const running = new Set<string>();
++  const awaiting = new Set<string>();
++  if (!isOptchatEnabled()) return { runningSessionIds: [], awaitingInputSessionIds: [] };
++
++  const subagents = listOptchatSubagents(targetProfile);
++  for (const item of subagents) {
++    const isLive = subagentRegistry.get(item.run.id)?.isAlive() || subagentRegistry.get(item.sessionId)?.isAlive();
++    if (item.run.state === "running" || isLive) {
++      running.add(item.sessionId);
++      running.add(item.run.id);
++    } else if (item.run.state === "waiting") {
++      awaiting.add(item.sessionId);
++      awaiting.add(item.run.id);
++    }
++  }
++
++  return {
++    runningSessionIds: Array.from(running),
++    awaitingInputSessionIds: Array.from(awaiting),
++  };
 +}
 +
 +/**
@@ -3489,8 +3977,15 @@ index 0000000..c094e50
 +  const subagentsList = listOptchatSubagents(targetProfile);
 +  const subagentInfos: SessionInfo[] = [];
 +  for (const item of subagentsList) {
-+    if (item.run.state === "running") runningSessionIds.add(item.sessionId);
-+    if (item.run.state === "waiting") awaitingInputSessionIds.add(item.sessionId);
++    const isLive = subagentRegistry.get(item.run.id)?.isAlive() || subagentRegistry.get(item.sessionId)?.isAlive();
++    if (item.run.state === "running" || isLive) {
++      runningSessionIds.add(item.sessionId);
++      runningSessionIds.add(item.run.id);
++    }
++    if (item.run.state === "waiting") {
++      awaitingInputSessionIds.add(item.sessionId);
++      awaitingInputSessionIds.add(item.run.id);
++    }
 +    subagentInfos.push(optchatSubagentToSessionInfo(item, labeledMain.id));
 +  }
 +
