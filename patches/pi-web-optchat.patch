@@ -284,6 +284,207 @@ index 3b870da..353b6d0 100644
      return NextResponse.json({ context, tail, before: before ?? null });
    } catch (error) {
      return NextResponse.json({ error: String(error) }, { status: 500 });
+diff --git a/app/api/sessions/[id]/export/route.ts b/app/api/sessions/[id]/export/route.ts
+index bda67e9..0012153 100644
+--- a/app/api/sessions/[id]/export/route.ts
++++ b/app/api/sessions/[id]/export/route.ts
+@@ -1,10 +1,12 @@
+ import { randomUUID } from "crypto";
+ import { execFile } from "child_process";
+-import { existsSync, mkdirSync, readFileSync, rmSync } from "fs";
++import { createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "fs";
+ import { tmpdir } from "os";
+ import { basename, dirname, join } from "path";
++import readline from "readline";
+ import { promisify } from "util";
+ import { fileURLToPath, pathToFileURL } from "url";
++import zlib from "zlib";
+ import { NextResponse } from "next/server";
+ import { resolveSessionPath } from "@/lib/session-reader";
+ 
+@@ -211,9 +213,133 @@ function patchExportHtml(html: string): string {
+         }`
+   );
+ 
++  // Optimize session-data decoding: replace the memory-intensive base64
++  // char-by-char JS loop with native JSON parsing, while safely supporting fallback.
++  const loaderSearch = `      const base64 = document.getElementById('session-data').textContent;
++      const binary = atob(base64);
++      const bytes = new Uint8Array(binary.length);
++      for (let i = 0; i < binary.length; i++) {
++        bytes[i] = binary.charCodeAt(i);
++      }
++      const data = JSON.parse(new TextDecoder('utf-8').decode(bytes));`;
++
++  const loaderReplacement = `      const rawText = document.getElementById('session-data').textContent;
++      let data;
++      try {
++        data = JSON.parse(rawText);
++      } catch {
++        const binary = atob(rawText);
++        const bytes = new Uint8Array(binary.length);
++        for (let i = 0; i < binary.length; i++) {
++          bytes[i] = binary.charCodeAt(i);
++        }
++        data = JSON.parse(new TextDecoder('utf-8').decode(bytes));
++      }`;
++
++  if (html.includes(n(loaderSearch))) {
++    html = html.replace(n(loaderSearch), n(loaderReplacement));
++
++    // Convert base64 session-data payload to raw JSON to eliminate 33% base64 blowup
++    const sessionDataMatch = html.match(/<script id="session-data" type="application\/json">([\s\S]*?)<\/script>/);
++    if (sessionDataMatch && typeof sessionDataMatch.index === "number") {
++      try {
++        const b64 = sessionDataMatch[1].trim();
++        const jsonBuf = Buffer.from(b64, "base64");
++        const safeJson = jsonBuf.toString("utf8").replace(/<\/script/gi, "<\\/script");
++        const newTag = `<script id="session-data" type="application/json">${safeJson}</script>`;
++        const idx = sessionDataMatch.index;
++        html = html.slice(0, idx) + newTag + html.slice(idx + sessionDataMatch[0].length);
++      } catch {
++        // Fallback: keep original if decoding fails
++      }
++    }
++  }
++
+   return html;
+ }
+ 
++/**
++ * Pre-processes session JSONL before pi CLI export.
++ * For large sessions containing heavy tool result images (e.g. dozens of MBs
++ * of screenshots), replaces raw base64 tool outputs with concise summaries
++ * so the export remains lightweight and doesn't choke mobile browsers or proxies.
++ * User-sent images and all textual outputs are preserved.
++ */
++async function prepareExportSource(
++  filePath: string,
++  tempDir: string
++): Promise<{ exportPath: string; cleanup: () => void }> {
++  try {
++    const stats = statSync(filePath);
++    // Only inspect sessions larger than 2MB
++    if (stats.size < 2 * 1024 * 1024) {
++      return { exportPath: filePath, cleanup: () => {} };
++    }
++
++    const sanitizedPath = join(tempDir, `${randomUUID()}-clean.jsonl`);
++    const rl = readline.createInterface({
++      input: createReadStream(filePath, { encoding: "utf8" }),
++      crlfDelay: Infinity,
++    });
++
++    const out = createWriteStream(sanitizedPath, { encoding: "utf8" });
++    let hasStrippedImages = false;
++
++    for await (const line of rl) {
++      if (!line.trim()) continue;
++      if (!line.includes('"type":"image"') || !line.includes('"role":"toolResult"')) {
++        out.write(line + "\n");
++        continue;
++      }
++
++      try {
++        const entry = JSON.parse(line);
++        const msg = entry.message;
++        if (msg && msg.role === "toolResult" && Array.isArray(msg.content)) {
++          let modified = false;
++          msg.content = msg.content.map((block: any) => {
++            if (block && block.type === "image") {
++              hasStrippedImages = true;
++              modified = true;
++              const bytes = typeof block.data === "string" ? block.data.length : 0;
++              const mime = block.mimeType || "image/png";
++              return {
++                type: "text",
++                text: `[Tool result image omitted: ${mime}, ~${Math.round((bytes * 3) / 4 / 1024)} KB]`,
++              };
++            }
++            return block;
++          });
++          if (modified) {
++            out.write(JSON.stringify(entry) + "\n");
++            continue;
++          }
++        }
++      } catch {
++        // Fallback: write original line
++      }
++      out.write(line + "\n");
++    }
++
++    await new Promise((resolve, reject) => {
++      out.end(resolve);
++      out.on("error", reject);
++    });
++
++    if (hasStrippedImages) {
++      return {
++        exportPath: sanitizedPath,
++        cleanup: () => rmSync(sanitizedPath, { force: true }),
++      };
++    } else {
++      rmSync(sanitizedPath, { force: true });
++      return { exportPath: filePath, cleanup: () => {} };
++    }
++  } catch {
++    return { exportPath: filePath, cleanup: () => {} };
++  }
++}
++
+ async function exportSession(filePath: string, outputPath: string): Promise<void> {
+   const cliPath = await getPiCliPath();
+   if (cliPath) {
+@@ -259,20 +385,37 @@ export async function GET(
+     const outputPath = join(tempDir, `${randomUUID()}.html`);
+ 
+     try {
+-      await exportSession(filePath, outputPath);
++      const { exportPath, cleanup } = await prepareExportSource(filePath, tempDir);
++      try {
++        await exportSession(exportPath, outputPath);
++      } finally {
++        cleanup();
++      }
+ 
+       const html = readFileSync(outputPath, "utf8");
+       const patchedHtml = patchExportHtml(html);
+-      return new Response(patchedHtml, {
+-        headers: {
+-          "Content-Type": "text/html; charset=utf-8",
+-          "Content-Disposition": getContentDisposition(fileName, inline),
+-          "Cache-Control": "no-cache",
+-          "Content-Security-Policy": "frame-ancestors 'none'",
+-          "X-Content-Type-Options": "nosniff",
+-          "X-Frame-Options": "DENY",
+-        },
+-      });
++
++      const acceptEncoding = req.headers.get("accept-encoding") || "";
++      const shouldGzip = acceptEncoding.includes("gzip");
++      const responseBody = shouldGzip
++        ? zlib.gzipSync(Buffer.from(patchedHtml, "utf8"), { level: 6 })
++        : patchedHtml;
++
++      const headers: Record<string, string> = {
++        "Content-Type": "text/html; charset=utf-8",
++        "Content-Disposition": getContentDisposition(fileName, inline),
++        "Cache-Control": "no-cache",
++        "Content-Security-Policy": "frame-ancestors 'none'",
++        "X-Content-Type-Options": "nosniff",
++        "X-Frame-Options": "DENY",
++        "Vary": "Accept-Encoding",
++      };
++
++      if (shouldGzip) {
++        headers["Content-Encoding"] = "gzip";
++      }
++
++      return new Response(responseBody, { headers });
+     } finally {
+       rmSync(outputPath, { force: true });
+     }
 diff --git a/app/api/sessions/[id]/route.ts b/app/api/sessions/[id]/route.ts
 index 6ec5ca7..d6c8014 100644
 --- a/app/api/sessions/[id]/route.ts
