@@ -517,7 +517,7 @@ index 909cd98..7ea6e4e 100644
        },
        { headers: { "Cache-Control": "no-store" } },
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..26a2743 100644
+index 0b8f66a..0b87978 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
 @@ -940,6 +940,7 @@ a.session-tree-main {
@@ -537,89 +537,72 @@ index 0b8f66a..26a2743 100644
    border-right: 1px solid var(--border);
  }
  
++.sidebar-profile-button:has(+ .sidebar-header-spacer) {
++  border-right: none;
++}
++
 +.sidebar-profile-button {
 +  margin-left: -1px;
 +  border-left: 1px solid var(--border);
 +  gap: 4px;
-+  padding: 0 8px;
-+  min-width: 0;
-+  flex: 0 1 auto;
++  padding: 0 6px;
 +}
 +
-+.sidebar-new-button,
-+.sidebar-search-toggle {
-+  flex: 0 0 auto;
-+}
-+
-+.sidebar-profile-badge {
-+  font-size: 10px;
-+  font-weight: 600;
++.sidebar-profile-icon {
++  flex: none;
 +  color: var(--text-dim);
-+  text-transform: uppercase;
-+  letter-spacing: 0.5px;
 +}
 +
 +.sidebar-profile-name {
 +  font-size: 11px;
 +  font-weight: 500;
 +  color: var(--text);
-+  max-width: 70px;
++  max-width: 80px;
 +  overflow: hidden;
 +  text-overflow: ellipsis;
++  white-space: nowrap;
 +}
 +
 +.sidebar-profile-chevron {
 +  color: var(--text-dim);
 +  margin-top: 1px;
++  flex: none;
 +}
 +
 +.sidebar-profile-button:hover {
 +  background: var(--bg-hover);
 +  color: var(--text);
 +}
++.sidebar-profile-button:hover .sidebar-profile-icon,
++.sidebar-profile-button:hover .sidebar-profile-chevron {
++  color: var(--text);
++}
 +
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1099,6 +1142,43 @@ a.session-tree-main {
+@@ -1099,6 +1142,26 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
-+/* OptChat profile responsive adaptation */
-+.sidebar-header[data-fit="1"] .sidebar-profile-badge,
-+.sidebar-header[data-fit="2"] .sidebar-profile-badge {
-+  display: none;
++/* OptChat profile responsive discrete snap (matching + New and tab behavior) */
++.sidebar-header[data-fit="1"] .sidebar-profile-name {
++  max-width: 44px;
 +}
 +
 +.sidebar-header[data-fit="2"] .sidebar-profile-button {
-+  padding: 0 4px;
-+  gap: 2px;
++  width: 36px;
++  padding: 0;
 +}
 +
-+.sidebar-header[data-fit="2"] .sidebar-profile-name {
-+  max-width: 38px;
-+}
-+
-+/* In tabs mode or mobile, eliminate empty spacer rectangle and let profile button fill the space */
-+@media (max-width: 640px) {
-+  .sidebar-header .sidebar-header-spacer {
-+    display: none;
-+  }
-+  .sidebar-profile-button {
-+    flex: 1 1 auto;
-+    min-width: 0;
-+    justify-content: center;
-+  }
-+}
-+
-+.sidebar-header:has(.sidebar-tabs-list) .sidebar-header-spacer {
-+  display: none;
-+}
-+
-+.sidebar-header:has(.sidebar-tabs-list) .sidebar-profile-button {
-+  flex: 1 1 auto;
-+  min-width: 0;
-+  justify-content: center;
++.sidebar-header[data-fit="2"] .sidebar-profile-name,
++.sidebar-header[data-fit="2"] .sidebar-profile-chevron {
++  position: absolute;
++  width: 1px;
++  height: 1px;
++  overflow: hidden;
++  clip: rect(0 0 0 0);
++  white-space: nowrap;
 +}
 +
  .sidebar-new-button:focus-visible,
@@ -789,8 +772,21 @@ index 37ce576..ac52c1f 100644
    const copyTarget = commandText ?? content;
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
+diff --git a/components/SessionSidebar.test.mjs b/components/SessionSidebar.test.mjs
+index 20f5a90..fa111ce 100644
+--- a/components/SessionSidebar.test.mjs
++++ b/components/SessionSidebar.test.mjs
+@@ -125,7 +125,7 @@ test("on a desktop the files sit below the sessions by default, both in view", (
+   assert.match(html, /^<div class="session-sidebar is-files-below" style="--sidebar-files-height:320px">/);
+   // No tabs: the brand (its name says the versions a click shows), then New
+   // and the sessions' search. No view options.
+-  assert.match(html, /<div class="sidebar-header"><button type="button" class="sidebar-brand" aria-label="Pi Web, versions: web [^",]+, pi [^",]+">Pi Web<\/button><span class="sidebar-header-spacer"><\/span><button type="button" class="sidebar-new-button"/);
++  assert.match(html, /<div class="sidebar-header"><button type="button" class="sidebar-brand" aria-label="Pi Web, versions: web [^",]+, pi [^",]+">Pi Web<\/button><span class="sidebar-header-spacer"><\/span>(?:<button[^>]+class="sidebar-profile-button"[^>]*>.*?<\/button>)?<button type="button" class="sidebar-new-button"/);
+   assert.doesNotMatch(html, /role="tablist"|role="tab"|role="tabpanel"|View options|sidebar-title/);
+   assert.match(html, /<span class="sidebar-new-label">New<\/span><\/button><button type="button" title="Search conversations" aria-label="Search conversations" aria-expanded="false" aria-controls="session-search-input" class="sidebar-search-toggle">/);
+   // Two regions, both shown: the sessions, the separator, the files.
 diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
-index 2fec0df..d572a8c 100644
+index 2fec0df..4ff50a0 100644
 --- a/components/SessionSidebar.tsx
 +++ b/components/SessionSidebar.tsx
 @@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -801,7 +797,15 @@ index 2fec0df..d572a8c 100644
  import {
    adjacentProjectMove,
    archivedFamilyIds,
-@@ -292,7 +293,8 @@ type SidebarMenuState =
+@@ -113,6 +114,7 @@ import {
+   TerminalIcon,
+   TrashIcon,
+   UploadIcon,
++  UserIcon,
+ } from "./SidebarIcons";
+ 
+ interface FileManagerAvailability {
+@@ -292,7 +294,8 @@ type SidebarMenuState =
    | { kind: "row"; row: SessionRow; anchor: SidebarMenuAnchor; opener: HTMLElement | null }
    | { kind: "group"; project: SidebarProject; olderCount: number; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
    | { kind: "archive-group"; project: SidebarProject; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
@@ -811,7 +815,7 @@ index 2fec0df..d572a8c 100644
  
  /** The archive bar's deletes: every archived session, or those archived over 30 days ago. */
  type ArchiveDeleteScope = "all" | "old";
-@@ -777,6 +779,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -777,6 +780,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
          return next.size === prev.size ? prev : next;
        });
        setError(null);
@@ -819,7 +823,7 @@ index 2fec0df..d572a8c 100644
      } catch (e) {
        if (loadId === sessionLoadIdRef.current) setError(String(e));
      } finally {
-@@ -1139,8 +1142,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1139,8 +1143,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        // If restoring a session, set cwd to match that session
        if (initialSessionId && !restoredRef.current) {
          restoredRef.current = true;
@@ -834,7 +838,7 @@ index 2fec0df..d572a8c 100644
            setSelectedCwd(target.cwd);
            onSelectSession(target, true);
            return;
-@@ -1294,6 +1302,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1294,6 +1303,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      setSelectedCwd(cwd);
    }, []);
  
@@ -891,7 +895,7 @@ index 2fec0df..d572a8c 100644
    // Clicking a session moves the effective cwd to that session's worktree.
    // Done on the click path (not via the selectedCwd prop sync) so it also
    // works when the prop value won't change — e.g. re-clicking the already
-@@ -1301,6 +1359,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1301,6 +1360,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number, options?: SelectSessionOptions) => {
      setAllSessions((current) => current.some((session) => session.id === s.id) ? current : [s, ...current]);
      if (s.cwd) setSelectedCwd(s.cwd);
@@ -908,7 +912,7 @@ index 2fec0df..d572a8c 100644
      onSelectSession(s, false, entryId, blockIndex, options);
    }, [onSelectSession]);
  
-@@ -1732,7 +1800,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1732,7 +1801,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    }, []);
  
    const archiveFamilies = useCallback((families: readonly SessionFamily[]) => {
@@ -917,7 +921,7 @@ index 2fec0df..d572a8c 100644
      if (archivable.length === 0) return;
      const snapshot = snapshotUiState(archivable.map((family) => family.root.id));
      // Archived means dealt with: its unread markers go, and Undo brings them back.
-@@ -1780,6 +1848,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1780,6 +1849,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // The row's archive button. A running family would come straight back, so
    // it is not archived (the row offers no button for it either).
    const archiveFamily = useCallback((family: SessionFamily) => {
@@ -925,7 +929,7 @@ index 2fec0df..d572a8c 100644
      if (familyIds(family).some((id) => runningSessionIds.has(id))) return;
      archiveFamilies([family]);
    }, [archiveFamilies, runningSessionIds]);
-@@ -1861,7 +1930,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1861,7 +1931,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    const performDelete = useCallback(async (family: SessionFamily) => {
      const session = family.root;
@@ -934,7 +938,7 @@ index 2fec0df..d572a8c 100644
      setConfirmDeleteRootId((current) => (current === session.id ? null : current));
      try {
        // The server deletes the family's subagent sessions with it.
-@@ -1875,6 +1944,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1875,6 +1945,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
    const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
@@ -942,7 +946,7 @@ index 2fec0df..d572a8c 100644
      if (shiftKey) {
        void performDelete(family);
      } else {
-@@ -1996,9 +2066,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1996,9 +2067,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        case "fork": void forkFamily(row); break;
        case "mark-read": markFamilyRead(family, true); break;
        case "mark-unread": markFamilyRead(family, false); break;
@@ -962,7 +966,7 @@ index 2fec0df..d572a8c 100644
      }
    };
  
-@@ -2303,21 +2381,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2303,21 +2382,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
    }, [filesShown, filesFocusRequest]);
  
@@ -1004,7 +1008,7 @@ index 2fec0df..d572a8c 100644
  
    const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
      const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
-@@ -2597,6 +2680,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2597,6 +2681,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      menuItems = archiveMenuItems();
      if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
      menuWidth = 280;
@@ -1163,22 +1167,118 @@ index 2fec0df..d572a8c 100644
    }
  
    // The tree row (and the button in it) that the open menu belongs to.
-@@ -2847,6 +3082,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
-           </div>
+@@ -2671,8 +2907,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+   // chosen tab's label is bolder, the files tab carries the count). The
+   // brand's text reports its own changes (fitHeader).
+   const fitHeader = useHeaderFit(headerRef, (stacked
+-    ? ["below", t("sidebar.new")]
+-    : ["tabs", t("sidebar.tabSessions"), t("sidebar.tabFiles"), t("sidebar.new"), explorerCwd && changesCount > 0 ? changesCount : "", sidebarTab]
++    ? ["below", t("sidebar.new"), activeProfile]
++    : ["tabs", t("sidebar.tabSessions"), t("sidebar.tabFiles"), t("sidebar.new"), explorerCwd && changesCount > 0 ? changesCount : "", sidebarTab, activeProfile]
+   ).join("\n"));
+   const archivedCount = model.archivedCount;
+ 
+@@ -2809,44 +3045,74 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+           stands there (the panel's anchor, the versions on a click), and
+           the search is the sessions'. */}
+       <div ref={headerRef} className="sidebar-header">
+-        {stacked && <PiWebTitle onWidthChange={fitHeader} />}
+-        {!stacked && (
+-          <div className="sidebar-tabs-list" role="tablist" aria-label={t("sidebar.tabsLabel")}>
++        {stacked ? (
++          <>
++            <PiWebTitle onWidthChange={fitHeader} />
++            <span className="sidebar-header-spacer" />
+             <button
+-              ref={sessionsTabRef}
+               type="button"
+-              role="tab"
+-              id="session-sidebar-tab-sessions"
+-              aria-selected={sidebarTab === "sessions"}
+-              aria-controls="session-sidebar-panel-sessions"
+-              tabIndex={sidebarTab === "sessions" ? 0 : -1}
+-              className={`sidebar-tab${sidebarTab === "sessions" ? " is-selected" : ""}`}
+-              onClick={() => switchTab("sessions")}
+-              onKeyDown={handleTabKeyDown}
++              className="sidebar-profile-button"
++              onClick={handleOpenProfileMenu}
++              title={`OptChat Profile: ${activeProfile}`}
++              aria-haspopup="menu"
++              aria-label={`OptChat Profile: ${activeProfile}`}
+             >
+-              <MessageIcon size={13} className="sidebar-tab-icon" />
+-              <span className="sidebar-tab-label">{t("sidebar.tabSessions")}</span>
++              <UserIcon size={13} className="sidebar-profile-icon" />
++              <span className="sidebar-profile-name">{activeProfile}</span>
++              <ChevronIcon size={10} className="sidebar-profile-chevron" />
+             </button>
++          </>
++        ) : (
++          <>
++            <div className="sidebar-tabs-list" role="tablist" aria-label={t("sidebar.tabsLabel")}>
++              <button
++                ref={sessionsTabRef}
++                type="button"
++                role="tab"
++                id="session-sidebar-tab-sessions"
++                aria-selected={sidebarTab === "sessions"}
++                aria-controls="session-sidebar-panel-sessions"
++                tabIndex={sidebarTab === "sessions" ? 0 : -1}
++                className={`sidebar-tab${sidebarTab === "sessions" ? " is-selected" : ""}`}
++                onClick={() => switchTab("sessions")}
++                onKeyDown={handleTabKeyDown}
++              >
++                <MessageIcon size={13} className="sidebar-tab-icon" />
++                <span className="sidebar-tab-label">{t("sidebar.tabSessions")}</span>
++              </button>
++              <button
++                ref={filesTabRef}
++                type="button"
++                role="tab"
++                id="session-sidebar-tab-files"
++                aria-selected={sidebarTab === "files"}
++                aria-controls="session-sidebar-panel-files"
++                tabIndex={sidebarTab === "files" ? 0 : -1}
++                title={changedFilesTitle}
++                className={`sidebar-tab${sidebarTab === "files" ? " is-selected" : ""}`}
++                onClick={() => switchTab("files")}
++                onKeyDown={handleTabKeyDown}
++              >
++                <FolderIcon size={13} className="sidebar-tab-icon" />
++                <span className="sidebar-tab-label">{t("sidebar.tabFiles")}</span>
++                {explorerCwd && changesCount > 0 && <span className="sidebar-tab-count" aria-hidden="true">{changesCount}</span>}
++              </button>
++            </div>
+             <button
+-              ref={filesTabRef}
+               type="button"
+-              role="tab"
+-              id="session-sidebar-tab-files"
+-              aria-selected={sidebarTab === "files"}
+-              aria-controls="session-sidebar-panel-files"
+-              tabIndex={sidebarTab === "files" ? 0 : -1}
+-              title={changedFilesTitle}
+-              className={`sidebar-tab${sidebarTab === "files" ? " is-selected" : ""}`}
+-              onClick={() => switchTab("files")}
+-              onKeyDown={handleTabKeyDown}
++              className="sidebar-profile-button"
++              onClick={handleOpenProfileMenu}
++              title={`OptChat Profile: ${activeProfile}`}
++              aria-haspopup="menu"
++              aria-label={`OptChat Profile: ${activeProfile}`}
+             >
+-              <FolderIcon size={13} className="sidebar-tab-icon" />
+-              <span className="sidebar-tab-label">{t("sidebar.tabFiles")}</span>
+-              {explorerCwd && changesCount > 0 && <span className="sidebar-tab-count" aria-hidden="true">{changesCount}</span>}
++              <UserIcon size={13} className="sidebar-profile-icon" />
++              <span className="sidebar-profile-name">{activeProfile}</span>
++              <ChevronIcon size={10} className="sidebar-profile-chevron" />
+             </button>
+-          </div>
++            <span className="sidebar-header-spacer" />
++          </>
          )}
-         <span className="sidebar-header-spacer" />
-+        <button
-+          type="button"
-+          className="sidebar-profile-button"
-+          onClick={handleOpenProfileMenu}
-+          title={`OptChat Profile: ${activeProfile}`}
-+          aria-haspopup="menu"
-+          aria-label={`OptChat Profile: ${activeProfile}`}
-+        >
-+          <span className="sidebar-profile-badge">OptChat</span>
-+          <span className="sidebar-profile-name">{activeProfile}</span>
-+          <ChevronIcon size={10} className="sidebar-profile-chevron" />
-+        </button>
+-        <span className="sidebar-header-spacer" />
          <button
            type="button"
            className="sidebar-new-button"
@@ -1206,6 +1306,26 @@ index f96a924..b226805 100644
  
    const mainContent = (
      <>
+diff --git a/components/SidebarIcons.tsx b/components/SidebarIcons.tsx
+index 0666b96..ae92e31 100644
+--- a/components/SidebarIcons.tsx
++++ b/components/SidebarIcons.tsx
+@@ -166,6 +166,15 @@ export function CloseIcon(props: SidebarIconProps) {
+   return <SidebarIcon {...props}><path d="M18 6 6 18M6 6l12 12" /></SidebarIcon>;
+ }
+ 
++export function UserIcon(props: SidebarIconProps) {
++  return (
++    <SidebarIcon {...props}>
++      <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
++      <circle cx="12" cy="7" r="4" />
++    </SidebarIcon>
++  );
++}
++
+ export function FolderIcon(props: SidebarIconProps) {
+   return <SidebarIcon {...props}><path d="M3 8a2 2 0 0 1 2-2h3.4l1.9 1.9H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></SidebarIcon>;
+ }
 diff --git a/hooks/useAgentSession.ts b/hooks/useAgentSession.ts
 index 6764739..b9a3b1e 100644
 --- a/hooks/useAgentSession.ts
@@ -2565,6 +2685,19 @@ index 0000000..c09d2e7
 +  if (/^OptChat\s*\([^)]+\)$/.test(name.trim())) return true;
 +  return false;
 +}
+diff --git a/lib/panel-layout.ts b/lib/panel-layout.ts
+index 4695506..bcf6b4b 100644
+--- a/lib/panel-layout.ts
++++ b/lib/panel-layout.ts
+@@ -2,7 +2,7 @@ export const MOBILE_MAX_WIDTH = 640;
+ export const SPLIT_PANEL_MIN_WIDTH = 960;
+ 
+ export const SIDEBAR_DEFAULT_WIDTH = 260;
+-export const SIDEBAR_MIN_WIDTH = 180;
++export const SIDEBAR_MIN_WIDTH = 200;
+ export const SIDEBAR_MAX_WIDTH = 480;
+ 
+ export const RIGHT_PANEL_FALLBACK_WIDTH = 560;
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
 index 5119d66..4daa984 100644
 --- a/lib/rpc-manager.ts
