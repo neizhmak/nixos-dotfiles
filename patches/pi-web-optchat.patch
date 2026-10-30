@@ -1326,6 +1326,27 @@ index 0666b96..ae92e31 100644
  export function FolderIcon(props: SidebarIconProps) {
    return <SidebarIcon {...props}><path d="M3 8a2 2 0 0 1 2-2h3.4l1.9 1.9H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></SidebarIcon>;
  }
+diff --git a/demo/lib/message-display.ts b/demo/lib/message-display.ts
+index 7634206..d36efc7 100644
+--- a/demo/lib/message-display.ts
++++ b/demo/lib/message-display.ts
+@@ -63,9 +63,14 @@ export function splitThinkingPieces(thinking: string): ThinkingPiece[] {
+ /**
+  * pi's TUI renders a custom message only when `display` is set; `display: false`
+  * is how an extension keeps a message for the model alone. The chat skips it too.
++ * optchat-connected messages are live-only progress updates for TUI/subagent windows
++ * and are hidden in the main chat view.
+  */
+-export function isHiddenCustomMessage(message: { role?: AgentMessage["role"]; display?: boolean }): boolean {
+-  return message.role === "custom" && !message.display;
++export function isHiddenCustomMessage(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
++  if (message.role !== "custom") return false;
++  if (!message.display) return true;
++  if (message.customType === "optchat-connected") return true;
++  return false;
+ }
+ 
+ export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/hooks/useAgentSession.ts b/hooks/useAgentSession.ts
 index 6764739..b9a3b1e 100644
 --- a/hooks/useAgentSession.ts
@@ -1362,6 +1383,39 @@ index 6764739..b9a3b1e 100644
          case "compact": {
            if (!sid || isCompacting) return complete({ handled: true, error: "No active session to compact" });
            setIsCompacting(true);
+diff --git a/lib/message-display.test.mjs b/lib/message-display.test.mjs
+index c7fbb70..88ed0a0 100644
+--- a/lib/message-display.test.mjs
++++ b/lib/message-display.test.mjs
+@@ -279,6 +279,7 @@ test("hides custom messages without display, as pi's TUI does", async () => {
+   assert.equal(isHiddenCustomMessage(custom("firstpick:session-summary-rpc", false)), true);
+   assert.equal(isHiddenCustomMessage(custom("legacy", undefined)), true);
+   assert.equal(isHiddenCustomMessage(custom("extension", true)), false);
++  assert.equal(isHiddenCustomMessage(custom("optchat-connected", true)), true);
+   assert.equal(isHiddenCustomMessage({ role: "user", content: "prompt" }), false);
+   assert.equal(isHiddenCustomMessage(assistant([])), false);
+   // Nothing renders for it, so it cannot start a turn either.
+diff --git a/lib/message-display.ts b/lib/message-display.ts
+index 7634206..d36efc7 100644
+--- a/lib/message-display.ts
++++ b/lib/message-display.ts
+@@ -63,9 +63,14 @@ export function splitThinkingPieces(thinking: string): ThinkingPiece[] {
+ /**
+  * pi's TUI renders a custom message only when `display` is set; `display: false`
+  * is how an extension keeps a message for the model alone. The chat skips it too.
++ * optchat-connected messages are live-only progress updates for TUI/subagent windows
++ * and are hidden in the main chat view.
+  */
+-export function isHiddenCustomMessage(message: { role?: AgentMessage["role"]; display?: boolean }): boolean {
+-  return message.role === "custom" && !message.display;
++export function isHiddenCustomMessage(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
++  if (message.role !== "custom") return false;
++  if (!message.display) return true;
++  if (message.customType === "optchat-connected") return true;
++  return false;
+ }
+ 
+ export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
 index 0000000..e8823b7
