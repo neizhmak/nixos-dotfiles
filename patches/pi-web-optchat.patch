@@ -522,7 +522,7 @@ index 909cd98..7ea6e4e 100644
        },
        { headers: { "Cache-Control": "no-store" } },
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..42d25da 100644
+index 0b8f66a..3574979 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
 @@ -940,6 +940,7 @@ a.session-tree-main {
@@ -586,7 +586,7 @@ index 0b8f66a..42d25da 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1099,6 +1142,51 @@ a.session-tree-main {
+@@ -1099,6 +1142,85 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
@@ -610,23 +610,57 @@ index 0b8f66a..42d25da 100644
 +  white-space: nowrap;
 +}
 +
-+/* On mobile (drawer width 280px), tabs and new collapse at fit 2 leaving plenty of room for profile name */
++/* On mobile (drawer width 280px), tabs and new are icon-only buttons (36px);
++   the profile button expands to fill the full remaining width between tabs and +,
++   with icon, name and chevron centered in the middle, and full-width active tap area. */
 +@media (max-width: 640px) {
-+  .sidebar-header[data-fit="2"] .sidebar-profile-button {
-+    width: auto;
-+    padding: 0 6px;
++  .sidebar-header .sidebar-header-spacer {
++    display: none;
 +  }
 +
++  .sidebar-header .sidebar-new-button {
++    width: 36px;
++    padding: 0;
++  }
++
++  .sidebar-header .sidebar-new-label,
++  .sidebar-header .sidebar-tab-label {
++    position: absolute;
++    width: 1px;
++    height: 1px;
++    overflow: hidden;
++    clip: rect(0 0 0 0);
++    white-space: nowrap;
++  }
++
++  .sidebar-header .sidebar-tab {
++    padding: 0 11px;
++  }
++
++  .sidebar-header .sidebar-profile-button,
++  .sidebar-header .sidebar-profile-button:has(+ .sidebar-header-spacer),
++  .sidebar-header[data-fit="2"] .sidebar-profile-button {
++    flex: 1 1 auto;
++    min-width: 0;
++    width: auto;
++    padding: 0 6px;
++    justify-content: center;
++    border-right: 1px solid var(--border);
++  }
++
++  .sidebar-header .sidebar-profile-name,
 +  .sidebar-header[data-fit="2"] .sidebar-profile-name {
 +    position: static;
 +    width: auto;
 +    height: auto;
 +    overflow: hidden;
 +    clip: auto;
-+    max-width: 80px;
++    max-width: 90px;
 +    white-space: nowrap;
++    text-overflow: ellipsis;
 +  }
 +
++  .sidebar-header .sidebar-profile-chevron,
 +  .sidebar-header[data-fit="2"] .sidebar-profile-chevron {
 +    position: static;
 +    width: auto;
