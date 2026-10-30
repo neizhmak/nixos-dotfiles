@@ -915,10 +915,10 @@ index 6764739..b9a3b1e 100644
            setIsCompacting(true);
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..53e76fd
+index 0000000..16d577c
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1230 @@
+@@ -0,0 +1,1213 @@
 +import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -2096,24 +2096,6 @@ index 0000000..53e76fd
 +  const sessionsDir = join(getAgentDir(), "sessions");
 +  const mainOptchat = ensureMainOptchatSession(sessionsDir, targetProfile);
 +
-+  // Collect other OptChat profile session IDs to exclude them from the current view
-+  const allProfiles = listOptchatProfiles();
-+  const otherProfileSessionIds = new Set<string>();
-+  for (const p of allProfiles) {
-+    if (p !== targetProfile) {
-+      const otherMain = findMainOptchatSession(sessionsDir, p);
-+      if (otherMain) otherProfileSessionIds.add(otherMain.sessionId);
-+    }
-+  }
-+
-+  // Filter upstream sessions: exclude other OptChat profiles and old synthetic IDs
-+  const filteredSessions = sessions.filter((s) => {
-+    if (s.id.startsWith("optchat_main_")) return false;
-+    if (otherProfileSessionIds.has(s.id)) return false;
-+    if (s.id === mainOptchat.sessionId) return false;
-+    return true;
-+  });
-+
 +  const existingMain = sessions.find((s) => s.id === mainOptchat.sessionId);
 +  let labeledMain: SessionInfo;
 +  if (existingMain) {
@@ -2144,7 +2126,8 @@ index 0000000..53e76fd
 +    subagentInfos.push(optchatSubagentToSessionInfo(item, labeledMain.id));
 +  }
 +
-+  const result: SessionInfo[] = [labeledMain, ...subagentInfos, ...filteredSessions];
++  // Only show OptChat main session and profile subagents; filter out standalone Pi sessions
++  const result: SessionInfo[] = [labeledMain, ...subagentInfos];
 +  const subagentsWithProjects = await attachSessionProjectInfo(result);
 +  return subagentsWithProjects;
 +}
