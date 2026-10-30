@@ -673,10 +673,26 @@ index 0b8f66a..3574979 100644
  .sidebar-search-toggle:focus-visible,
  .sidebar-tab:focus-visible,
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index bcc3807..b053756 100644
+index bcc3807..3263ee1 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
-@@ -312,7 +312,8 @@ export function AppShell() {
+@@ -15,6 +15,7 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
+ import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
+ import { SystemPromptPanel } from "./SystemPromptPanel";
+ import { ToolDefinitionsPanel } from "./ToolDefinitionsPanel";
++import { isOptchatSubagentSession } from "@/lib/optchat-shared";
+ import { AgentSessionPanel } from "./AgentSessionPanel";
+ import { SubagentViewer } from "./SubagentViewer";
+ import { TerminalPanel } from "./TerminalPanel";
+@@ -172,6 +173,7 @@ export function AppShell() {
+     () => getSessionFamily(sessionsWithSelection, selectedSession?.id),
+     [selectedSession?.id, sessionsWithSelection],
+   );
++  const isOptchatSubagent = isOptchatSubagentSession(selectedSession);
+   const hasSubagentSessions = Boolean(activeSessionFamily?.subagents.length);
+   const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
+   const handleRunningSessionIdsChange = useCallback((ids: Set<string>) => {
+@@ -312,7 +314,8 @@ export function AppShell() {
    const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
    const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
    const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
@@ -686,7 +702,7 @@ index bcc3807..b053756 100644
  
    const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
      setBranchTree(tree);
-@@ -404,6 +405,7 @@ export function AppShell() {
+@@ -404,6 +407,7 @@ export function AppShell() {
      keepMobileToolbarOpen = false,
    ) => {
      if (isMobile) setSidebarOpen(false);
@@ -694,7 +710,7 @@ index bcc3807..b053756 100644
      setActiveTopPanel((cur) => cur === panel ? null : panel);
      if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
    }, [isMobile, isNarrowMobile]);
-@@ -1606,84 +1608,7 @@ export function AppShell() {
+@@ -1606,84 +1610,7 @@ export function AppShell() {
            </svg>
            {!mobile && <span>{translate("history.label")}</span>}
          </button>
@@ -780,7 +796,179 @@ index bcc3807..b053756 100644
          {hasSubagentSessions && (
            <button
              type="button"
-@@ -2361,19 +2286,21 @@ export function AppShell() {
+@@ -1762,78 +1689,82 @@ export function AppShell() {
+             hasSession
+           />
+         ))}
+-        <button
+-          ref={systemBtnRef}
+-          type="button"
+-          onClick={() => handleSystemInfoToggle("system", mobile)}
+-          disabled={mobile && !showChat}
+-          title={translate("system.prompt")}
+-          aria-label={translate("system.prompt")}
+-          aria-pressed={activeTopPanel === "system"}
+-          style={{
+-            display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+-            width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
+-            height: "100%", padding: mobile ? 0 : "0 12px",
+-            background: activeTopPanel === "system" ? "var(--bg-selected)" : "none",
+-            border: "none",
+-            borderTop: activeTopPanel === "system" ? "2px solid var(--accent)" : "2px solid transparent",
+-            borderRight: "1px solid var(--border)",
+-            cursor: mobile && !showChat ? "not-allowed" : "pointer",
+-            color: activeTopPanel === "system" ? "var(--text)" : "var(--text-muted)",
+-            opacity: mobile && !showChat ? 0.45 : 1,
+-            fontSize: 11, whiteSpace: "nowrap", transition: "color 0.1s, background 0.1s",
+-          }}
+-          onMouseEnter={(event) => {
+-            if (mobile && !showChat) return;
+-            event.currentTarget.style.color = "var(--text)";
+-          }}
+-          onMouseLeave={(event) => {
+-            event.currentTarget.style.color = activeTopPanel === "system" ? "var(--text)" : "var(--text-muted)";
+-          }}
+-          data-mobile-toolbar-action={mobile ? "system" : undefined}
+-        >
+-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: systemPrompt ? "var(--accent)" : "var(--text-dim)", flexShrink: 0 }} aria-hidden="true">
+-            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+-            <polyline points="14 2 14 8 20 8" />
+-            <line x1="8" y1="13" x2="16" y2="13" />
+-            <line x1="8" y1="17" x2="13" y2="17" />
+-          </svg>
+-          {!mobile && <span>{translate("system.label")}</span>}
+-        </button>
+-        <button
+-          type="button"
+-          onClick={() => handleSystemInfoToggle("tools", mobile)}
+-          disabled={mobile && !showChat}
+-          title={translate("tools.title")}
+-          aria-label={translate("tools.title")}
+-          aria-pressed={activeTopPanel === "tools"}
+-          style={{
+-            display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+-            width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
+-            height: "100%", padding: mobile ? 0 : "0 12px",
+-            background: activeTopPanel === "tools" ? "var(--bg-selected)" : "none",
+-            border: "none",
+-            borderTop: activeTopPanel === "tools" ? "2px solid var(--accent)" : "2px solid transparent",
+-            borderRight: "1px solid var(--border)",
+-            cursor: mobile && !showChat ? "not-allowed" : "pointer",
+-            color: activeTopPanel === "tools" ? "var(--text)" : "var(--text-muted)",
+-            opacity: mobile && !showChat ? 0.45 : 1,
+-            fontSize: 11, whiteSpace: "nowrap", transition: "color 0.1s, background 0.1s",
+-          }}
+-          onMouseEnter={(event) => {
+-            if (mobile && !showChat) return;
+-            event.currentTarget.style.color = "var(--text)";
+-          }}
+-          onMouseLeave={(event) => {
+-            event.currentTarget.style.color = activeTopPanel === "tools" ? "var(--text)" : "var(--text-muted)";
+-          }}
+-          data-mobile-toolbar-action={mobile ? "tools" : undefined}
+-        >
+-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: systemTools?.some((tool) => tool.active) ? "var(--accent)" : "var(--text-dim)", flexShrink: 0 }} aria-hidden="true">
+-            <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z" />
+-          </svg>
+-          {!mobile && <span>{translate("tools.label")}</span>}
+-        </button>
++        {!isOptchatSubagent && (
++          <>
++            <button
++              ref={systemBtnRef}
++              type="button"
++              onClick={() => handleSystemInfoToggle("system", mobile)}
++              disabled={mobile && !showChat}
++              title={translate("system.prompt")}
++              aria-label={translate("system.prompt")}
++              aria-pressed={activeTopPanel === "system"}
++              style={{
++                display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
++                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
++                height: "100%", padding: mobile ? 0 : "0 12px",
++                background: activeTopPanel === "system" ? "var(--bg-selected)" : "none",
++                border: "none",
++                borderTop: activeTopPanel === "system" ? "2px solid var(--accent)" : "2px solid transparent",
++                borderRight: "1px solid var(--border)",
++                cursor: mobile && !showChat ? "not-allowed" : "pointer",
++                color: activeTopPanel === "system" ? "var(--text)" : "var(--text-muted)",
++                opacity: mobile && !showChat ? 0.45 : 1,
++                fontSize: 11, whiteSpace: "nowrap", transition: "color 0.1s, background 0.1s",
++              }}
++              onMouseEnter={(event) => {
++                if (mobile && !showChat) return;
++                event.currentTarget.style.color = "var(--text)";
++              }}
++              onMouseLeave={(event) => {
++                event.currentTarget.style.color = activeTopPanel === "system" ? "var(--text)" : "var(--text-muted)";
++              }}
++              data-mobile-toolbar-action={mobile ? "system" : undefined}
++            >
++              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: systemPrompt ? "var(--accent)" : "var(--text-dim)", flexShrink: 0 }} aria-hidden="true">
++                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
++                <polyline points="14 2 14 8 20 8" />
++                <line x1="8" y1="13" x2="16" y2="13" />
++                <line x1="8" y1="17" x2="13" y2="17" />
++              </svg>
++              {!mobile && <span>{translate("system.label")}</span>}
++            </button>
++            <button
++              type="button"
++              onClick={() => handleSystemInfoToggle("tools", mobile)}
++              disabled={mobile && !showChat}
++              title={translate("tools.title")}
++              aria-label={translate("tools.title")}
++              aria-pressed={activeTopPanel === "tools"}
++              style={{
++                display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
++                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
++                height: "100%", padding: mobile ? 0 : "0 12px",
++                background: activeTopPanel === "tools" ? "var(--bg-selected)" : "none",
++                border: "none",
++                borderTop: activeTopPanel === "tools" ? "2px solid var(--accent)" : "2px solid transparent",
++                borderRight: "1px solid var(--border)",
++                cursor: mobile && !showChat ? "not-allowed" : "pointer",
++                color: activeTopPanel === "tools" ? "var(--text)" : "var(--text-muted)",
++                opacity: mobile && !showChat ? 0.45 : 1,
++                fontSize: 11, whiteSpace: "nowrap", transition: "color 0.1s, background 0.1s",
++              }}
++              onMouseEnter={(event) => {
++                if (mobile && !showChat) return;
++                event.currentTarget.style.color = "var(--text)";
++              }}
++              onMouseLeave={(event) => {
++                event.currentTarget.style.color = activeTopPanel === "tools" ? "var(--text)" : "var(--text-muted)";
++              }}
++              data-mobile-toolbar-action={mobile ? "tools" : undefined}
++            >
++              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: systemTools?.some((tool) => tool.active) ? "var(--accent)" : "var(--text-dim)", flexShrink: 0 }} aria-hidden="true">
++                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z" />
++              </svg>
++              {!mobile && <span>{translate("tools.label")}</span>}
++            </button>
++          </>
++        )}
+       </div>
+     );
+   };
+@@ -2318,14 +2249,14 @@ export function AppShell() {
+                   onToggleSubagentTab={handleToggleSubagentTab}
+                 />
+               )}
+-              {activeTopPanel === "system" && (
++              {!isOptchatSubagent && activeTopPanel === "system" && (
+                 <SystemPromptPanel
+                   loading={systemInfoLoading}
+                   prompt={systemPrompt}
+                   translate={translate}
+                 />
+               )}
+-              {activeTopPanel === "tools" && (
++              {!isOptchatSubagent && activeTopPanel === "tools" && (
+                 <ToolDefinitionsPanel
+                   loading={systemInfoLoading}
+                   tools={systemTools}
+@@ -2361,19 +2292,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -1435,6 +1623,27 @@ index f96a924..b226805 100644
  
    const mainContent = (
      <>
+diff --git a/components/SettingsPanel.tsx b/components/SettingsPanel.tsx
+index c5f4676..3db59c8 100644
+--- a/components/SettingsPanel.tsx
++++ b/components/SettingsPanel.tsx
+@@ -515,7 +515,7 @@ export function SettingsPanel({
+   onProjectTrustChanged,
+ }: Props) {
+   const { t } = useI18n();
+-  const [section, setSection] = useState<SettingsSection>(initialSection);
++  const [section, setSection] = useState<SettingsSection>(initialSection === "agents" ? "general" : initialSection);
+   const [mountedSections, setMountedSections] = useState<ReadonlySet<SettingsSection>>(
+     () => new Set([section]),
+   );
+@@ -524,7 +524,6 @@ export function SettingsPanel({
+     { id: "general", label: t("settings.general") },
+     { id: "models", label: t("common.models") },
+     { id: "skills", label: t("common.skills") },
+-    { id: "agents", label: t("common.agents") },
+     { id: "plugins", label: t("common.plugins") },
+     { id: "mcp", label: t("settings.mcp") },
+   ] as const).map((item) => ({ ...item, requiresProject: settingsSectionRequiresProject(item.id) }));
 diff --git a/components/SidebarIcons.tsx b/components/SidebarIcons.tsx
 index 0666b96..ae92e31 100644
 --- a/components/SidebarIcons.tsx
@@ -1547,10 +1756,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..fbc957f
+index 0000000..c094e50
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1383 @@
+@@ -0,0 +1,1394 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -2363,6 +2572,9 @@ index 0000000..fbc957f
 +          this.lastStreamingText = "";
 +          this.seenToolIds.clear();
 +          this._isStreaming = false;
++          this.emitAgentEvent({ type: "agent_end" });
++          this.emitAgentEvent({ type: "turn_end" });
++          this.emitAgentEvent({ type: "agent_settled" });
 +        } else if (msg.role === "toolResult") {
 +          this.seenToolIds.delete(msg.toolCallId);
 +          this.emitAgentEvent({
@@ -2376,7 +2588,15 @@ index 0000000..fbc957f
 +        }
 +      } else if (event.name === "status" && event.live) {
 +        const live = event.live;
-+        this._isStreaming = live.state === "running" || !!live.streaming;
++        const wasStreaming = this._isStreaming;
++        this._isStreaming = (live.state === "running" && (Boolean(live.streaming) || (live.tools && live.tools.length > 0))) || Boolean(live.streaming);
++        if (wasStreaming && !this._isStreaming && live.state === "waiting") {
++          this.lastStreamingText = "";
++          this.seenToolIds.clear();
++          this.emitAgentEvent({ type: "agent_end" });
++          this.emitAgentEvent({ type: "turn_end" });
++          this.emitAgentEvent({ type: "agent_settled" });
++        }
 +        for (const tool of live.tools) {
 +          if (!this.seenToolIds.has(tool.id)) {
 +            this.seenToolIds.add(tool.id);
@@ -2482,11 +2702,11 @@ index 0000000..fbc957f
 +      }
 +      case "get_state": {
 +        const runInfo = findOptchatRunInfo(this.subagentId);
-+        const diskRunning = runInfo ? runInfo.state === "running" || runInfo.state === "waiting" : false;
++        const diskRunning = runInfo ? runInfo.state === "running" : false;
 +        const isRunning = this.isAlive() && (this._isStreaming || diskRunning);
 +        return {
 +          isRunning,
-+          isStreaming: isRunning,
++          isStreaming: Boolean(this._isStreaming),
 +          isPromptRunning: isRunning,
 +          model: { id: "gemini-3.8-flash-high", provider: "cliproxyapi" },
 +          thinkingLevel: "high",
@@ -2936,10 +3156,10 @@ index 0000000..fbc957f
 +
 diff --git a/lib/optchat-shared.ts b/lib/optchat-shared.ts
 new file mode 100644
-index 0000000..c09d2e7
+index 0000000..936941c
 --- /dev/null
 +++ b/lib/optchat-shared.ts
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,27 @@
 +/**
 + * Shared OptChat helpers safe for both client and server components.
 + */
@@ -2952,6 +3172,19 @@ index 0000000..c09d2e7
 +  const name = session.name ?? "";
 +  if (id.startsWith("optchat_main_")) return true;
 +  if (/^OptChat\s*\([^)]+\)$/.test(name.trim())) return true;
++  return false;
++}
++
++export function isOptchatSubagentSession(
++  session: { id?: string; name?: string; path?: string } | null | undefined,
++): boolean {
++  if (!session) return false;
++  const id = session.id ?? "";
++  const name = session.name ?? "";
++  const path = session.path ?? "";
++  if (name.startsWith("[Subagent]")) return true;
++  if (id.startsWith("subagent_")) return true;
++  if (path.includes("/runs/")) return true;
 +  return false;
 +}
 diff --git a/lib/panel-layout.ts b/lib/panel-layout.ts
@@ -2968,10 +3201,18 @@ index 4695506..bcf6b4b 100644
  
  export const RIGHT_PANEL_FALLBACK_WIDTH = 560;
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
-index 5119d66..4daa984 100644
+index 5119d66..bd3744a 100644
 --- a/lib/rpc-manager.ts
 +++ b/lib/rpc-manager.ts
-@@ -222,6 +222,7 @@ export interface RpcSessionStartOptions {
+@@ -45,6 +45,7 @@ import {
+ } from "./subagents";
+ import { createSubagentController } from "./subagent-runtime";
+ import { isBuiltInSubagentsEnabled } from "./subagent-settings";
++import { isOptchatEnabled } from "./optchat-bridge";
+ import { resolveShellTools } from "./powershell-settings";
+ import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
+ import { createExactSystemPromptExtension } from "./exact-system-prompt";
+@@ -222,6 +223,7 @@ export interface RpcSessionStartOptions {
    initialModel?: { provider: string; modelId: string };
    allowInitialModelFallback?: boolean;
    thinkingLevel?: ThinkingLevel;
@@ -2979,7 +3220,16 @@ index 5119d66..4daa984 100644
  }
  
  const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
-@@ -2468,6 +2469,9 @@ export async function startRpcSession(
+@@ -2133,7 +2135,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
+     (await startRpcSession(sessionId, sessionFile, undefined)).session,
+   resolveSessionPath,
+   invalidateSessionList: invalidateSessionListCache,
+-  isBuiltInSubagentsEnabled,
++  isBuiltInSubagentsEnabled: () => (isOptchatEnabled() ? false : isBuiltInSubagentsEnabled()),
+ });
+ 
+ export function getSubagentRun(sessionId: string) {
+@@ -2468,6 +2470,9 @@ export async function startRpcSession(
    } else {
      if (!cwd) throw new Error("cwd is required for a new session");
      sessionManager = SessionManager.create(cwd, undefined);
@@ -2989,6 +3239,15 @@ index 5119d66..4daa984 100644
    }
    const sessionCwd = sessionManager.getCwd();
    const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
+@@ -2594,7 +2599,7 @@ export async function startRpcSession(
+               createSubagentExtension(
+                 SUBAGENT_CONTROLLER.extensionRuntime,
+                 () => listSubagentProfiles(sessionCwd),
+-                isBuiltInSubagentsEnabled,
++                () => (isOptchatEnabled() ? false : isBuiltInSubagentsEnabled()),
+               ),
+             ],
+             extensionsOverride: (base) => preferUserBashExtension(preferPiWebSubagentExtension(base)),
 diff --git a/lib/session-delete.ts b/lib/session-delete.ts
 index e7736d7..470fb80 100644
 --- a/lib/session-delete.ts
