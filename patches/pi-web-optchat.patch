@@ -412,23 +412,28 @@ index 6ec5ca7..d6c8014 100644
      const { missing } = await deleteSessions([id]);
      if (missing.length > 0) {
 diff --git a/app/api/sessions/[id]/state/route.ts b/app/api/sessions/[id]/state/route.ts
-index d279240..e67b8bb 100644
+index d279240..9adbd59 100644
 --- a/app/api/sessions/[id]/state/route.ts
 +++ b/app/api/sessions/[id]/state/route.ts
 @@ -1,6 +1,8 @@
  import { NextResponse } from "next/server";
  import { getRpcSession } from "@/lib/rpc-manager";
  import { resolveSessionPath } from "@/lib/session-reader";
-+import { isOptchatEnabled, ensureMainOptchatSession, getAgentDir } from "@/lib/optchat-bridge";
++import { isOptchatEnabled, ensureMainOptchatSession, getAgentDir, handleOptchatAgentGet } from "@/lib/optchat-bridge";
 +import { join } from "node:path";
  
  export async function GET(
    _req: Request,
-@@ -8,13 +10,23 @@ export async function GET(
+@@ -8,13 +10,28 @@ export async function GET(
  ) {
    const { id } = await params;
    try {
 -    const rpc = getRpcSession(id);
++    if (isOptchatEnabled()) {
++      const optchatState = await handleOptchatAgentGet(id);
++      if (optchatState) return optchatState;
++    }
++
 +    let targetId = id;
 +    let knownPath: string | null = null;
 +    if (isOptchatEnabled() && id.startsWith("optchat_main_")) {
@@ -1475,10 +1480,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..e8823b7
+index 0000000..fbc957f
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1297 @@
+@@ -0,0 +1,1383 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -1766,6 +1771,62 @@ index 0000000..e8823b7
 +}
 +
 +/**
++ * Finds run info in ~/.optchat/profiles/[profile]/runs/<id>.optchat.json
++ */
++export function findOptchatRunInfo(sessionId: string): OptchatRunInfo | null {
++  const resolvedId = provisionalMap.get(sessionId)?.realId ?? sessionId;
++  const profiles = listOptchatProfiles();
++  for (const p of profiles) {
++    const runsDir = getRunsDir(p);
++    if (!existsSync(runsDir)) continue;
++
++    const directPath = join(runsDir, `${resolvedId}.optchat.json`);
++    if (existsSync(directPath)) {
++      try {
++        return JSON.parse(readFileSync(directPath, "utf8")) as OptchatRunInfo;
++      } catch {
++        // ignore
++      }
++    }
++
++    try {
++      const files = readdirSync(runsDir);
++      for (const f of files) {
++        if (!f.endsWith(".optchat.json")) continue;
++        try {
++          const content = readFileSync(join(runsDir, f), "utf8");
++          const run = JSON.parse(content) as OptchatRunInfo;
++          if (run.id === resolvedId) return run;
++          if (run.sessionFile && (run.sessionFile.includes(resolvedId) || readHeaderId(run.sessionFile) === resolvedId)) {
++            return run;
++          }
++        } catch {
++          // ignore
++        }
++      }
++    } catch {
++      // ignore
++    }
++  }
++  return null;
++}
++
++export const subagentIdAliases = new Map<string, string>();
++
++export function resolveOptchatRunId(sessionId: string): string | null {
++  const prov = provisionalMap.get(sessionId)?.realId;
++  if (prov) return prov;
++  if (subagentIdAliases.has(sessionId)) return subagentIdAliases.get(sessionId)!;
++  const info = findOptchatRunInfo(sessionId);
++  if (info) {
++    subagentIdAliases.set(sessionId, info.id);
++    subagentIdAliases.set(info.id, sessionId);
++    return info.id;
++  }
++  return null;
++}
++
++/**
 + * Finds a subagent's *.jsonl file path in ~/.optchat/profiles/[profile]/runs/
 + * given either its OptChat run ID (e.g. "a27f4702") or its Pi session ID (UUID).
 + */
@@ -1863,6 +1924,13 @@ index 0000000..e8823b7
 +        if (!sessionPath || !existsSync(sessionPath)) continue;
 +
 +        const headerId = readHeaderId(sessionPath) ?? run.id;
++        subagentIdAliases.set(headerId, run.id);
++        subagentIdAliases.set(run.id, headerId);
++        const live = subagentRegistry.get(run.id) ?? subagentRegistry.get(headerId);
++        if (live) {
++          subagentRegistry.set(run.id, live);
++          subagentRegistry.set(headerId, live);
++        }
 +        result.push({
 +          run,
 +          sessionId: headerId,
@@ -2167,7 +2235,10 @@ index 0000000..e8823b7
 +// ============================================================================
 +
 +export class OptchatSubagentSession implements AgentEventStreamSession {
-+  readonly isStreaming = false;
++  private _isStreaming = false;
++  get isStreaming(): boolean {
++    return this._isStreaming;
++  }
 +  readonly streamingMessage: unknown = undefined;
 +  private listeners = new Set<(event: AgentEventLike) => void>();
 +  private client: OptchatSocketClient | null = null;
@@ -2224,6 +2295,7 @@ index 0000000..e8823b7
 +          this.emitAgentEvent({ type: "message_end", message: msg });
 +          this.lastStreamingText = "";
 +          this.seenToolIds.clear();
++          this._isStreaming = false;
 +        } else if (msg.role === "toolResult") {
 +          this.seenToolIds.delete(msg.toolCallId);
 +          this.emitAgentEvent({
@@ -2237,6 +2309,7 @@ index 0000000..e8823b7
 +        }
 +      } else if (event.name === "status" && event.live) {
 +        const live = event.live;
++        this._isStreaming = live.state === "running" || !!live.streaming;
 +        for (const tool of live.tools) {
 +          if (!this.seenToolIds.has(tool.id)) {
 +            this.seenToolIds.add(tool.id);
@@ -2282,6 +2355,7 @@ index 0000000..e8823b7
 +        }
 +      } else if (event.name === "finished") {
 +        this.alive = false;
++        this._isStreaming = false;
 +        this.seenToolIds.clear();
 +        this.lastStreamingText = "";
 +        this.emitAgentEvent({ type: "agent_end" });
@@ -2292,6 +2366,7 @@ index 0000000..e8823b7
 +
 +    client.on("close", () => {
 +      this.alive = false;
++      this._isStreaming = false;
 +      this.seenToolIds.clear();
 +      this.lastStreamingText = "";
 +      this.emitAgentEvent({ type: "session_shutdown" });
@@ -2303,13 +2378,14 @@ index 0000000..e8823b7
 +    if (this.subagentId.startsWith("subagent_")) {
 +      return;
 +    }
-+    this.profileName = findOptchatSubagentProfile(this.subagentId) ?? this.profileName;
++    const canonicalRunId = resolveOptchatRunId(this.subagentId) ?? this.subagentId;
++    this.profileName = findOptchatSubagentProfile(canonicalRunId) ?? this.profileName;
 +    const client = new OptchatSocketClient(this.profileName);
 +    await client.connect();
 +    this.adoptClient(client);
 +
-+    await client.request("attach", this.subagentId).catch((err) => {
-+      console.warn(`Could not attach to subagent ${this.subagentId}:`, err.message);
++    await client.request("attach", canonicalRunId).catch((err) => {
++      console.warn(`Could not attach to subagent ${canonicalRunId}:`, err.message);
 +    });
 +  }
 +
@@ -2323,20 +2399,28 @@ index 0000000..e8823b7
 +      case "prompt": {
 +        const text = typeof command.message === "string" ? command.message : "";
 +        if (!text.trim()) throw new Error("Prompt message cannot be empty");
++        this._isStreaming = true;
 +        this.emitAgentEvent({ type: "agent_start" });
 +        return await this.client.request("say", text);
 +      }
 +      case "abort": {
++        this._isStreaming = false;
 +        return await this.client.request("interrupt");
 +      }
 +      case "complete": {
 +        const res = await this.client.request("complete");
 +        this.alive = false;
++        this._isStreaming = false;
 +        return res;
 +      }
 +      case "get_state": {
++        const runInfo = findOptchatRunInfo(this.subagentId);
++        const diskRunning = runInfo ? runInfo.state === "running" || runInfo.state === "waiting" : false;
++        const isRunning = this.isAlive() && (this._isStreaming || diskRunning);
 +        return {
-+          isRunning: this.isStreaming,
++          isRunning,
++          isStreaming: isRunning,
++          isPromptRunning: isRunning,
 +          model: { id: "gemini-3.8-flash-high", provider: "cliproxyapi" },
 +          thinkingLevel: "high",
 +        };
@@ -2473,11 +2557,13 @@ index 0000000..e8823b7
 +}
 +
 +export function getSubagentSession(subagentId: string, cwd = homedir()): OptchatSubagentSession {
-+  let session = subagentRegistry.get(subagentId);
++  const canonicalRunId = resolveOptchatRunId(subagentId) ?? subagentId;
++  let session = subagentRegistry.get(canonicalRunId) ?? subagentRegistry.get(subagentId);
 +  if (!session || !session.isAlive()) {
-+    session = new OptchatSubagentSession(subagentId, cwd);
-+    subagentRegistry.set(subagentId, session);
++    session = new OptchatSubagentSession(canonicalRunId, cwd);
 +  }
++  subagentRegistry.set(canonicalRunId, session);
++  subagentRegistry.set(subagentId, session);
 +  return session;
 +}
 +
@@ -2535,6 +2621,10 @@ index 0000000..e8823b7
 +  session.adoptClient(client);
 +
 +  subagentRegistry.set(childId, session);
++  const canonicalRunId = resolveOptchatRunId(childId);
++  if (canonicalRunId) {
++    subagentRegistry.set(canonicalRunId, session);
++  }
 +
 +  return { subagentId: childId, session };
 +}
@@ -2640,8 +2730,9 @@ index 0000000..e8823b7
 +  if (!isSubagent) return null;
 +
 +  const subagentSession = getSubagentSession(id);
-+  const state = await subagentSession.send({ type: "get_state" });
-+  return NextResponse.json({ running: subagentSession.isAlive(), state });
++  const state = (await subagentSession.send({ type: "get_state" })) as { isRunning?: boolean } | null;
++  const isRunning = Boolean(subagentSession.isAlive() && state?.isRunning);
++  return NextResponse.json({ running: isRunning, state });
 +}
 +
 +/**
