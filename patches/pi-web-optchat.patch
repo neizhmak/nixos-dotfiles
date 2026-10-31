@@ -3374,10 +3374,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..019493f
+index 0000000..54c3357
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1694 @@
+@@ -0,0 +1,1730 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -4773,6 +4773,23 @@ index 0000000..019493f
 +          }
 +        } catch {}
 +      }
++
++      const { getRpcSession } = await import("./rpc-manager");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      const existing = getRpcSession(main.sessionId) || getRpcSession(id);
++      if (existing?.isAlive()) {
++        const liveState = (await existing.send(body)) as any;
++        return NextResponse.json({
++          running: Boolean(existing.isRunning()),
++          state: {
++            ...liveState,
++            model: liveState?.model ?? model,
++            thinkingLevel: liveState?.thinkingLevel ?? thinkingLevel,
++          },
++        });
++      }
++
 +      return NextResponse.json({
 +        running: false,
 +        state: {
@@ -4851,16 +4868,18 @@ index 0000000..019493f
 +      });
 +    }
 +    if (body?.type === "prompt") {
-+      const { startRpcSession } = await import("./rpc-manager");
-+      const tempKey = `__new__${randomUUID()}`;
-+      const { session, realSessionId } = await startRpcSession(tempKey, "", provCwd, {
-+        profile: profileName,
-+      });
++      const { startRpcSession, getRpcSession } = await import("./rpc-manager");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      const existing = getRpcSession(main.sessionId) || getRpcSession(id);
++      const session = existing?.isAlive()
++        ? existing
++        : (await startRpcSession(main.sessionId, main.sessionPath, provCwd, { profile: profileName })).session;
 +      const result = await session.send(body);
 +      invalidateSessionListCache();
 +      return NextResponse.json({
 +        success: true,
-+        sessionId: realSessionId,
++        sessionId: main.sessionId,
 +        data: result,
 +      });
 +    }
@@ -4915,6 +4934,23 @@ index 0000000..019493f
 +        }
 +      } catch {}
 +    }
++
++    const { getRpcSession } = await import("./rpc-manager");
++    const sessionsDir = join(getAgentDir(), "sessions");
++    const main = ensureMainOptchatSession(sessionsDir, profileName);
++    const existing = getRpcSession(main.sessionId) || getRpcSession(id);
++    if (existing?.isAlive()) {
++      const liveState = (await existing.send({ type: "get_state" })) as any;
++      return NextResponse.json({
++        running: Boolean(existing.isRunning()),
++        state: {
++          ...liveState,
++          model: liveState?.model ?? model,
++          thinkingLevel: liveState?.thinkingLevel ?? thinkingLevel,
++        },
++      });
++    }
++
 +    return NextResponse.json({
 +      running: false,
 +      state: {
@@ -5933,6 +5969,170 @@ index 0000000..cf18378
 +  } finally {
 +    process.env.OPTCHAT_HOME = origOptchatHome;
 +    rmSync(dir, { recursive: true, force: true });
++  }
++});
+diff --git a/lib/optchat-main-prompt-persistence.test.mjs b/lib/optchat-main-prompt-persistence.test.mjs
+new file mode 100644
+index 0000000..92172d5
+--- /dev/null
++++ b/lib/optchat-main-prompt-persistence.test.mjs
+@@ -0,0 +1,158 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++  alias: {
++    "@earendil-works/pi-coding-agent": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-coding-agent/dist/index.js",
++    "@earendil-works/pi-ai": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-ai/dist/index.js",
++    "@earendil-works/pi-agent-core": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-agent-core/dist/index.js",
++  },
++});
++
++const { handleOptchatAgentPost, handleOptchatAgentGet, ensureMainOptchatSession } = await jiti.import("./optchat-bridge.ts");
++const { startRpcSession, getRpcSession } = await jiti.import("./rpc-manager.ts");
++const { createProfile, loadConfig, profilePath, saveConfig } = await jiti.import("/home/nixos/workspaces/pi-optchat/src/profiles.ts");
++
++test("main chat prompt persistence and running state across restarts", async () => {
++  const testRoot = mkdtempSync(join(tmpdir(), "optchat-main-prompt-test-"));
++  const origOptchatHome = process.env.OPTCHAT_HOME;
++  const origPiDir = process.env.PI_CODING_AGENT_DIR;
++  process.env.OPTCHAT_HOME = join(testRoot, "optchat");
++  process.env.PI_CODING_AGENT_DIR = join(testRoot, "pi");
++
++  mkdirSync(process.env.OPTCHAT_HOME, { recursive: true });
++  mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
++
++  createProfile("default");
++  const config = loadConfig(profilePath("default"));
++  saveConfig(profilePath("default"), {
++    ...config,
++    main: { provider: "faux", model: "faux-model", thinking: "off" },
++    compactor: { provider: "faux", model: "faux-model", thinking: "off" },
++  });
++
++  const faux = fauxProvider({
++    models: [
++      {
++        id: "faux-model",
++        name: "Faux Model",
++        reasoning: false,
++        input: ["text"],
++        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++        contextWindow: 100000,
++        maxTokens: 1000,
++      },
++    ],
++  });
++
++  faux.setResponses([
++    fauxAssistantMessage([{ type: "text", text: "Response 1" }]),
++    fauxAssistantMessage([{ type: "text", text: "Response 2" }]),
++  ]);
++
++  globalThis.__testFaux = faux;
++  mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions"), { recursive: true });
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions", "faux.ts"), `
++export default function (pi) {
++  if (globalThis.__testFaux) {
++    pi.registerProvider("faux", globalThis.__testFaux.provider);
++  }
++}
++`);
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({
++    providers: {
++      faux: {
++        name: "Faux",
++        api: faux.api,
++        baseUrl: "http://127.0.0.1:9",
++        apiKey: "fake-key",
++        models: [
++          {
++            id: "faux-model",
++            name: "Faux Model",
++            reasoning: false,
++            input: ["text"],
++            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++            contextWindow: 100000,
++            maxTokens: 1000,
++          },
++        ],
++      },
++    },
++  }));
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "settings.json"), JSON.stringify({
++    defaultProvider: "faux",
++    defaultModel: "faux-model",
++    enabledModels: ["faux/*"],
++  }));
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "auth.json"), JSON.stringify({
++    faux: { type: "api_key", key: "fake-key" },
++  }));
++
++  try {
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, "sessions");
++    const main = ensureMainOptchatSession(sessionsDir, "default");
++
++    // TEST 1: Fresh start (simulating user sending first prompt to optchat_main_default)
++    const res1 = await handleOptchatAgentPost("optchat_main_default", {
++      type: "prompt",
++      message: "First prompt",
++      cwd: testRoot,
++    });
++    const res1Json = await res1.json();
++    assert.equal(res1Json.success, true);
++    assert.equal(res1Json.sessionId, main.sessionId, "Prompt to optchat_main_default must map to main.sessionId");
++
++    const session1 = getRpcSession(main.sessionId);
++    assert.ok(session1, "RPC session must be registered for main.sessionId");
++    assert.equal(session1.isAlive(), true);
++
++    // Verify state while running
++    const stateRes1 = await handleOptchatAgentGet("optchat_main_default");
++    const state1 = await stateRes1.json();
++    assert.equal(state1.running, true, "Agent must report running: true while executing prompt");
++
++    // Wait for prompt to complete
++    for (let i = 0; i < 30; i++) {
++      if (!session1.isRunning()) break;
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    assert.equal(session1.isRunning(), false, "Prompt 1 should settle");
++
++    // TEST 2: Continuation in the same session by UUID
++    const res2 = await handleOptchatAgentPost(main.sessionId, {
++      type: "prompt",
++      message: "Second prompt",
++      cwd: testRoot,
++    });
++    const res2Json = await res2.json();
++    assert.equal(res2Json.success, true);
++    assert.equal(res2Json.sessionId, main.sessionId, "Prompt to UUID must stay on main.sessionId");
++
++    // Wait for prompt 2 to complete
++    for (let i = 0; i < 30; i++) {
++      if (!session1.isRunning()) break;
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    assert.equal(session1.isRunning(), false, "Prompt 2 should settle");
++
++    // Verify session retained both turns
++    const msgs = session1.inner.messages;
++    const userPrompts = msgs.filter((m) => m.role === "user").map((m) => typeof m.content === "string" ? m.content : m.content[0]?.text);
++    assert.deepEqual(userPrompts, ["First prompt", "Second prompt"]);
++
++    await session1.shutdown();
++  } finally {
++    delete globalThis.__testFaux;
++    process.env.OPTCHAT_HOME = origOptchatHome;
++    process.env.PI_CODING_AGENT_DIR = origPiDir;
++    rmSync(testRoot, { recursive: true, force: true });
 +  }
 +});
 diff --git a/lib/optchat-shared.ts b/lib/optchat-shared.ts
