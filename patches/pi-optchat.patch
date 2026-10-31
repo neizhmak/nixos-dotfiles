@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..282ccae 100644
+index d80e546..1b9f52d 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -13,7 +13,7 @@ import type { ModelChoice } from './compactor.ts';
@@ -43,7 +43,25 @@ index d80e546..282ccae 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
        this.completions.add(work);
-@@ -396,14 +400,82 @@ export class Children {
+@@ -291,8 +295,16 @@ export class Children {
+         const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
+         const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking,
+           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
++        let parentSession = this.options.parentSession ?? '';
++        if (parent) {
++          if (parent.info.connected) {
++            parentSession = parent.session.sessionManager.getSessionId();
++          } else if (parent.info.parentSession) {
++            parentSession = parent.info.parentSession;
++          }
++        }
+         const info: RunInfo = { id, task: task.task, cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
+-          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
++          parentSession, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
+         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
+         launched.push(live); this.save(info); this.running.set(id, live);
+         this.launching--; reserved--;
+@@ -396,14 +408,82 @@ export class Children {
      try { session.dispose(); } catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
    }
    private directChildren(id: string) { return [...this.running.values()].filter(c => c.info.parentId === id); }
@@ -129,7 +147,7 @@ index d80e546..282ccae 100644
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -434,23 +506,56 @@ export class Children {
+@@ -434,23 +514,56 @@ export class Children {
            continue;
          }
          const paused = info.state === 'paused';
@@ -190,7 +208,7 @@ index d80e546..282ccae 100644
            continue;
          }
          const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-@@ -466,8 +571,14 @@ export class Children {
+@@ -466,8 +579,14 @@ export class Children {
        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
          : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
      } catch (error) {
@@ -207,7 +225,7 @@ index d80e546..282ccae 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -476,13 +587,13 @@ export class Children {
+@@ -476,13 +595,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -224,7 +242,7 @@ index d80e546..282ccae 100644
            if (unread.length) info.handoff.unread = unread;
            transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
            this.save(info);
-@@ -494,10 +605,13 @@ export class Children {
+@@ -494,10 +613,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -241,7 +259,7 @@ index d80e546..282ccae 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -538,26 +652,26 @@ export class Children {
+@@ -538,26 +660,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
@@ -274,7 +292,7 @@ index d80e546..282ccae 100644
    }
    /**
     * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
-@@ -574,7 +688,8 @@ export class Children {
+@@ -574,7 +696,8 @@ export class Children {
      live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
      const texts = new Set(guidance.map(sentText));
      // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
@@ -284,7 +302,7 @@ index d80e546..282ccae 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -591,10 +706,17 @@ export class Children {
+@@ -591,10 +714,17 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -306,7 +324,7 @@ index d80e546..282ccae 100644
      }
      live.info.guidance.splice(live.info.guidance.indexOf(guidance), 1); this.save(live.info);
      return guidance.text;
-@@ -606,21 +728,28 @@ export class Children {
+@@ -606,21 +736,28 @@ export class Children {
      live.steering = sent.catch(() => undefined);
      return sent;
    }
@@ -344,7 +362,7 @@ index d80e546..282ccae 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -637,24 +766,24 @@ export class Children {
+@@ -637,24 +774,24 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -361,9 +379,10 @@ index d80e546..282ccae 100644
 +      const { ended: _ended, cutOff: _cutOff, handoff: _handoff, report: _report, ...rest } = run;
        const cut = [...this.history.records.values()].filter(r => r.parentId === id && r.cutOff).map(r => r.id);
 -      const prompt = cutOffChildren(text, cut);
-+      const prompt = text ? cutOffChildren(text, cut) : '';
-       const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession,
+-      const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession,
 -        guidance: [...run.guidance, { text: prompt, date: Date.now(), state: 'queued', from: 'manager' }] };
++      const prompt = text ? cutOffChildren(text, cut) : '';
++      const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: run.parentSession || (this.options.parentSession ?? ''),
 +        guidance: text ? [...run.guidance, { text: prompt, date: Date.now(), state: 'queued', from: isUser ? 'user' : 'manager', ...(images?.length ? { images } : {}) }] : run.guidance };
        try { this.save(info); } catch (error) { this.history.records.set(id, run); await this.shutdown(session); this.dispose(session); throw error; }
        const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
@@ -375,10 +394,54 @@ index d80e546..282ccae 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -662,35 +791,86 @@ export class Children {
+@@ -662,35 +799,131 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
++  private getRunSessionId(run: RunInfo): string | undefined {
++    if (run.sessionFile) {
++      const match = run.sessionFile.match(/_([0-9a-fA-F-]+)\.jsonl$/);
++      if (match) return match[1];
++      try {
++        const sm = savedSession(run);
++        if (sm) return sm.getSessionId();
++      } catch {
++        // ignore
++      }
++    }
++    return undefined;
++  }
++  private getRootOwner(run: RunInfo): { ownerRunId?: string; ownerSessionId?: string } {
++    if (run.connected) {
++      const sessId = this.getRunSessionId(run);
++      return { ownerRunId: run.id, ownerSessionId: sessId ?? run.id };
++    }
++    let curr: RunInfo | undefined = run;
++    while (curr?.parentId) {
++      const parent: RunInfo | undefined = this.history.records.get(curr.parentId) ?? this.running.get(curr.parentId)?.info;
++      if (!parent) break;
++      if (parent.connected) {
++        const sessId = this.getRunSessionId(parent);
++        return { ownerRunId: parent.id, ownerSessionId: sessId ?? parent.id };
++      }
++      curr = parent;
++    }
++    return { ownerSessionId: run.parentSession || this.options.parentSession };
++  }
++  private belongsToSession(run: RunInfo, target?: string): boolean {
++    if (!target) return true;
++    const { ownerRunId, ownerSessionId } = this.getRootOwner(run);
++    if (target === 'main') {
++      return !ownerRunId && (!ownerSessionId || ownerSessionId === this.options.parentSession);
++    }
++    if (ownerRunId && target === ownerRunId) return true;
++    if (ownerSessionId && target === ownerSessionId) return true;
++    if (ownerRunId) {
++      const ownerRun = this.history.records.get(ownerRunId) ?? this.running.get(ownerRunId)?.info;
++      if (ownerRun?.sessionFile && ownerRun.sessionFile.includes(target)) return true;
++    }
++    return false;
++  }
 +  async continue(id: string) {
 +    if (id === 'main' || (this.options.parentSession && id === this.options.parentSession)) {
 +      await this.resumeCutOff(this.options.parentSession, true);
@@ -391,9 +454,10 @@ index d80e546..282ccae 100644
 +      transition(live.info, 'running');
 +      this.save(live.info);
 +      live.wake?.();
-+      return;
++    } else {
++      await this.resume(id, '', undefined, false);
 +    }
-+    await this.resume(id, '', undefined, false);
++    await this.resumeCutOff(id, true);
 +  }
    /**
 -   * Resumes the main agent's subagents that the last Pi close or crash cut off, then tells the main agent once.
@@ -409,7 +473,7 @@ index d80e546..282ccae 100644
 +    if (policy === 'manual' && !force) return [];
 +
 +    const cut = [...this.history.records.values()]
-+      .filter(run => run.cutOff && !run.connected && (!parentSession || run.parentSession === parentSession))
++      .filter(run => run.cutOff && !run.connected && this.belongsToSession(run, parentSession))
 +      .sort((a, b) => a.depth - b.depth || a.started - b.started)
 +      .map(run => run.id);
 +    const resumed: string[] = [], lines: string[] = [];
@@ -439,10 +503,10 @@ index d80e546..282ccae 100644
 +      }
 +      try {
 +        if (policy === 'silent' || force) {
-+          await this.track(this.resume(id, '', undefined, false));
++          await this.track(this.resume(id, '', run.parentId, false));
 +          resumed.push(id);
 +        } else if (policy === 'prompt') {
-+          await this.track(this.resume(id, RESTARTED, undefined, false));
++          await this.track(this.resume(id, RESTARTED, run.parentId, false));
 +          resumed.push(id);
 +        }
 +      } catch (error) {
@@ -450,16 +514,12 @@ index d80e546..282ccae 100644
          if (!still) continue; // Resumed by someone else meanwhile.
 -        lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`); drop(still);
 +        lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`);
-       }
-     }
--    if (orphans.length) lines.push(`Also cut off, but not resumed because their parent agent is not running: ${orphans.join(', ')}.`);
--    if (!resumed.length && !lines.length) return;
--    await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
--      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
++      }
++    }
 +    // Also wake any live subagents belonging to parentSession that are currently paused
 +    if (force) {
 +      for (const [id, live] of this.running.entries()) {
-+        if (!live.info.connected && (!parentSession || live.info.parentSession === parentSession)) {
++        if (!live.info.connected && this.belongsToSession(live.info, parentSession)) {
 +          if (live.info.state === 'paused') {
 +            live.continuation = true;
 +            transition(live.info, 'running');
@@ -468,8 +528,12 @@ index d80e546..282ccae 100644
 +            if (!resumed.includes(id)) resumed.push(id);
 +          }
 +        }
-+      }
-+    }
+       }
+     }
+-    if (orphans.length) lines.push(`Also cut off, but not resumed because their parent agent is not running: ${orphans.join(', ')}.`);
+-    if (!resumed.length && !lines.length) return;
+-    await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
+-      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
 +    if (policy === 'prompt' && !force && (!resumed.length && !lines.length)) return resumed;
 +    if (policy === 'prompt' && !force) {
 +      await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
@@ -479,7 +543,7 @@ index d80e546..282ccae 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -698,11 +878,19 @@ export class Children {
+@@ -698,11 +931,19 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -500,7 +564,7 @@ index d80e546..282ccae 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -751,7 +939,11 @@ export class Children {
+@@ -751,7 +992,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -513,7 +577,7 @@ index d80e546..282ccae 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -805,8 +997,11 @@ export class Children {
+@@ -805,8 +1050,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -527,7 +591,7 @@ index d80e546..282ccae 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -845,8 +1040,12 @@ export class Children {
+@@ -845,8 +1093,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
