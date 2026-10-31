@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..324c3de 100644
+index d80e546..3c2a023 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -24,6 +24,7 @@ export interface LiveRun {
@@ -190,7 +190,7 @@ index d80e546..324c3de 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -476,8 +579,7 @@ export class Children {
+@@ -476,13 +579,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -200,7 +200,14 @@ index d80e546..324c3de 100644
            // Pi's queue must be empty before the handoff turn, or it would take a cancelled message as new input. Guidance in it is
            // already marked undelivered; the rest (a child's message) joins the reports the window never read.
            await live.requeueing;
-@@ -494,10 +596,13 @@ export class Children {
+           const guidance = new Set(info.guidance.map(sentText));
+-          const unread = [...live.pendingReports.splice(0), ...session.clearQueue().steering.filter(text => !guidance.has(text))];
++          const cleared = session.clearQueue();
++          const unread = [...live.pendingReports.splice(0), ...[...cleared.steering, ...cleared.followUp].filter(text => !guidance.has(text))];
+           if (unread.length) info.handoff.unread = unread;
+           transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
+           this.save(info);
+@@ -494,10 +597,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -217,12 +224,12 @@ index d80e546..324c3de 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -538,19 +643,19 @@ export class Children {
+@@ -538,26 +644,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
 -  async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string) {
-+  async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string, images?: any[]) {
++  async tell(id: string, message: string, source: 'manager' | 'user' = 'manager', caller?: string, images?: any[], behavior: 'steer' | 'followUp' = 'steer') {
      if (this.deleting.has(id)) throw new Error(`${id} is being deleted by the user.`);
      const live = this.running.get(id);
 -    if (!live && source === 'manager' && this.history.records.has(id)) return this.track(this.resume(id, message, caller));
@@ -232,16 +239,76 @@ index d80e546..324c3de 100644
      const text = live.info.connected && source === 'manager' ? `[Main agent guidance]\n${message.trim()}` : message.trim(); if (!message.trim()) throw new Error('Message is empty.');
      if (source === 'user') this.memory.append('user', `Direct guidance to subagent [${id}]: ${text}`);
 -    const guidance: Guidance = { text, date: Date.now(), state: 'queued', from: source };
-+    const guidance: Guidance = { text, date: Date.now(), state: 'queued', from: source, ...(images?.length ? { images } : {}) };
++    const guidance: Guidance = { text, date: Date.now(), state: 'queued', from: source, ...(images?.length ? { images } : {}), behavior };
      live.info.guidance.push(guidance); this.save(live.info);
      try {
        await live.requeueing; // Keeps the queue in the order messages were sent.
 -      if (live.info.state === 'running' && !live.interruption) {
+-        const sent = await this.steer(live, text);
 +      if (live.info.state === 'running' && !live.interruption && !images?.length) {
-         const sent = await this.steer(live, text);
++        const sent = behavior === 'followUp' ? await this.followUp(live, text) : await this.steer(live, text);
          if (sent !== undefined && sent !== text) guidance.sent = sent;
        } else { live.pendingGuidance.push(guidance); live.wake?.(); } // Waiting, paused or being interrupted: this message starts its next turn.
-@@ -614,13 +719,11 @@ export class Children {
+     }
+     catch (error) { guidance.state = 'undelivered'; this.save(live.info); throw error; }
+     if (guidance.state === 'undelivered') throw new Error(`${id} finished before it read the message. Tell it again to resume it.`);
+-    return 'Message queued for the next tool boundary.';
++    return behavior === 'followUp' ? 'Message queued for when the agent finishes.' : 'Message queued for the next tool boundary.';
+   }
+   /**
+    * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
+@@ -574,7 +680,8 @@ export class Children {
+     live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
+     const texts = new Set(guidance.map(sentText));
+     // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
+-    live.pendingReports.push(...live.session.clearQueue().steering.filter(text => !texts.has(text)));
++    const cleared = live.session.clearQueue();
++    live.pendingReports.push(...[...cleared.steering, ...cleared.followUp].filter(text => !texts.has(text)));
+     live.interruption = guidance;
+     live.wake?.();
+     await live.session.abort();
+@@ -591,10 +698,17 @@ export class Children {
+     if (pending >= 0) live.pendingGuidance.splice(pending, 1);
+     else {
+       const steering = live.session.getSteeringMessages();
+-      const at = steering.lastIndexOf(sentText(guidance));
+-      if (at < 0) return undefined; // Already on its way to the agent.
+-      // Pi cannot drop a single queued message: clear the queue and steer the rest back in order.
+-      void this.requeue(live, live.session.clearQueue().steering.filter((_, i) => i !== at));
++      const atSteering = steering.lastIndexOf(sentText(guidance));
++      if (atSteering >= 0) {
++        const cleared = live.session.clearQueue();
++        void this.requeue(live, cleared.steering.filter((_, i) => i !== atSteering), cleared.followUp);
++      } else {
++        const followUp = live.session.getFollowUpMessages();
++        const atFollowUp = followUp.lastIndexOf(sentText(guidance));
++        if (atFollowUp < 0) return undefined; // Already on its way to the agent.
++        const cleared = live.session.clearQueue();
++        void this.requeue(live, cleared.steering, cleared.followUp.filter((_, i) => i !== atFollowUp));
++      }
+     }
+     live.info.guidance.splice(live.info.guidance.indexOf(guidance), 1); this.save(live.info);
+     return guidance.text;
+@@ -606,21 +720,28 @@ export class Children {
+     live.steering = sent.catch(() => undefined);
+     return sent;
+   }
+-  private requeue(live: LiveRun, texts: string[]) {
++  /** Pi's followUp(), returning what Pi queued, which may differ from `text` (a /skill: line becomes the skill): that is what the agent receives. */
++  private followUp(live: LiveRun, text: string) {
++    const sent = live.steering.then(async () => await live.session.followUp(text) === 'queued' ? live.session.getFollowUpMessages().at(-1) : undefined);
++    live.steering = sent.catch(() => undefined);
++    return sent;
++  }
++  private requeue(live: LiveRun, steeringTexts: string[], followUpTexts: string[] = []) {
+     const work: Promise<void> = (async () => {
+-      try { for (const text of texts) await this.steer(live, text); }
++      try {
++        for (const text of steeringTexts) await this.steer(live, text);
++        for (const text of followUpTexts) await this.followUp(live, text);
++      }
+       catch (error) { this.warn(`Could not requeue a message for ${live.info.id}: ${String(error)}`); }
+     })().finally(() => { if (live.requeueing === work) live.requeueing = undefined; });
      live.requeueing = work;
      return work;
    }
@@ -260,7 +327,7 @@ index d80e546..324c3de 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -637,24 +740,24 @@ export class Children {
+@@ -637,24 +758,24 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -291,7 +358,7 @@ index d80e546..324c3de 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -662,35 +765,57 @@ export class Children {
+@@ -662,35 +783,57 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
@@ -364,7 +431,7 @@ index d80e546..324c3de 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -698,11 +823,19 @@ export class Children {
+@@ -698,11 +841,19 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -385,7 +452,7 @@ index d80e546..324c3de 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -805,8 +938,11 @@ export class Children {
+@@ -805,8 +956,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -399,7 +466,7 @@ index d80e546..324c3de 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -845,8 +981,12 @@ export class Children {
+@@ -845,8 +999,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -456,7 +523,7 @@ index 7ea6c43..bab906d 100644
  };
  export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 diff --git a/src/runs.ts b/src/runs.ts
-index 2364329..534e68f 100644
+index 2364329..6889433 100644
 --- a/src/runs.ts
 +++ b/src/runs.ts
 @@ -23,7 +23,7 @@ export interface RunInfo {
@@ -464,7 +531,7 @@ index 2364329..534e68f 100644
    guidance: Guidance[];
  }
 -export type Guidance = { text: string; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
-+export type Guidance = { text: string; images?: any[]; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string };
++export type Guidance = { text: string; images?: any[]; date: number; state: 'queued' | 'delivered' | 'undelivered'; from?: 'user' | 'manager'; sent?: string; behavior?: 'steer' | 'followUp' };
  /** The text the agent receives, which is how Pi's queue and the session know the message. */
  export const sentText = (g: Guidance) => g.sent ?? g.text;
  const moves: Record<RunState, readonly RunState[]> = {
@@ -535,10 +602,10 @@ index e11f508..27b95ea 100644
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
-index 68b118f..8e0bef3 100644
+index 68b118f..b6b15a0 100644
 --- a/src/window-bridge.ts
 +++ b/src/window-bridge.ts
-@@ -8,10 +8,10 @@ import { textContent } from './transcript.ts';
+@@ -8,15 +8,15 @@ import { textContent } from './transcript.ts';
  import { isActiveRun, type RunInfo } from './runs.ts';
  import { HANDOFF_REQUEST } from './prompts.ts';
  
@@ -547,11 +614,44 @@ index 68b118f..8e0bef3 100644
  type Action = typeof ACTIONS[number];
  const isAction = (value: unknown): value is Action => ACTIONS.some(action => action === value);
 -interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; activeOnly?: boolean }
-+interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; images?: any[]; activeOnly?: boolean }
++interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; images?: any[]; activeOnly?: boolean; streamingBehavior?: 'steer' | 'followUp' }
  interface Reply { kind: 'reply'; id: number; error?: string; text?: string }
  /** A tool the subagent is running right now, with its streamed output so far. */
  export interface LiveTool { id: string; name: string; args: unknown; output?: unknown; started: number }
-@@ -120,24 +120,25 @@ export async function serveWindows(directory: string, children: Children, availa
+ /** What the subagent is doing between finished messages: its streaming reply, running tools, and your messages it has not read yet. */
+-export interface LiveState { state: string; model: string; streaming?: AgentMessage; tools: LiveTool[]; agents?: number; queued?: string[] }
++export interface LiveState { state: string; model: string; streaming?: AgentMessage; tools: LiveTool[]; agents?: number; queued?: string[]; steering?: string[]; followUp?: string[] }
+ /**
+  * `from` marks the conversation itself (your messages and the agent's replies); other messages have no `from`.
+  * `message` carries the agent's own messages (replies with tool calls, tool results) so the window can draw them with Pi's components.
+@@ -32,7 +32,9 @@ const isLive = (value: unknown): value is LiveState => record(value) && typeof v
+   && (value.streaming === undefined || isMessage(value.streaming))
+   && Array.isArray(value.tools) && value.tools.every(t => record(t) && typeof t.id === 'string' && typeof t.name === 'string' && typeof t.started === 'number')
+   && (value.agents === undefined || typeof value.agents === 'number')
+-  && (value.queued === undefined || Array.isArray(value.queued) && value.queued.every(text => typeof text === 'string'));
++  && (value.queued === undefined || Array.isArray(value.queued) && value.queued.every(text => typeof text === 'string'))
++  && (value.steering === undefined || Array.isArray(value.steering) && value.steering.every(text => typeof text === 'string'))
++  && (value.followUp === undefined || Array.isArray(value.followUp) && value.followUp.every(text => typeof text === 'string'));
+ function parse(value: unknown): Frame {
+   if (!record(value)) throw new Error('Invalid window message');
+   const name = value.name, action = value.action, from = value.from;
+@@ -44,8 +46,13 @@ function parse(value: unknown): Frame {
+     return { kind: 'reply', id: value.id, error: value.error, text: value.text };
+   if (value.kind === 'request' && isAction(action)
+     && (value.text === undefined || typeof value.text === 'string') && (value.cwd === undefined || typeof value.cwd === 'string')
+-    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean'))
+-    return { kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd, activeOnly: value.activeOnly as boolean | undefined };
++    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean')
++    && (value.streamingBehavior === undefined || value.streamingBehavior === 'steer' || value.streamingBehavior === 'followUp'))
++    return {
++      kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd,
++      activeOnly: value.activeOnly as boolean | undefined,
++      streamingBehavior: value.streamingBehavior as 'steer' | 'followUp' | undefined,
++    };
+   throw new Error('Invalid window message');
+ }
+ const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]';
+@@ -120,24 +127,25 @@ export async function serveWindows(directory: string, children: Children, availa
              if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready');
              const id = frame.text?.trim();
              if (!id || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('An exact agent ID is required');
@@ -586,7 +686,7 @@ index 68b118f..8e0bef3 100644
              send({ kind: 'event', name: 'started', text: child });
            } else {
              if (!child) throw new Error('Send your first request to start a conversation');
-@@ -156,16 +157,20 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -156,16 +164,20 @@ export async function serveWindows(directory: string, children: Children, availa
                send({ kind: 'reply', id: frame.id, text: await Promise.race([interrupting, undefined]) }); return;
              }
              if (frame.action === 'withdraw') { send({ kind: 'reply', id: frame.id, text: children.withdraw(child) }); return; }
@@ -607,11 +707,18 @@ index 68b118f..8e0bef3 100644
              } else {
                if (!frame.text?.trim()) throw new Error('Message is empty');
 -              if (frame.action === 'say') await children.tell(child, frame.text, 'user');
-+              if (frame.action === 'say') await children.tell(child, frame.text, 'user', undefined, frame.images);
++              if (frame.action === 'say') await children.tell(child, frame.text, 'user', undefined, frame.images, frame.streamingBehavior);
                else await report(`[${child}] User message from connected window: ${frame.text}`);
              }
            }
-@@ -228,7 +233,7 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -224,11 +236,13 @@ export async function serveWindows(directory: string, children: Children, availa
+         tools: working ? [...working.tools].map(([id, t]) => ({ id, name: t.name, args: t.args, output: clipOutput(t.output), started: t.started })) : [],
+         // A finished child counts until its report has reached this agent, so the agent never looks idle in between.
+         agents: [...children.history.records.values()].filter(run => run.parentId === child && (isActiveRun(run) || children.live(run.id))).length,
+-        queued: info.guidance.flatMap(g => g.state === 'queued' && g.from === 'user' ? [g.text.slice(0, 1000)] : []) };
++        queued: info.guidance.flatMap(g => g.state === 'queued' && g.from === 'user' ? [g.text.slice(0, 1000)] : []),
++        steering: working ? working.session.getSteeringMessages() : [],
++        followUp: working ? working.session.getFollowUpMessages() : [] };
        if (!fits(state)) state = { ...state, streaming: undefined, tools: state.tools.map(t => ({ ...t, args: {}, output: undefined })) };
        const status = JSON.stringify(state);
        if (status !== lastStatus) { lastStatus = status; send({ kind: 'event', name: 'status', text, live: state }); }
@@ -620,7 +727,7 @@ index 68b118f..8e0bef3 100644
          try { if (!drainMessages(finalMessages ??= children.retained(child), info)) return; }
          catch (error) { send({ kind: 'event', name: 'message', text: `Could not read the final transcript: ${errorText(error)}` }); }
          ending = true;
-@@ -239,7 +244,6 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -239,7 +253,6 @@ export async function serveWindows(directory: string, children: Children, availa
      const connection = ended.then(async () => {
        clearInterval(timer); controller.abort(); connections.delete(socket);
        await queue;
