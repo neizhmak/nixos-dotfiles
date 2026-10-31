@@ -1,8 +1,8 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index 4d2fc09..736c3ea 100644
+index 4d2fc09..8899725 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
-@@ -16,7 +16,7 @@ import type { ModelChoice } from './compactor.ts';
+@@ -16,18 +16,27 @@ import type { ModelChoice } from './compactor.ts';
  import { cachePayload } from './core/cache.ts';
  import { CUT_OFF, reportHead, RunHistory, isRunning, transition, sessionMessages, savedSession, undelivered, sentText, type Guidance, type RunInfo, type RunState, type FinishReason } from './runs.ts';
  import { UsageLedger } from './usage.ts';
@@ -11,7 +11,19 @@ index 4d2fc09..736c3ea 100644
  import { Type, type Static } from 'typebox';
  import { result } from './core/tools.ts';
  import { handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
-@@ -28,6 +28,7 @@ export interface LiveRun {
+ import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
+ import { THINKING } from './profiles.ts';
+ import { oneLine } from './inspector.ts';
++import {
++  runSessionContinuation,
++  resolveParentSession,
++  recordUserSubagentStart,
++  deliverDisconnectedHandoff,
++  handleSubagentContinue,
++  resumeCutOffSubagents,
++} from './resilience.ts';
+ 
+ export interface LiveRun {
    session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
    tools: Map<string, { name: string; args: unknown; output?: unknown; started: number }>;
    pendingReports: string[]; pendingGuidance: Guidance[]; wake?: () => void; completion?: Promise<void>; primed?: Promise<unknown>;
@@ -19,7 +31,7 @@ index 4d2fc09..736c3ea 100644
    /** Set by the user's interrupt: the queued guidance the run continues with once its current step is aborted; with none, it pauses. */
    interruption?: Guidance[];
    /** Guidance just handed to session.prompt(): the next user message is it, as Pi may rewrite the text (a /skill: line becomes the skill). */
-@@ -81,7 +82,8 @@ const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS
+@@ -81,7 +90,8 @@ const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS
  /** The spawn tools' tasks. What a task leaves out of model and thinking is the profile's subagent choice. */
  export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.Optional(Type.String({ description: TITLE_DOC })), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
    model: Type.Optional(Type.String({ description: 'Leave unset for the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
@@ -29,7 +41,7 @@ index 4d2fc09..736c3ea 100644
  export type Task = Static<typeof TASKS>[number];
  /** The tool beside spawn that lists what a task's `model` may be. */
  export const modelsTool = (children: () => Children) => ({ name: 'models', label: 'List models',
-@@ -266,9 +268,11 @@ export class Children {
+@@ -266,9 +276,11 @@ export class Children {
      // Siblings on one model and directory send the same system prompt, tools and view. Anthropic can't read a cache entry
      // still being written, so their first requests wait until the first sibling starts answering and read its entry instead.
      const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
@@ -43,90 +55,28 @@ index 4d2fc09..736c3ea 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
        this.completions.add(work);
-@@ -298,8 +302,17 @@ export class Children {
+@@ -298,8 +310,9 @@ export class Children {
            sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
          // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
          const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
-+        let parentSession = this.options.parentSession ?? '';
-+        const parent = parentId ? this.running.get(parentId) : undefined;
-+        if (parent) {
-+          if (parent.info.connected) {
-+            parentSession = parent.session.sessionManager.getSessionId();
-+          } else if (parent.info.parentSession) {
-+            parentSession = parent.info.parentSession;
-+          }
-+        }
++        const parentSession = resolveParentSession(this.options.parentSession, parentId ? this.running.get(parentId) : undefined);
          const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
 -          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
 +          parentSession, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
          const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
          launched.push(live); this.save(info); this.running.set(id, live);
          this.launching--; reserved--;
-@@ -403,14 +416,86 @@ export class Children {
+@@ -403,14 +416,32 @@ export class Children {
      try { session.dispose(); } catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
    }
    private directChildren(id: string) { return [...this.running.values()].filter(c => c.info.parentId === id); }
 -  private async execute(live: LiveRun, prompt: string) {
-+  private async runContinuation(session: AgentSession) {
-+    const inner = session as unknown as {
-+      agent: {
-+        continue: () => Promise<void>;
-+        state: { messages: Array<{ role: string; stopReason?: string; content?: unknown[] }> };
-+      };
-+      _omitRecoveryAttempt?: (msg: unknown) => void;
-+      _isAgentRunActive?: boolean;
-+      _agentRunAbortRequested?: boolean;
-+      _handlePostAgentRun?: () => Promise<boolean>;
-+      _runBeforeSettleBoundary?: () => Promise<boolean>;
-+      _emitAgentSettled?: () => Promise<void>;
-+    };
-+    while (true) {
-+      const messages = session.messages;
-+      const lastMsg = messages[messages.length - 1];
-+      const isCompletedAssistant =
-+        lastMsg?.role === 'assistant' &&
-+        lastMsg.stopReason === 'stop' &&
-+        Boolean(lastMsg.content?.length);
-+      if (lastMsg?.role === 'assistant' && !isCompletedAssistant) {
-+        if (typeof inner._omitRecoveryAttempt === 'function') {
-+          try { inner._omitRecoveryAttempt(lastMsg); } catch { session.messages.pop(); }
-+        } else {
-+          session.messages.pop();
-+        }
-+      } else {
-+        break;
-+      }
-+    }
-+    inner._isAgentRunActive = true;
-+    inner._agentRunAbortRequested = false;
-+    try {
-+      await inner.agent.continue();
-+      while (!inner._agentRunAbortRequested) {
-+        if (await inner._handlePostAgentRun?.()) {
-+          if (inner._agentRunAbortRequested) break;
-+          await inner.agent.continue();
-+          continue;
-+        }
-+        if (inner._agentRunAbortRequested || !(await inner._runBeforeSettleBoundary?.())) break;
-+        if (inner._agentRunAbortRequested) break;
-+        await inner.agent.continue();
-+      }
-+    } finally {
-+      inner._isAgentRunActive = false;
-+      await inner._emitAgentSettled?.();
-+    }
-+  }
 +  private async execute(live: LiveRun, prompt: string, initialImages?: any[]) {
      const { session, info } = live;
      try {
 -      if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`);
 +      if (info.connected && info.guidance.filter(g => g.from === 'user').length <= 1) {
-+        const text = `[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`;
-+        if (this.settings.silentUserSubagents) {
-+          this.memory.append('work', text, undefined, reportReceipt(text));
-+        } else {
-+          await this.report(text);
-+        }
++        await recordUserSubagentStart(this.memory, info, Boolean(this.settings.silentUserSubagents), text => this.report(text));
 +      }
        // A stop that lands before the first prompt has no turn to abort, so it is honoured here.
        const state: RunState = info.state; // a local, so the loop below still sees later state changes
@@ -142,7 +92,7 @@ index 4d2fc09..736c3ea 100644
 +        }
 +      } else {
 +        try {
-+          await this.runContinuation(session);
++          await runSessionContinuation(session);
 +        } catch (err) {
 +          this.warn(`Initial subagent continuation error for ${info.id}: ${String(err)}`);
 +          transition(info, 'paused');
@@ -152,7 +102,7 @@ index 4d2fc09..736c3ea 100644
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -441,23 +526,56 @@ export class Children {
+@@ -441,23 +472,56 @@ export class Children {
            continue;
          }
          const paused = info.state === 'paused';
@@ -165,7 +115,7 @@ index 4d2fc09..736c3ea 100644
 +          live.continuation = false;
 +          transition(info, 'running'); this.save(info);
 +          try {
-+            await this.runContinuation(session);
++            await runSessionContinuation(session);
 +          } catch (err) {
 +            this.warn(`Subagent continuation error for ${info.id}: ${String(err)}`);
 +            transition(info, 'paused');
@@ -213,7 +163,7 @@ index 4d2fc09..736c3ea 100644
            continue;
          }
          const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-@@ -473,8 +591,14 @@ export class Children {
+@@ -473,8 +537,14 @@ export class Children {
        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
          : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
      } catch (error) {
@@ -230,7 +180,7 @@ index 4d2fc09..736c3ea 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -483,13 +607,13 @@ export class Children {
+@@ -483,13 +553,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -247,7 +197,7 @@ index 4d2fc09..736c3ea 100644
            if (unread.length) info.handoff.unread = unread;
            transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
            this.save(info);
-@@ -501,10 +625,13 @@ export class Children {
+@@ -501,10 +571,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -264,7 +214,7 @@ index 4d2fc09..736c3ea 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -545,26 +672,26 @@ export class Children {
+@@ -545,26 +618,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
@@ -297,7 +247,7 @@ index 4d2fc09..736c3ea 100644
    }
    /**
     * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
-@@ -581,7 +708,8 @@ export class Children {
+@@ -581,7 +654,8 @@ export class Children {
      live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
      const texts = new Set(guidance.map(sentText));
      // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
@@ -307,7 +257,7 @@ index 4d2fc09..736c3ea 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -598,10 +726,17 @@ export class Children {
+@@ -598,10 +672,17 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -329,7 +279,7 @@ index 4d2fc09..736c3ea 100644
      }
      live.info.guidance.splice(live.info.guidance.indexOf(guidance), 1); this.save(live.info);
      return guidance.text;
-@@ -613,21 +748,28 @@ export class Children {
+@@ -613,21 +694,28 @@ export class Children {
      live.steering = sent.catch(() => undefined);
      return sent;
    }
@@ -367,7 +317,7 @@ index 4d2fc09..736c3ea 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -644,24 +786,24 @@ export class Children {
+@@ -644,24 +732,24 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -399,70 +349,12 @@ index 4d2fc09..736c3ea 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -669,35 +811,131 @@ export class Children {
+@@ -669,35 +757,14 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
-+  private getRunSessionId(run: RunInfo): string | undefined {
-+    if (run.sessionFile) {
-+      const match = run.sessionFile.match(/_([0-9a-fA-F-]+)\.jsonl$/);
-+      if (match) return match[1];
-+      try {
-+        const sm = savedSession(run);
-+        if (sm) return sm.getSessionId();
-+      } catch {
-+        // ignore
-+      }
-+    }
-+    return undefined;
-+  }
-+  private getRootOwner(run: RunInfo): { ownerRunId?: string; ownerSessionId?: string } {
-+    if (run.connected) {
-+      const sessId = this.getRunSessionId(run);
-+      return { ownerRunId: run.id, ownerSessionId: sessId ?? run.id };
-+    }
-+    let curr: RunInfo | undefined = run;
-+    while (curr?.parentId) {
-+      const parent: RunInfo | undefined = this.history.records.get(curr.parentId) ?? this.running.get(curr.parentId)?.info;
-+      if (!parent) break;
-+      if (parent.connected) {
-+        const sessId = this.getRunSessionId(parent);
-+        return { ownerRunId: parent.id, ownerSessionId: sessId ?? parent.id };
-+      }
-+      curr = parent;
-+    }
-+    return { ownerSessionId: run.parentSession || this.options.parentSession };
-+  }
-+  private belongsToSession(run: RunInfo, target?: string): boolean {
-+    if (!target) return true;
-+    const { ownerRunId, ownerSessionId } = this.getRootOwner(run);
-+    if (target === 'main') {
-+      return !ownerRunId && (!ownerSessionId || ownerSessionId === this.options.parentSession);
-+    }
-+    if (ownerRunId && target === ownerRunId) return true;
-+    if (ownerSessionId && target === ownerSessionId) return true;
-+    if (ownerRunId) {
-+      const ownerRun = this.history.records.get(ownerRunId) ?? this.running.get(ownerRunId)?.info;
-+      if (ownerRun?.sessionFile && ownerRun.sessionFile.includes(target)) return true;
-+    }
-+    return false;
-+  }
 +  async continue(id: string) {
-+    if (id === 'main' || (this.options.parentSession && id === this.options.parentSession)) {
-+      await this.resumeCutOff(this.options.parentSession, true);
-+      return;
-+    }
-+    const live = this.running.get(id);
-+    if (live) {
-+      if (live.info.state === 'running' && live.session.isStreaming) return;
-+      live.continuation = true;
-+      transition(live.info, 'running');
-+      this.save(live.info);
-+      live.wake?.();
-+    } else {
-+      await this.resume(id, '', undefined, false);
-+    }
-+    await this.resumeCutOff(id, true);
++    await handleSubagentContinue(this as any, id);
 +  }
    /**
 -   * Resumes the main agent's subagents that the last Pi close or crash cut off, then tells the main agent once.
@@ -473,93 +365,38 @@ index 4d2fc09..736c3ea 100644
 -    const cut = [...this.history.records.values()].filter(run => run.cutOff).sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
 -    const resumed: string[] = [], lines: string[] = [], orphans: string[] = [];
 -    // Always the current record: a `tell` during startup may have resumed the run and replaced it meanwhile.
-+  async resumeCutOff(parentSession?: string, force = false): Promise<string[]> {
-+    const policy = (this.settings as any)?.resumePolicy ?? 'manual';
-+    if (policy === 'manual' && !force) return [];
-+
-+    const cut = [...this.history.records.values()]
-+      .filter(run => run.cutOff && !run.connected && this.belongsToSession(run, parentSession))
-+      .sort((a, b) => a.depth - b.depth || a.started - b.started)
-+      .map(run => run.id);
-+    const resumed: string[] = [], lines: string[] = [];
-     const current = (id: string) => { const run = this.history.records.get(id); return run?.cutOff ? run : undefined; };
+-    const current = (id: string) => { const run = this.history.records.get(id); return run?.cutOff ? run : undefined; };
 -    const drop = (run: RunInfo) => { delete run.cutOff; this.save(run); };
-     for (const id of cut) {
-       const run = current(id);
-       if (!run) continue;
+-    for (const id of cut) {
+-      const run = current(id);
+-      if (!run) continue;
 -      if (run.parentId) {
 -        // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
 -        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
-+      if (this.running.has(id) || run.state === 'running' || run.state === 'completed' || run.state === 'stopped' || run.state === 'failed') {
-         continue;
-       }
+-        continue;
+-      }
 -      try { await this.track(this.resume(id, RESTARTED, undefined)); resumed.push(id); }
 -      catch (error) {
-+      // Do not auto-resume after API error on unattended startup!
-+      const manager = savedSession(run);
-+      const messages = manager?.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []);
-+      const last = messages?.findLast(m => m.role === 'assistant');
-+      if (!force && last?.role === 'assistant' && (last.stopReason === 'error' || (last as any).stopReason === 'aborted' && (last as any).errorMessage)) {
-+        continue;
-+      }
-+      const lastEntry = messages?.[messages.length - 1];
-+      if ((policy === 'silent' || force) && lastEntry?.role === 'assistant' && lastEntry.stopReason === 'stop') {
-+        continue;
-+      }
-+      try {
-+        if (policy === 'silent' || force) {
-+          await this.track(this.resume(id, '', run.parentId, false));
-+          resumed.push(id);
-+        } else if (policy === 'prompt') {
-+          await this.track(this.resume(id, RESTARTED, run.parentId, false));
-+          resumed.push(id);
-+        }
-+      } catch (error) {
-         const still = current(id);
-         if (!still) continue; // Resumed by someone else meanwhile.
+-        const still = current(id);
+-        if (!still) continue; // Resumed by someone else meanwhile.
 -        lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`); drop(still);
-+        lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`);
-+      }
-+    }
-+    // Also wake any live subagents belonging to parentSession that are currently paused
-+    if (force) {
-+      for (const [id, live] of this.running.entries()) {
-+        if (!live.info.connected && this.belongsToSession(live.info, parentSession)) {
-+          if (live.info.state === 'paused') {
-+            live.continuation = true;
-+            transition(live.info, 'running');
-+            this.save(live.info);
-+            live.wake?.();
-+            if (!resumed.includes(id)) resumed.push(id);
-+          }
-+        }
-       }
-     }
+-      }
+-    }
 -    if (orphans.length) lines.push(`Also cut off, but not resumed because their parent agent is not running: ${orphans.join(', ')}.`);
 -    if (!resumed.length && !lines.length) return;
 -    await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
 -      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
-+    if (policy === 'prompt' && !force && (!resumed.length && !lines.length)) return resumed;
-+    if (policy === 'prompt' && !force) {
-+      await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
-+        ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
-+    }
-+    return resumed;
++  async resumeCutOff(parentSession?: string, force = false): Promise<string[]> {
++    return resumeCutOffSubagents(this as any, parentSession, force);
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -705,11 +943,19 @@ export class Children {
+@@ -705,11 +772,13 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
 +    } else {
-+      const record = this.history.records.get(id);
-+      if (record && record.connected && !record.handoff?.delivered) {
-+        record.handoff ??= { reason };
-+        transition(record, reason === 'complete' ? 'completed' : 'interrupted');
-+        this.save(record);
-+        await this.deliverHandoff(record);
-+      }
++      await deliverDisconnectedHandoff(this.history.records, id, reason, r => this.save(r), r => this.deliverHandoff(r));
      }
      return this.history.records.get(id)?.handoff;
    }
@@ -569,7 +406,7 @@ index 4d2fc09..736c3ea 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -758,7 +1004,11 @@ export class Children {
+@@ -758,7 +827,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -582,7 +419,7 @@ index 4d2fc09..736c3ea 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -812,8 +1062,11 @@ export class Children {
+@@ -812,8 +885,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -596,7 +433,7 @@ index 4d2fc09..736c3ea 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -852,8 +1105,12 @@ export class Children {
+@@ -852,8 +928,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -716,6 +553,322 @@ index a1232c9..dc00adf 100644
        // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
        const refresh = refreshPoint(run, keep, refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt)));
        if (refresh) {
+diff --git a/src/resilience.ts b/src/resilience.ts
+new file mode 100644
+index 0000000..f74ebfa
+--- /dev/null
++++ b/src/resilience.ts
+@@ -0,0 +1,310 @@
++import type { AgentMessage } from '@earendil-works/pi-agent-core';
++import type { AgentSession } from '@earendil-works/pi-coding-agent';
++import { asUser, reportReceipt } from './transcript.ts';
++import { savedSession, transition, type RunInfo, type FinishReason } from './runs.ts';
++import { RESTARTED } from './prompts.ts';
++import type { Memory } from './memory.ts';
++import type { ResumePolicy, Settings } from './settings.ts';
++import type { LiveRun } from './agents.ts';
++
++/** Recover the active run's messages when continuing an interrupted turn (e.g. after abort or continue()). */
++export function recoverRunFromMessages(messages: readonly AgentMessage[]): AgentMessage[] {
++  const normalized = messages.map(asUser);
++  let end = normalized.length;
++  while (end > 0) {
++    const last = normalized[end - 1];
++    if (last.role === 'system') {
++      end--;
++      continue;
++    }
++    const isCompletedAssistant =
++      last.role === 'assistant' &&
++      last.stopReason === 'stop' &&
++      Boolean(last.content?.length);
++    if (last.role === 'assistant' && !isCompletedAssistant) {
++      end--;
++    } else {
++      break;
++    }
++  }
++
++  // Find the last completed assistant response before end.
++  let lastCompletedAssistantIdx = -1;
++  for (let i = end - 1; i >= 0; i--) {
++    const m = normalized[i];
++    if (m.role === 'assistant' && m.stopReason === 'stop' && Boolean(m.content?.length)) {
++      lastCompletedAssistantIdx = i;
++      break;
++    }
++  }
++
++  // Current run starts at the first user message after the last completed assistant.
++  let start = -1;
++  for (let i = lastCompletedAssistantIdx + 1; i < end; i++) {
++    if (normalized[i].role === 'user') {
++      start = i;
++      break;
++    }
++  }
++
++  if (start === -1) return [];
++  return normalized.slice(start, end).filter(m => m.role !== 'system');
++}
++
++/** Executes low-level agent continuation, pruning incomplete assistant messages and driving postAgentRun loop. */
++export async function runSessionContinuation(session: AgentSession): Promise<void> {
++  const inner = session as unknown as {
++    agent: {
++      continue: () => Promise<void>;
++      state: { messages: Array<{ role: string; stopReason?: string; content?: unknown[] }> };
++    };
++    _omitRecoveryAttempt?: (msg: unknown) => void;
++    _isAgentRunActive?: boolean;
++    _agentRunAbortRequested?: boolean;
++    _handlePostAgentRun?: () => Promise<boolean>;
++    _runBeforeSettleBoundary?: () => Promise<boolean>;
++    _emitAgentSettled?: () => Promise<void>;
++  };
++  while (true) {
++    const messages = session.messages;
++    const lastMsg = messages[messages.length - 1];
++    const isCompletedAssistant =
++      lastMsg?.role === 'assistant' &&
++      lastMsg.stopReason === 'stop' &&
++      Boolean(lastMsg.content?.length);
++    if (lastMsg?.role === 'assistant' && !isCompletedAssistant) {
++      if (typeof inner._omitRecoveryAttempt === 'function') {
++        try { inner._omitRecoveryAttempt(lastMsg); } catch { session.messages.pop(); }
++      } else {
++        session.messages.pop();
++      }
++    } else {
++      break;
++    }
++  }
++  inner._isAgentRunActive = true;
++  inner._agentRunAbortRequested = false;
++  try {
++    await inner.agent.continue();
++    while (!inner._agentRunAbortRequested) {
++      if (await inner._handlePostAgentRun?.()) {
++        if (inner._agentRunAbortRequested) break;
++        await inner.agent.continue();
++        continue;
++      }
++      if (inner._agentRunAbortRequested || !(await inner._runBeforeSettleBoundary?.())) break;
++      if (inner._agentRunAbortRequested) break;
++      await inner.agent.continue();
++    }
++  } finally {
++    inner._isAgentRunActive = false;
++    await inner._emitAgentSettled?.();
++  }
++}
++
++/** Resolves the proper parentSession for a newly launched subagent. */
++export function resolveParentSession(defaultParentSession: string | undefined, parent?: LiveRun): string {
++  if (parent) {
++    if (parent.info.connected) {
++      return parent.session.sessionManager.getSessionId();
++    } else if (parent.info.parentSession) {
++      return parent.info.parentSession;
++    }
++  }
++  return defaultParentSession ?? '';
++}
++
++/** Extracts session UUID from run sessionFile or sessionManager. */
++export function getRunSessionId(run: RunInfo): string | undefined {
++  if (run.sessionFile) {
++    const match = run.sessionFile.match(/_([0-9a-fA-F-]+)\.jsonl$/);
++    if (match) return match[1];
++    try {
++      const sm = savedSession(run);
++      if (sm) return sm.getSessionId();
++    } catch {
++      // ignore
++    }
++  }
++  return undefined;
++}
++
++/** Finds the root owner (run or session ID) for session isolation hierarchy. */
++export function getRootOwner(
++  run: RunInfo,
++  records: Map<string, RunInfo>,
++  running: Map<string, LiveRun>,
++  defaultParentSession?: string
++): { ownerRunId?: string; ownerSessionId?: string } {
++  if (run.connected) {
++    const sessId = getRunSessionId(run);
++    return { ownerRunId: run.id, ownerSessionId: sessId ?? run.id };
++  }
++  let curr: RunInfo | undefined = run;
++  while (curr?.parentId) {
++    const parent: RunInfo | undefined = records.get(curr.parentId) ?? running.get(curr.parentId)?.info;
++    if (!parent) break;
++    if (parent.connected) {
++      const sessId = getRunSessionId(parent);
++      return { ownerRunId: parent.id, ownerSessionId: sessId ?? parent.id };
++    }
++    curr = parent;
++  }
++  return { ownerSessionId: run.parentSession || defaultParentSession };
++}
++
++/** Checks whether a run belongs to the target parent session or main session. */
++export function belongsToSession(
++  run: RunInfo,
++  target: string | undefined,
++  records: Map<string, RunInfo>,
++  running: Map<string, LiveRun>,
++  defaultParentSession?: string
++): boolean {
++  if (!target) return true;
++  const { ownerRunId, ownerSessionId } = getRootOwner(run, records, running, defaultParentSession);
++  if (target === 'main') {
++    return !ownerRunId && (!ownerSessionId || ownerSessionId === defaultParentSession);
++  }
++  if (ownerRunId && target === ownerRunId) return true;
++  if (ownerSessionId && target === ownerSessionId) return true;
++  if (ownerRunId) {
++    const ownerRun = records.get(ownerRunId) ?? running.get(ownerRunId)?.info;
++    if (ownerRun?.sessionFile && ownerRun.sessionFile.includes(target)) return true;
++  }
++  return false;
++}
++
++/** Records a user-connected subagent start quietly into memory if silentUserSubagents is on, or reports it. */
++export async function recordUserSubagentStart(
++  memory: Memory,
++  info: RunInfo,
++  silent: boolean,
++  report: (text: string) => Promise<void>
++): Promise<void> {
++  const text = `[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`;
++  if (silent) {
++    memory.append('work', text, undefined, reportReceipt(text));
++  } else {
++    await report(text);
++  }
++}
++
++/** Delivers a handoff for an offline/disconnected connected subagent. */
++export async function deliverDisconnectedHandoff(
++  records: Map<string, RunInfo>,
++  id: string,
++  reason: FinishReason,
++  save: (run: RunInfo) => void,
++  deliver: (run: RunInfo) => Promise<void>
++): Promise<void> {
++  const record = records.get(id);
++  if (record && record.connected && !record.handoff?.delivered) {
++    record.handoff ??= { reason };
++    transition(record, reason === 'complete' ? 'completed' : 'interrupted');
++    save(record);
++    await deliver(record);
++  }
++}
++
++export interface SubagentsManager {
++  history: { records: Map<string, RunInfo> };
++  running: Map<string, LiveRun>;
++  options: { parentSession?: string };
++  settings: Settings;
++  save(info: RunInfo): void;
++  resume(id: string, text: string, parentId?: string, isUser?: boolean, images?: any[]): Promise<unknown>;
++  resumeCutOff(parentSession?: string, force?: boolean): Promise<string[]>;
++  track<T>(work: Promise<T>): Promise<T>;
++  report(text: string | string[], options?: { once?: boolean }): Promise<void>;
++}
++
++/** Handles continue action for a subagent or main agent, triggering cascade resume. */
++export async function handleSubagentContinue(
++  manager: SubagentsManager,
++  id: string
++): Promise<void> {
++  if (id === 'main' || (manager.options.parentSession && id === manager.options.parentSession)) {
++    await manager.resumeCutOff(manager.options.parentSession, true);
++    return;
++  }
++  const live = manager.running.get(id);
++  if (live) {
++    if (live.info.state === 'running' && live.session.isStreaming) return;
++    live.continuation = true;
++    transition(live.info, 'running');
++    manager.save(live.info);
++    live.wake?.();
++  } else {
++    await manager.resume(id, '', undefined, false);
++  }
++  await manager.resumeCutOff(id, true);
++}
++
++/** Resumes cut-off subagents honoring resumePolicy, isolation boundaries, and cascading to paused children. */
++export async function resumeCutOffSubagents(
++  manager: SubagentsManager,
++  parentSession?: string,
++  force = false
++): Promise<string[]> {
++  const policy = (manager.settings as any)?.resumePolicy ?? 'manual';
++  if (policy === 'manual' && !force) return [];
++
++  const cut = [...manager.history.records.values()]
++    .filter(run => run.cutOff && !run.connected && belongsToSession(run, parentSession, manager.history.records, manager.running, manager.options.parentSession))
++    .sort((a, b) => a.depth - b.depth || a.started - b.started)
++    .map(run => run.id);
++  const resumed: string[] = [], lines: string[] = [];
++  const current = (id: string) => { const run = manager.history.records.get(id); return run?.cutOff ? run : undefined; };
++  for (const id of cut) {
++    const run = current(id);
++    if (!run) continue;
++    if (manager.running.has(id) || run.state === 'running' || run.state === 'completed' || run.state === 'stopped' || run.state === 'failed') {
++      continue;
++    }
++    // Do not auto-resume after API error on unattended startup!
++    const saved = savedSession(run);
++    const messages = saved?.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []);
++    const last = messages?.findLast(m => m.role === 'assistant');
++    if (!force && last?.role === 'assistant' && (last.stopReason === 'error' || (last as any).stopReason === 'aborted' && (last as any).errorMessage)) {
++      continue;
++    }
++    const lastEntry = messages?.[messages.length - 1];
++    if ((policy === 'silent' || force) && lastEntry?.role === 'assistant' && lastEntry.stopReason === 'stop') {
++      continue;
++    }
++    try {
++      if (policy === 'silent' || force) {
++        await manager.track(manager.resume(id, '', run.parentId, false));
++        resumed.push(id);
++      } else if (policy === 'prompt') {
++        await manager.track(manager.resume(id, RESTARTED, run.parentId, false));
++        resumed.push(id);
++      }
++    } catch (error) {
++      const still = current(id);
++      if (!still) continue; // Resumed by someone else meanwhile.
++      lines.push(`Could not resume ${id}: ${error instanceof Error ? error.message : String(error)}`);
++    }
++  }
++  // Also wake any live subagents belonging to parentSession that are currently paused
++  if (force) {
++    for (const [id, live] of manager.running.entries()) {
++      if (!live.info.connected && belongsToSession(live.info, parentSession, manager.history.records, manager.running, manager.options.parentSession)) {
++        if (live.info.state === 'paused') {
++          live.continuation = true;
++          transition(live.info, 'running');
++          manager.save(live.info);
++          live.wake?.();
++          if (!resumed.includes(id)) resumed.push(id);
++        }
++      }
++    }
++  }
++  if (policy === 'prompt' && !force && (!resumed.length && !lines.length)) return resumed;
++  if (policy === 'prompt' && !force) {
++    await manager.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${manager.settings.groupReports
++      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
++  }
++  return resumed;
++}
 diff --git a/src/runs.ts b/src/runs.ts
 index 28b8b4c..d457180 100644
 --- a/src/runs.ts
@@ -853,56 +1006,14 @@ index 2341d0b..ec92de3 100644
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
 diff --git a/src/transcript.ts b/src/transcript.ts
-index 09c3d88..5dfc663 100644
+index 09c3d88..4f5e8c3 100644
 --- a/src/transcript.ts
 +++ b/src/transcript.ts
-@@ -138,3 +138,46 @@ export function refreshFraction(setting: number, env = process.env.OPTCHAT_REFRE
+@@ -138,3 +138,4 @@ export function refreshFraction(setting: number, env = process.env.OPTCHAT_REFRE
    const override = env?.trim() ? Number(env) : NaN;
    return Number.isFinite(override) ? override : setting;
  }
-+/** Recover the active run's messages when continuing an interrupted turn (e.g. after abort or continue()). */
-+export function recoverRunFromMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-+  const normalized = messages.map(asUser);
-+  let end = normalized.length;
-+  while (end > 0) {
-+    const last = normalized[end - 1];
-+    if (last.role === 'system') {
-+      end--;
-+      continue;
-+    }
-+    const isCompletedAssistant =
-+      last.role === 'assistant' &&
-+      last.stopReason === 'stop' &&
-+      Boolean(last.content?.length);
-+    if (last.role === 'assistant' && !isCompletedAssistant) {
-+      end--;
-+    } else {
-+      break;
-+    }
-+  }
-+
-+  // Find the last completed assistant response before end.
-+  let lastCompletedAssistantIdx = -1;
-+  for (let i = end - 1; i >= 0; i--) {
-+    const m = normalized[i];
-+    if (m.role === 'assistant' && m.stopReason === 'stop' && Boolean(m.content?.length)) {
-+      lastCompletedAssistantIdx = i;
-+      break;
-+    }
-+  }
-+
-+  // Current run starts at the first user message after the last completed assistant.
-+  let start = -1;
-+  for (let i = lastCompletedAssistantIdx + 1; i < end; i++) {
-+    if (normalized[i].role === 'user') {
-+      start = i;
-+      break;
-+    }
-+  }
-+
-+  if (start === -1) return [];
-+  return normalized.slice(start, end).filter(m => m.role !== 'system');
-+}
++export { recoverRunFromMessages } from './resilience.ts';
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
 index bfecfbc..14df9e5 100644
 --- a/src/window-bridge.ts
