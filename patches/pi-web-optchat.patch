@@ -2989,10 +2989,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..f8cff92
+index 0000000..5fb20f2
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1532 @@
+@@ -0,0 +1,1548 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -4318,6 +4318,22 @@ index 0000000..f8cff92
 +          isStreaming: false,
 +          isPromptRunning: false,
 +        },
++      });
++    }
++    if (body?.type === "continue") {
++      const { startRpcSession, getRpcSession } = await import("./rpc-manager");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      const existing = getRpcSession(main.sessionId);
++      const session = existing?.isAlive()
++        ? existing
++        : (await startRpcSession(main.sessionId, main.sessionPath, provCwd, { profile: profileName })).session;
++      const result = await session.send(body);
++      invalidateSessionListCache();
++      return NextResponse.json({
++        success: true,
++        sessionId: main.sessionId,
++        data: result,
 +      });
 +    }
 +    if (body?.type === "prompt") {
