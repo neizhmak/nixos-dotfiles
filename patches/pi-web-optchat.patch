@@ -5569,6 +5569,372 @@ index 0000000..a329c3c
 +    await memory.close();
 +  }
 +});
+diff --git a/lib/optchat-main-abort-continue.test.mjs b/lib/optchat-main-abort-continue.test.mjs
+new file mode 100644
+index 0000000..cf18378
+--- /dev/null
++++ b/lib/optchat-main-abort-continue.test.mjs
+@@ -0,0 +1,360 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
++import {
++  createAgentSession,
++  DefaultResourceLoader,
++  ModelRuntime,
++  SessionManager,
++  SettingsManager,
++} from '@earendil-works/pi-coding-agent';
++import { createJiti } from 'jiti';
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++  alias: {
++    '@earendil-works/pi-coding-agent': '/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-coding-agent/dist/index.js',
++    '@earendil-works/pi-ai': '/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-ai/dist/index.js',
++  },
++});
++
++const optchat = (await jiti.import('/home/nixos/workspaces/pi-optchat/src/index.ts')).default;
++const { createProfile, loadConfig, profilePath, saveConfig } = await jiti.import('/home/nixos/workspaces/pi-optchat/src/profiles.ts');
++
++test('reproduce abort and continue in main session with optchat extension', async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'optchat-abort-continue-repro-'));
++  const origOptchatHome = process.env.OPTCHAT_HOME;
++  process.env.OPTCHAT_HOME = dir;
++
++  try {
++    createProfile('default');
++    const config = loadConfig(profilePath('default'));
++    saveConfig(profilePath('default'), {
++      ...config,
++      compactor: { provider: 'faux', model: 'faux-model', thinking: 'off' },
++    });
++
++    const faux = fauxProvider({
++      models: [
++        {
++          id: 'faux-model',
++          name: 'Faux Model',
++          reasoning: false,
++          input: ['text'],
++          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++          contextWindow: 100000,
++          maxTokens: 1000,
++        },
++      ],
++    });
++
++    writeFileSync(join(dir, 'models.json'), JSON.stringify({
++      providers: {
++        faux: {
++          name: 'Faux',
++          api: faux.api,
++          apiKey: 'fake-key',
++          models: [],
++        },
++      },
++    }));
++
++    writeFileSync(join(dir, 'auth.json'), JSON.stringify({ faux: { type: 'api_key', key: 'synthetic' } }));
++    const runtime = await ModelRuntime.create({
++      authPath: join(dir, 'auth.json'),
++      modelsPath: join(dir, 'models.json'),
++      modelsStorePath: join(dir, 'models-cache.json'),
++      refreshOnCreate: false,
++    });
++    runtime.registerNativeProvider(faux.provider);
++
++    faux.setResponses([
++      // First response will start thinking/streaming, but we abort
++      async function* () {
++        yield { type: 'text_start', textIndex: 0 };
++        yield { type: 'text_delta', textIndex: 0, delta: 'Hello, I will start doing work...' };
++        // We will abort during stream
++        await new Promise(r => setTimeout(r, 200));
++        yield { type: 'text_delta', textIndex: 0, delta: 'Still working...' };
++      },
++      // Second response for continue:
++      fauxAssistantMessage('Here is the rest of my answer after continue.'),
++    ]);
++
++    const settingsManager = SettingsManager.inMemory({
++      compaction: { enabled: false },
++      cacheWarming: 'off',
++      retry: { enabled: false },
++    });
++    const loader = new DefaultResourceLoader({
++      cwd: dir,
++      agentDir: join(dir, 'agent'),
++      settingsManager,
++      noExtensions: true,
++      noContextFiles: true,
++      noSkills: true,
++      noPromptTemplates: true,
++      extensionFactories: [optchat],
++    });
++    await loader.reload();
++
++    const sessionManager = SessionManager.create(dir, join(dir, 'sessions'));
++    sessionManager.appendCustomEntry('optchat.profile', { name: 'default' });
++
++    const errors = [];
++    const notifications = [];
++    const created = await createAgentSession({
++      modelRuntime: runtime,
++      model: runtime.getModel('faux', 'faux-model'),
++      resourceLoader: loader,
++      settingsManager,
++      sessionManager,
++      tools: ['zoom', 'date'],
++      uiContext: {
++        notify: (msg, type) => {
++          console.log('[uiContext notify]', type, msg);
++          notifications.push({ msg, type });
++        },
++        setStatus: () => {},
++        setWorkingMessage: () => {},
++      },
++    });
++
++    const session = created.session;
++    await session.bindExtensions({
++      onError: (err) => {
++        console.log('[bindExtensions onError]', err);
++        errors.push(err.error);
++      },
++    });
++
++    // Intercept extension ui.notify via extensionRunner
++    const originalCreateContext = session.extensionRunner.createContext.bind(session.extensionRunner);
++    session.extensionRunner.createContext = function(...args) {
++      const ctx = originalCreateContext(...args);
++      const origNotify = ctx.ui.notify.bind(ctx.ui);
++      ctx.ui.notify = (msg, type) => {
++        console.log('[EXTENSION CTX.UI.NOTIFY]', type, msg);
++        notifications.push({ msg, type });
++        return origNotify(msg, type);
++      };
++      return ctx;
++    };
++
++    const promptPromise = session.prompt('User asks a question');
++    // 2. Abort while it is running
++    await new Promise(r => setTimeout(r, 50));
++    await session.abort();
++    await promptPromise.catch(() => {});
++
++    console.log('Session messages after abort:', session.messages.length, session.messages.map(m => ({ role: m.role, stopReason: m.stopReason })));
++
++    // 3. Emulate what rpc-manager does: prune aborted assistant message
++    const lastMsg = session.messages[session.messages.length - 1];
++    if (lastMsg && lastMsg.role === 'assistant' && (lastMsg.stopReason === 'aborted' || lastMsg.stopReason === 'error')) {
++      if (typeof session._omitRecoveryAttempt === 'function') {
++        session._omitRecoveryAttempt(lastMsg);
++      } else {
++        session.messages.pop();
++      }
++    }
++
++    console.log('Session messages before continue:', session.messages.length, session.messages.map(m => ({ role: m.role, stopReason: m.stopReason })));
++
++    // 4. Call agent.continue()
++    session._isAgentRunActive = true;
++    session._agentRunAbortRequested = false;
++
++    console.log('Calling session.agent.continue()...');
++    let continueError = null;
++    try {
++      await Promise.race([
++        session.agent.continue(),
++        new Promise((_, reject) => setTimeout(() => reject(new Error('continue() timed out after 3s')), 3000)),
++      ]);
++      console.log('continue() finished, lastMsg:', session.messages[session.messages.length - 1]);
++    } catch (err) {
++      continueError = err;
++      console.log('agent.continue() caught error:', err);
++    }
++
++    console.log('Notifications captured:', notifications);
++    console.log('Errors reported to extension:', errors);
++    assert.equal(continueError, null);
++    assert.equal(session.messages.at(-1)?.role, 'assistant');
++    assert.equal(session.messages.at(-1)?.stopReason, 'stop');
++    assert.equal(notifications.filter(n => n.type === 'error').length, 0);
++
++    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
++    session.dispose();
++  } finally {
++    process.env.OPTCHAT_HOME = origOptchatHome;
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
++
++test('continue in main session after tool execution and abort', async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'optchat-abort-continue-tool-'));
++  const origOptchatHome = process.env.OPTCHAT_HOME;
++  process.env.OPTCHAT_HOME = dir;
++
++  try {
++    createProfile('default');
++    const config = loadConfig(profilePath('default'));
++    saveConfig(profilePath('default'), {
++      ...config,
++      compactor: { provider: 'faux', model: 'faux-model', thinking: 'off' },
++    });
++
++    const faux = fauxProvider({
++      models: [
++        {
++          id: 'faux-model',
++          name: 'Faux Model',
++          reasoning: false,
++          input: ['text'],
++          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++          contextWindow: 100000,
++          maxTokens: 1000,
++        },
++      ],
++    });
++
++    writeFileSync(join(dir, 'models.json'), JSON.stringify({
++      providers: {
++        faux: {
++          name: 'Faux',
++          api: faux.api,
++          apiKey: 'fake-key',
++          models: [],
++        },
++      },
++    }));
++
++    writeFileSync(join(dir, 'auth.json'), JSON.stringify({ faux: { type: 'api_key', key: 'synthetic' } }));
++    const runtime = await ModelRuntime.create({
++      authPath: join(dir, 'auth.json'),
++      modelsPath: join(dir, 'models.json'),
++      modelsStorePath: join(dir, 'models-cache.json'),
++      refreshOnCreate: false,
++    });
++    runtime.registerNativeProvider(faux.provider);
++
++    faux.setResponses([
++      // 1. Tool call response: calls date tool
++      {
++        role: 'assistant',
++        content: [{ type: 'toolCall', id: 'date-call-1', name: 'date', arguments: { id: 0 } }],
++        stopReason: 'toolUse',
++      },
++      // 2. Next response after tool result starts streaming, then we abort
++      async function* () {
++        yield { type: 'text_start', textIndex: 0 };
++        yield { type: 'text_delta', textIndex: 0, delta: 'Received date, now processing...' };
++        await new Promise(r => setTimeout(r, 200));
++        yield { type: 'text_delta', textIndex: 0, delta: 'Still processing...' };
++      },
++      // 3. Response on continue: completes response
++      fauxAssistantMessage('Final answer after tool result continuation.'),
++    ]);
++
++    const settingsManager = SettingsManager.inMemory({
++      compaction: { enabled: false },
++      cacheWarming: 'off',
++      retry: { enabled: false },
++    });
++    const loader = new DefaultResourceLoader({
++      cwd: dir,
++      agentDir: join(dir, 'agent'),
++      settingsManager,
++      noExtensions: true,
++      noContextFiles: true,
++      noSkills: true,
++      noPromptTemplates: true,
++      extensionFactories: [optchat],
++    });
++    await loader.reload();
++
++    const sessionManager = SessionManager.create(dir, join(dir, 'sessions'));
++    sessionManager.appendCustomEntry('optchat.profile', { name: 'default' });
++
++    const notifications = [];
++    const created = await createAgentSession({
++      modelRuntime: runtime,
++      model: runtime.getModel('faux', 'faux-model'),
++      resourceLoader: loader,
++      settingsManager,
++      sessionManager,
++      tools: ['zoom', 'date'],
++      uiContext: {
++        notify: (msg, type) => {
++          notifications.push({ msg, type });
++        },
++        setStatus: () => {},
++        setWorkingMessage: () => {},
++      },
++    });
++
++    const session = created.session;
++    await session.bindExtensions({});
++
++    const originalCreateContext = session.extensionRunner.createContext.bind(session.extensionRunner);
++    session.extensionRunner.createContext = function(...args) {
++      const ctx = originalCreateContext(...args);
++      const origNotify = ctx.ui.notify.bind(ctx.ui);
++      ctx.ui.notify = (msg, type) => {
++        notifications.push({ msg, type });
++        return origNotify(msg, type);
++      };
++      return ctx;
++    };
++
++    // Prompt and let tool call execute, then abort during the subsequent text stream
++    const promptPromise = session.prompt('What is the date of message 0?');
++    // Wait for tool call to execute and next stream to start
++    await new Promise(r => setTimeout(r, 60));
++    await session.abort();
++    await promptPromise.catch(() => {});
++
++    // Prune aborted assistant message
++    const lastMsg = session.messages[session.messages.length - 1];
++    if (lastMsg && lastMsg.role === 'assistant' && (lastMsg.stopReason === 'aborted' || lastMsg.stopReason === 'error')) {
++      if (typeof session._omitRecoveryAttempt === 'function') {
++        session._omitRecoveryAttempt(lastMsg);
++      } else {
++        session.messages.pop();
++      }
++    }
++
++    assert.equal(session.messages.at(-1)?.role, 'toolResult');
++
++    // Continue
++    session._isAgentRunActive = true;
++    session._agentRunAbortRequested = false;
++
++    let continueError = null;
++    try {
++      await Promise.race([
++        session.agent.continue(),
++        new Promise((_, reject) => setTimeout(() => reject(new Error('continue() timed out after 3s')), 3000)),
++      ]);
++    } catch (err) {
++      continueError = err;
++    }
++
++    assert.equal(continueError, null);
++    assert.equal(session.messages.at(-1)?.role, 'assistant');
++    assert.equal(session.messages.at(-1)?.stopReason, 'stop');
++    assert.equal(notifications.filter(n => n.type === 'error').length, 0);
++
++    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
++    session.dispose();
++  } finally {
++    process.env.OPTCHAT_HOME = origOptchatHome;
++    rmSync(dir, { recursive: true, force: true });
++  }
++});
 diff --git a/lib/optchat-shared.ts b/lib/optchat-shared.ts
 new file mode 100644
 index 0000000..936941c
