@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..3256c31 100644
+index d80e546..282ccae 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -13,7 +13,7 @@ import type { ModelChoice } from './compactor.ts';
@@ -375,7 +375,7 @@ index d80e546..3256c31 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -662,35 +791,72 @@ export class Children {
+@@ -662,35 +791,86 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
@@ -426,11 +426,11 @@ index d80e546..3256c31 100644
        }
 -      try { await this.track(this.resume(id, RESTARTED, undefined)); resumed.push(id); }
 -      catch (error) {
-+      // Do not auto-resume after API error!
++      // Do not auto-resume after API error on unattended startup!
 +      const manager = savedSession(run);
 +      const messages = manager?.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []);
 +      const last = messages?.findLast(m => m.role === 'assistant');
-+      if (last?.role === 'assistant' && (last.stopReason === 'error' || (last as any).stopReason === 'aborted' && (last as any).errorMessage)) {
++      if (!force && last?.role === 'assistant' && (last.stopReason === 'error' || (last as any).stopReason === 'aborted' && (last as any).errorMessage)) {
 +        continue;
 +      }
 +      const lastEntry = messages?.[messages.length - 1];
@@ -456,6 +456,20 @@ index d80e546..3256c31 100644
 -    if (!resumed.length && !lines.length) return;
 -    await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
 -      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
++    // Also wake any live subagents belonging to parentSession that are currently paused
++    if (force) {
++      for (const [id, live] of this.running.entries()) {
++        if (!live.info.connected && (!parentSession || live.info.parentSession === parentSession)) {
++          if (live.info.state === 'paused') {
++            live.continuation = true;
++            transition(live.info, 'running');
++            this.save(live.info);
++            live.wake?.();
++            if (!resumed.includes(id)) resumed.push(id);
++          }
++        }
++      }
++    }
 +    if (policy === 'prompt' && !force && (!resumed.length && !lines.length)) return resumed;
 +    if (policy === 'prompt' && !force) {
 +      await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
@@ -465,7 +479,7 @@ index d80e546..3256c31 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -698,11 +864,19 @@ export class Children {
+@@ -698,11 +878,19 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -486,7 +500,7 @@ index d80e546..3256c31 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -751,7 +925,11 @@ export class Children {
+@@ -751,7 +939,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -499,7 +513,7 @@ index d80e546..3256c31 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -805,8 +983,11 @@ export class Children {
+@@ -805,8 +997,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -513,7 +527,7 @@ index d80e546..3256c31 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -845,8 +1026,12 @@ export class Children {
+@@ -845,8 +1040,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
