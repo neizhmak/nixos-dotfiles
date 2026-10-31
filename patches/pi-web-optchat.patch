@@ -3055,10 +3055,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..7fb9ffd
+index 0000000..1061cc3
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1586 @@
+@@ -0,0 +1,1648 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -4404,15 +4404,60 @@ index 0000000..7fb9ffd
 +    const profileName = id.replace("optchat_main_", "");
 +    const provCwd = typeof body?.cwd === "string" ? body.cwd : homedir();
 +    if (body?.type === "get_state") {
++      const profileDir = join(getOptchatDir(), "profiles", profileName);
++      const configPath = join(profileDir, "config.json");
++      let model = { provider: "cliproxyapi", id: "gemini-3.8-flash-high" };
++      let thinkingLevel = "high";
++      if (existsSync(configPath)) {
++        try {
++          const config = JSON.parse(readFileSync(configPath, "utf8"));
++          const target = config.main ?? config.compactor;
++          if (target?.provider && target?.model) {
++            model = { provider: target.provider, id: target.model };
++          }
++          if (target?.thinking) {
++            thinkingLevel = target.thinking;
++          }
++        } catch {}
++      }
 +      return NextResponse.json({
 +        running: false,
 +        state: {
-+          model: { provider: "cliproxyapi", id: "gemini-3.8-flash-high" },
-+          thinkingLevel: "high",
++          model,
++          thinkingLevel,
 +          isStreaming: false,
 +          isPromptRunning: false,
 +        },
 +      });
++    }
++    if (body?.type === "set_model" || body?.type === "set_thinking_level") {
++      const { startRpcSession, getRpcSession } = await import("./rpc-manager");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      const existing = getRpcSession(main.sessionId) || getRpcSession(id);
++      const session = existing?.isAlive()
++        ? existing
++        : (await startRpcSession(main.sessionId, main.sessionPath, provCwd, { profile: profileName })).session;
++      const result = await session.send(body);
++      const profileDir = join(getOptchatDir(), "profiles", profileName);
++      const configPath = join(profileDir, "config.json");
++      if (existsSync(configPath)) {
++        try {
++          const config = JSON.parse(readFileSync(configPath, "utf8"));
++          if (body.type === "set_model") {
++            const currentThinking = config.compactor?.thinking ?? config.main?.thinking ?? "high";
++            const choice = { provider: body.provider, model: body.modelId, thinking: currentThinking };
++            config.main = choice;
++            config.compactor = choice;
++          } else if (body.type === "set_thinking_level") {
++            if (config.main) config.main.thinking = body.level;
++            if (config.compactor) config.compactor.thinking = body.level;
++          }
++          writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
++        } catch {}
++      }
++      invalidateSessionListCache();
++      return NextResponse.json({ success: true, data: result });
 +    }
 +    if (body?.type === "abort") {
 +      const { getRpcSession } = await import("./rpc-manager");
@@ -4488,11 +4533,28 @@ index 0000000..7fb9ffd
 +export async function handleOptchatAgentGet(id: string): Promise<NextResponse | null> {
 +  if (!isOptchatEnabled()) return null;
 +  if (id.startsWith("optchat_main_")) {
++    const profileName = id.replace("optchat_main_", "");
++    const profileDir = join(getOptchatDir(), "profiles", profileName);
++    const configPath = join(profileDir, "config.json");
++    let model = { provider: "cliproxyapi", id: "gemini-3.8-flash-high" };
++    let thinkingLevel = "high";
++    if (existsSync(configPath)) {
++      try {
++        const config = JSON.parse(readFileSync(configPath, "utf8"));
++        const target = config.main ?? config.compactor;
++        if (target?.provider && target?.model) {
++          model = { provider: target.provider, id: target.model };
++        }
++        if (target?.thinking) {
++          thinkingLevel = target.thinking;
++        }
++      } catch {}
++    }
 +    return NextResponse.json({
 +      running: false,
 +      state: {
-+        model: { provider: "cliproxyapi", id: "gemini-3.8-flash-high" },
-+        thinkingLevel: "high",
++        model,
++        thinkingLevel,
 +        isStreaming: false,
 +        isPromptRunning: false,
 +      },

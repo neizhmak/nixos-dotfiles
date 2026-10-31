@@ -485,10 +485,25 @@ index d80e546..84e309a 100644
      await Promise.allSettled(this.launches);
      await Promise.allSettled(this.completions);
 diff --git a/src/index.ts b/src/index.ts
-index c9caf4e..9340707 100644
+index c9caf4e..9907244 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -213,8 +213,8 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -126,8 +126,12 @@ export default function optchat(pi: ExtensionAPI) {
+     const a = active, main = mainChoice(ctx);
+     if (restoring || !a || !main || sameChoice(restored, main)) return;
+     restored = undefined;
+-    if (sameChoice(a.config.main, main)) return;
+-    try { saveConfig(a.dir, { ...a.config, main }); a.config.main = main; }
++    if (sameChoice(a.config.main, main) && sameChoice(a.config.compactor, main)) return;
++    try {
++      saveConfig(a.dir, { ...a.config, main, compactor: main });
++      a.config.main = main;
++      a.config.compactor = main;
++    }
+     catch (error) { ctx.ui.notify(`Could not save the main model to ${a.name}: ${errorText(error)}`, 'error'); }
+   };
+   pi.on('model_select', (_event, ctx) => rememberMain(ctx));
+@@ -213,8 +217,8 @@ export default function optchat(pi: ExtensionAPI) {
    };
    const CONNECT = 'Start a connected subagent conversation here', BACK = 'Back';
    const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
@@ -499,7 +514,28 @@ index c9caf4e..9340707 100644
      const names = listProfiles(), last = lastProfile();
      if (last) names.sort((a, b) => Number(b === last) - Number(a === last));
      const selected = await ctx.ui.select('OptChat profile', [...names, '+ Create profile']);
-@@ -264,8 +264,8 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -230,6 +234,9 @@ export default function optchat(pi: ExtensionAPI) {
+     let openingMemory: Memory | undefined;
+     try {
+       const config = loadConfig(dir);
++      if (config.main) {
++        config.compactor = config.main;
++      }
+       const sessionId = ctx.sessionManager.getSessionId();
+       const usage = new UsageLedger(dir);
+       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
+@@ -255,6 +262,10 @@ export default function optchat(pi: ExtensionAPI) {
+       rememberProfile(name);
+       active = { name, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
+       await restoreMain(ctx, active);
++      const current = mainChoice(ctx);
++      if (current) {
++        config.compactor = current;
++      }
+       if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
+       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
+       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport);
+@@ -264,8 +275,8 @@ export default function optchat(pi: ExtensionAPI) {
        const queuedReports = [...reports];
        if (!pendingImport(dir)) {
          const recover = (work: Promise<void>, what: string) => work.catch(error => ctx.ui.notify(`${what}: ${errorText(error)}`, 'error'));
