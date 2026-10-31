@@ -270,6 +270,45 @@ index 0000000..ae67329
 +    );
 +  }
 +}
+diff --git a/app/api/resume-policy/route.ts b/app/api/resume-policy/route.ts
+new file mode 100644
+index 0000000..ce9a661
+--- /dev/null
++++ b/app/api/resume-policy/route.ts
+@@ -0,0 +1,33 @@
++import { NextResponse } from "next/server";
++import { readResumePolicy, writeResumePolicy, type ResumePolicy } from "@/lib/resume-policy";
++import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
++
++export const dynamic = "force-dynamic";
++
++export async function GET() {
++  return NextResponse.json({ resumePolicy: readResumePolicy() });
++}
++
++export async function PUT(req: Request) {
++  if (!isApiRequestAllowed(req)) {
++    return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
++  }
++  if (!hasJsonContentType(req)) {
++    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
++  }
++
++  let body: unknown;
++  try {
++    body = await req.json();
++  } catch {
++    return NextResponse.json({ error: "Invalid JSON" }, { status: 400 });
++  }
++
++  const { resumePolicy } = (body as { resumePolicy?: unknown }) ?? {};
++  if (resumePolicy !== "manual" && resumePolicy !== "silent" && resumePolicy !== "prompt") {
++    return NextResponse.json({ error: "resumePolicy must be 'manual', 'silent', or 'prompt'" }, { status: 400 });
++  }
++
++  writeResumePolicy(resumePolicy as ResumePolicy);
++  return NextResponse.json({ resumePolicy });
++}
 diff --git a/app/api/sessions/[id]/auto-name/route.ts b/app/api/sessions/[id]/auto-name/route.ts
 index 84b14ad..5479c95 100644
 --- a/app/api/sessions/[id]/auto-name/route.ts
@@ -1753,7 +1792,7 @@ index 9a0a1b7..621fe63 100644
                    }}
                    onMouseEnter={(e) => {
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..eeb408f 100644
+index ef7a23f..67e727e 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
@@ -1764,7 +1803,15 @@ index ef7a23f..eeb408f 100644
  import { dropMentionText, splitDroppedItems, uploadFiles, type DroppedItem } from "@/lib/file-upload-client";
  import { MessageView } from "./MessageView";
  import { MarkdownBody } from "./MarkdownBody";
-@@ -293,7 +294,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -28,6 +29,7 @@ import type { StreamingStore } from "@/lib/streaming-message";
+ import { useDragDrop } from "@/hooks/useDragDrop";
+ import { useIsMobile } from "@/hooks/useIsMobile";
+ import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
++import { useResumePolicy } from "@/hooks/useResumePolicy";
+ import type { SessionStatsInfo } from "@/lib/pi-types";
+ import type { AppUpdateResponse } from "@/lib/api-types";
+ import type { ToolEntry } from "@/lib/tool-presets";
+@@ -293,7 +295,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      showScrollToBottom,
      sessionIdRef, scrollContainerRef,
      lastUserMsgRef, promptAnchorActive,
@@ -1773,7 +1820,7 @@ index ef7a23f..eeb408f 100644
      handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
      dismissCompactError,
      handleRecallQueue,
-@@ -729,11 +730,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -729,11 +731,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        sessionStats.toolCalls,
        sessionStats.toolResults,
        sessionStats.totalMessages,
@@ -1790,7 +1837,7 @@ index ef7a23f..eeb408f 100644
        sessionStats.cost ?? 0,
        sessionStats.totalActiveMs ?? 0,
      ].join("|")
-@@ -788,18 +789,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -788,18 +790,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      }
    }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
  
@@ -1817,10 +1864,13 @@ index ef7a23f..eeb408f 100644
  
    const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
  
-@@ -947,11 +954,42 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -947,11 +955,60 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
      : null;
  
++  const { resumePolicy } = useResumePolicy();
++  const autoResumeDoneRef = useRef<string | null>(null);
++
 +  const canResume = useMemo(() => {
 +    if (sessionBusy || isStreaming) return false;
 +    if (!messages.length) return false;
@@ -1848,6 +1898,21 @@ index ef7a23f..eeb408f 100644
 +    return false;
 +  }, [sessionBusy, isStreaming, messages, session?.relation]);
 +
++  useEffect(() => {
++    if (resumePolicy !== "silent") return;
++    if (!canResume || sessionBusy || isStreaming) return;
++    const sid = session?.id;
++    if (!sid || autoResumeDoneRef.current === sid) return;
++
++    // Never auto-resume after an error
++    const lastMsg = [...messages].reverse().find((m) => m.role === "assistant" || m.role === "user" || m.role === "toolResult");
++    if (lastMsg?.role === "assistant" && (lastMsg as any).stopReason === "error") return;
++    if (session?.relation?.kind === "subagent" && session.relation.status === "failed") return;
++
++    autoResumeDoneRef.current = sid;
++    handleResume();
++  }, [resumePolicy, canResume, sessionBusy, isStreaming, session?.id, messages, session?.relation, handleResume]);
++
    const chatInputElement = (
      <ChatInput
        ref={chatInputRef}
@@ -1860,7 +1925,7 @@ index ef7a23f..eeb408f 100644
        onSteer={agentRunning ? handleSteer : undefined}
        onFollowUp={agentRunning ? handleFollowUp : undefined}
        onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined}
-@@ -966,12 +1004,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -966,12 +1023,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        modelSwitching={modelSwitching}
        defaultModel={defaultModel}
        onSetDefaultModel={handleSetDefaultModel}
@@ -1879,7 +1944,7 @@ index ef7a23f..eeb408f 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1153,19 +1191,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1153,19 +1210,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
@@ -2497,10 +2562,26 @@ index f96a924..e7a0008 100644
            <span className="session-tree-title-base">{forkTitle.base}</span>
            <span className="session-tree-title-suffix">{forkTitle.suffix}</span>
 diff --git a/components/SettingsPanel.tsx b/components/SettingsPanel.tsx
-index c5f4676..1c64682 100644
+index c5f4676..8d6d08a 100644
 --- a/components/SettingsPanel.tsx
 +++ b/components/SettingsPanel.tsx
-@@ -221,7 +221,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+@@ -14,6 +14,7 @@ import {
+   useChatAppearance,
+ } from "@/hooks/useChatAppearance";
+ import { useEnterSendMode, setEnterSendMode } from "@/hooks/useEnterSendMode";
++import { useResumePolicy } from "@/hooks/useResumePolicy";
+ import { useFilesPlacement, setFilesPlacement } from "@/hooks/useFilesPlacement";
+ import { sendAgentCommand } from "@/lib/agent-client";
+ import type { ProjectTrustStatus, ToolSettingsResponse } from "@/lib/api-types";
+@@ -79,6 +80,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+   const { preference, setThemePreference } = useTheme();
+   const { width: chatContentWidth, setWidth: setChatContentWidth, fontSize, setFontSize } = useChatAppearance();
+   const enterSendMode = useEnterSendMode();
++  const { resumePolicy, setResumePolicy } = useResumePolicy();
+   const filesPlacement = useFilesPlacement();
+   const [shellSettings, setShellSettings] = useState<ToolSettingsResponse | null>(null);
+   const [shellSaving, setShellSaving] = useState(false);
+@@ -221,7 +223,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
                  key={option.id}
                  className="settings-theme-option"
                  data-system={option.id === "auto" || undefined}
@@ -2509,7 +2590,60 @@ index c5f4676..1c64682 100644
                >
                  <input
                    type="radio"
-@@ -515,7 +515,7 @@ export function SettingsPanel({
+@@ -366,6 +368,44 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+               </label>
+             </div>
+           </div>
++          <div className="settings-chat-option settings-chat-switch-option" role="radiogroup" aria-label={t("settings.resumePolicy")}>
++            <span>{t("settings.resumePolicy")}</span>
++            <div className="settings-send-mode-options">
++              <label className="settings-send-mode-option">
++                <input
++                  type="radio"
++                  name="resume-policy"
++                  value="manual"
++                  checked={resumePolicy === "manual"}
++                  onChange={() => void setResumePolicy("manual")}
++                  className="sr-only"
++                />
++                <span className="settings-send-mode-label">{t("settings.resumePolicyManual")}</span>
++              </label>
++              <label className="settings-send-mode-option">
++                <input
++                  type="radio"
++                  name="resume-policy"
++                  value="silent"
++                  checked={resumePolicy === "silent"}
++                  onChange={() => void setResumePolicy("silent")}
++                  className="sr-only"
++                />
++                <span className="settings-send-mode-label">{t("settings.resumePolicySilent")}</span>
++              </label>
++              <label className="settings-send-mode-option">
++                <input
++                  type="radio"
++                  name="resume-policy"
++                  value="prompt"
++                  checked={resumePolicy === "prompt"}
++                  onChange={() => void setResumePolicy("prompt")}
++                  className="sr-only"
++                />
++                <span className="settings-send-mode-label">{t("settings.resumePolicyPrompt")}</span>
++              </label>
++            </div>
++          </div>
+           <div className="settings-chat-option settings-chat-switch-option">
+             <span>{t("settings.cacheMissNotices")}</span>
+             <ConfigSwitch
+@@ -377,6 +417,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+             />
+           </div>
+         </div>
++        <p id="settings-resume-policy-description" className="settings-general-description">{t("settings.resumePolicyDescription")}</p>
+         <p id="settings-cache-miss-notices-description" className="settings-general-description">{t("settings.cacheMissNoticesDescription")}</p>
+         {cacheMissNoticesError && <p role="alert" className="settings-general-error">{cacheMissNoticesError}</p>}
+       </section>
+@@ -515,7 +556,7 @@ export function SettingsPanel({
    onProjectTrustChanged,
  }: Props) {
    const { t } = useI18n();
@@ -2518,7 +2652,7 @@ index c5f4676..1c64682 100644
    const [mountedSections, setMountedSections] = useState<ReadonlySet<SettingsSection>>(
      () => new Set([section]),
    );
-@@ -524,7 +524,6 @@ export function SettingsPanel({
+@@ -524,7 +565,6 @@ export function SettingsPanel({
      { id: "general", label: t("settings.general") },
      { id: "models", label: t("common.models") },
      { id: "skills", label: t("common.skills") },
@@ -2632,8 +2766,70 @@ index 6764739..558af7f 100644
      handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
      dismissCompactError,
      handleRecallQueue,
+diff --git a/hooks/useResumePolicy.ts b/hooks/useResumePolicy.ts
+new file mode 100644
+index 0000000..e47455a
+--- /dev/null
++++ b/hooks/useResumePolicy.ts
+@@ -0,0 +1,56 @@
++import { useState, useEffect, useCallback } from "react";
++import type { ResumePolicy } from "@/lib/resume-policy";
++
++const STORAGE_KEY = "pi-resume-policy";
++
++export function useResumePolicy() {
++  const [resumePolicy, setResumePolicyState] = useState<ResumePolicy>(() => {
++    if (typeof window !== "undefined") {
++      try {
++        const stored = localStorage.getItem(STORAGE_KEY);
++        if (stored === "manual" || stored === "silent" || stored === "prompt") return stored;
++      } catch {}
++    }
++    return "manual";
++  });
++  const [loading, setLoading] = useState(true);
++
++  useEffect(() => {
++    let cancelled = false;
++    fetch("/api/resume-policy")
++      .then((res) => res.json())
++      .then((data) => {
++        if (!cancelled && data.resumePolicy) {
++          setResumePolicyState(data.resumePolicy);
++          try {
++            localStorage.setItem(STORAGE_KEY, data.resumePolicy);
++          } catch {}
++        }
++      })
++      .catch(() => {})
++      .finally(() => {
++        if (!cancelled) setLoading(false);
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, []);
++
++  const setResumePolicy = useCallback(async (nextPolicy: ResumePolicy) => {
++    setResumePolicyState(nextPolicy);
++    try {
++      localStorage.setItem(STORAGE_KEY, nextPolicy);
++    } catch {}
++    try {
++      await fetch("/api/resume-policy", {
++        method: "PUT",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ resumePolicy: nextPolicy }),
++      });
++    } catch (e) {
++      console.error("Failed to update resume policy:", e);
++    }
++  }, []);
++
++  return { resumePolicy, setResumePolicy, loading };
++}
 diff --git a/lib/i18n/messages/en.ts b/lib/i18n/messages/en.ts
-index af91df9..7979e6b 100644
+index af91df9..975a160 100644
 --- a/lib/i18n/messages/en.ts
 +++ b/lib/i18n/messages/en.ts
 @@ -51,6 +51,7 @@ export const enLocale: LocalePlugin = {
@@ -2644,7 +2840,19 @@ index af91df9..7979e6b 100644
      "settings.themeSystem": "System",
      "settings.thinkingDisplay": "Thinking display",
      "settings.thinkingDisplayDescription": "Choose whether model reasoning blocks are expanded when messages load.",
-@@ -185,6 +186,7 @@ export const enLocale: LocalePlugin = {
+@@ -59,6 +60,11 @@ export const enLocale: LocalePlugin = {
+     "settings.enterSendMode": "Send key",
+     "settings.enterSendModeEnter": "Enter",
+     "settings.enterSendModeCtrlEnter": "Ctrl/Cmd+Enter",
++    "settings.resumePolicy": "Resume policy",
++    "settings.resumePolicyDescription": "How interrupted chats and subagents are handled after restart. API errors always require manual continuation.",
++    "settings.resumePolicyManual": "Manual",
++    "settings.resumePolicySilent": "Silent Auto",
++    "settings.resumePolicyPrompt": "Prompt Auto",
+     "settings.quoteSelection": "Show actions for selected text",
+     "settings.sidebar": "Sidebar",
+     "settings.filesPlacement": "File browser",
+@@ -185,6 +191,7 @@ export const enLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "Main agent",
      "agentSwitcher.subagent": "Sub-agent",
@@ -2652,7 +2860,7 @@ index af91df9..7979e6b 100644
      "agentSwitcher.current": "Current",
      "agentSwitcher.count": "{count} sub-agents",
      "agentSwitcher.runningCount": "{count} running",
-@@ -568,6 +570,9 @@ export const enLocale: LocalePlugin = {
+@@ -568,6 +575,9 @@ export const enLocale: LocalePlugin = {
      "chat.modelScopeWarning": "Model scope warning",
      "chat.modelScopeWarnings": "Model scope warnings",
      "chat.send": "Send",
@@ -2663,7 +2871,7 @@ index af91df9..7979e6b 100644
      "chat.askInCurrent": "Ask here",
      "chat.askInNewChat": "Ask in new chat",
 diff --git a/lib/i18n/messages/zh-CN.ts b/lib/i18n/messages/zh-CN.ts
-index 28d0592..c06bfac 100644
+index 28d0592..6938709 100644
 --- a/lib/i18n/messages/zh-CN.ts
 +++ b/lib/i18n/messages/zh-CN.ts
 @@ -51,6 +51,7 @@ export const zhCNLocale: LocalePlugin = {
@@ -2674,7 +2882,19 @@ index 28d0592..c06bfac 100644
      "settings.themeSystem": "跟随系统",
      "settings.thinkingDisplay": "思考过程显示",
      "settings.thinkingDisplayDescription": "选择消息加载时模型思考块是否默认展开。",
-@@ -185,6 +186,7 @@ export const zhCNLocale: LocalePlugin = {
+@@ -59,6 +60,11 @@ export const zhCNLocale: LocalePlugin = {
+     "settings.enterSendMode": "发送按键",
+     "settings.enterSendModeEnter": "Enter",
+     "settings.enterSendModeCtrlEnter": "Ctrl/Cmd+Enter",
++    "settings.resumePolicy": "恢复策略",
++    "settings.resumePolicyDescription": "重启后如何处理中断的对话和子代理。API 错误始终需要手动继续。",
++    "settings.resumePolicyManual": "手动",
++    "settings.resumePolicySilent": "静默自动",
++    "settings.resumePolicyPrompt": "提示自动",
+     "settings.quoteSelection": "选中文字时显示提问浮窗",
+     "settings.sidebar": "侧边栏",
+     "settings.filesPlacement": "文件浏览器",
+@@ -185,6 +191,7 @@ export const zhCNLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
@@ -2682,7 +2902,7 @@ index 28d0592..c06bfac 100644
      "agentSwitcher.current": "当前",
      "agentSwitcher.count": "{count} 个子 Agent",
      "agentSwitcher.runningCount": "{count} 个运行中",
-@@ -568,6 +570,9 @@ export const zhCNLocale: LocalePlugin = {
+@@ -568,6 +575,9 @@ export const zhCNLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型范围警告",
      "chat.modelScopeWarnings": "模型范围警告",
      "chat.send": "发送",
@@ -2693,7 +2913,7 @@ index 28d0592..c06bfac 100644
      "chat.askInCurrent": "在当前对话询问",
      "chat.askInNewChat": "在新对话询问",
 diff --git a/lib/i18n/messages/zh-TW.ts b/lib/i18n/messages/zh-TW.ts
-index 2eb4400..de12e86 100644
+index 2eb4400..31836f7 100644
 --- a/lib/i18n/messages/zh-TW.ts
 +++ b/lib/i18n/messages/zh-TW.ts
 @@ -51,6 +51,7 @@ export const zhTWLocale: LocalePlugin = {
@@ -2704,7 +2924,19 @@ index 2eb4400..de12e86 100644
      "settings.themeSystem": "跟隨系統",
      "settings.thinkingDisplay": "思考過程顯示",
      "settings.thinkingDisplayDescription": "選擇訊息載入時模型思考區塊是否預設展開。",
-@@ -185,6 +186,7 @@ export const zhTWLocale: LocalePlugin = {
+@@ -59,6 +60,11 @@ export const zhTWLocale: LocalePlugin = {
+     "settings.enterSendMode": "傳送按鍵",
+     "settings.enterSendModeEnter": "Enter",
+     "settings.enterSendModeCtrlEnter": "Ctrl/Cmd+Enter",
++    "settings.resumePolicy": "恢復策略",
++    "settings.resumePolicyDescription": "重啟後如何處理中斷的對話和子代理。API 錯誤始終需要手動繼續。",
++    "settings.resumePolicyManual": "手動",
++    "settings.resumePolicySilent": "靜默自動",
++    "settings.resumePolicyPrompt": "提示自動",
+     "settings.quoteSelection": "選取文字時顯示提問浮窗",
+     "settings.sidebar": "側邊欄",
+     "settings.filesPlacement": "檔案瀏覽器",
+@@ -185,6 +191,7 @@ export const zhTWLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
@@ -2712,7 +2944,7 @@ index 2eb4400..de12e86 100644
      "agentSwitcher.current": "目前",
      "agentSwitcher.count": "{count} 個子 Agent",
      "agentSwitcher.runningCount": "{count} 個執行中",
-@@ -568,6 +570,9 @@ export const zhTWLocale: LocalePlugin = {
+@@ -568,6 +575,9 @@ export const zhTWLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型範圍警告",
      "chat.modelScopeWarnings": "模型範圍警告",
      "chat.send": "傳送",
@@ -2757,7 +2989,7 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..5068091
+index 0000000..db72c31
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
 @@ -0,0 +1,1518 @@
@@ -3440,7 +3672,7 @@ index 0000000..5068091
 +interface SocketRequest {
 +  kind: "request";
 +  id: number;
-+  action: "list-agents" | "attach" | "start" | "say" | "tell-main" | "answer" | "interrupt" | "withdraw" | "complete";
++  action: "list-agents" | "attach" | "start" | "say" | "tell-main" | "answer" | "interrupt" | "withdraw" | "complete" | "continue";
 +  text?: string;
 +  cwd?: string;
 +  images?: any[];
@@ -3807,7 +4039,7 @@ index 0000000..5068091
 +        this._isStreaming = true;
 +        this.emitAgentEvent({ type: "agent_start" });
 +        try {
-+          return await this.client.request("say", "Continue your task.");
++          return await this.client.request("continue");
 +        } catch (err) {
 +          this._isStreaming = false;
 +          this.emitAgentEvent({ type: "agent_end" });
@@ -4325,6 +4557,105 @@ index 4695506..bcf6b4b 100644
  export const SIDEBAR_MAX_WIDTH = 480;
  
  export const RIGHT_PANEL_FALLBACK_WIDTH = 560;
+diff --git a/lib/resume-policy.ts b/lib/resume-policy.ts
+new file mode 100644
+index 0000000..92478f0
+--- /dev/null
++++ b/lib/resume-policy.ts
+@@ -0,0 +1,93 @@
++import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
++import { homedir } from "node:os";
++import { join, resolve } from "node:path";
++
++export type ResumePolicy = "manual" | "silent" | "prompt";
++
++export function getOptchatDir(): string {
++  return process.env.OPTCHAT_HOME ? resolve(process.env.OPTCHAT_HOME) : join(homedir(), ".optchat");
++}
++
++export function listOptchatProfiles(): string[] {
++  const root = join(getOptchatDir(), "profiles");
++  if (!existsSync(root)) return ["default"];
++  try {
++    const list = readdirSync(root, { withFileTypes: true })
++      .filter((f) => f.isDirectory() && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(f.name))
++      .map((f) => f.name)
++      .sort();
++    return list.length > 0 ? list : ["default"];
++  } catch {
++    return ["default"];
++  }
++}
++
++export function getAgentDir(): string {
++  const custom = process.env.PI_CODING_AGENT_DIR;
++  if (custom) {
++    return custom.startsWith("~/") ? join(homedir(), custom.slice(2)) : custom;
++  }
++  return join(homedir(), ".pi", "agent");
++}
++
++export function readResumePolicy(): ResumePolicy {
++  // 1. Check ~/.pi/agent/settings.json
++  const settingsFile = join(getAgentDir(), "settings.json");
++  try {
++    if (existsSync(settingsFile)) {
++      const data = JSON.parse(readFileSync(settingsFile, "utf8"));
++      if (data.resumePolicy === "manual" || data.resumePolicy === "silent" || data.resumePolicy === "prompt") {
++        return data.resumePolicy;
++      }
++    }
++  } catch {}
++
++  // 2. Check default OptChat profile config.json
++  try {
++    const defaultProfileConfig = join(getOptchatDir(), "profiles", "default", "config.json");
++    if (existsSync(defaultProfileConfig)) {
++      const data = JSON.parse(readFileSync(defaultProfileConfig, "utf8"));
++      if (data.resumePolicy === "manual" || data.resumePolicy === "silent" || data.resumePolicy === "prompt") {
++        return data.resumePolicy;
++      }
++    }
++  } catch {}
++
++  return "manual";
++}
++
++export function writeResumePolicy(policy: ResumePolicy): void {
++  // 1. Write to ~/.pi/agent/settings.json
++  try {
++    const agentDir = getAgentDir();
++    if (!existsSync(agentDir)) mkdirSync(agentDir, { recursive: true });
++    const settingsFile = join(agentDir, "settings.json");
++    let settings: Record<string, unknown> = {};
++    if (existsSync(settingsFile)) {
++      try {
++        settings = JSON.parse(readFileSync(settingsFile, "utf8"));
++      } catch {}
++    }
++    settings.resumePolicy = policy;
++    writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + "\n", "utf8");
++  } catch (err) {
++    console.warn("Could not write resumePolicy to settings.json:", err);
++  }
++
++  // 2. Write to all OptChat profile configs
++  try {
++    const profiles = listOptchatProfiles();
++    for (const p of profiles) {
++      const configFile = join(getOptchatDir(), "profiles", p, "config.json");
++      if (existsSync(configFile)) {
++        try {
++          const config = JSON.parse(readFileSync(configFile, "utf8"));
++          config.resumePolicy = policy;
++          writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n", "utf8");
++        } catch {}
++      }
++    }
++  } catch (err) {
++    console.warn("Could not write resumePolicy to profile configs:", err);
++  }
++}
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
 index 5119d66..2e53220 100644
 --- a/lib/rpc-manager.ts
