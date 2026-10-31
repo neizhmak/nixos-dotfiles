@@ -812,10 +812,10 @@ index e11f508..9ed98f0 100644
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
 diff --git a/src/transcript.ts b/src/transcript.ts
-index eac10ad..433050e 100644
+index eac10ad..bf59af6 100644
 --- a/src/transcript.ts
 +++ b/src/transcript.ts
-@@ -221,3 +221,34 @@ export function refreshedRun(run: readonly AgentMessage[], keep: number, note: s
+@@ -221,3 +221,47 @@ export function refreshedRun(run: readonly AgentMessage[], keep: number, note: s
    const content = typeof task.content === 'string' ? [{ type: 'text' as const, text: task.content }] : task.content;
    return [{ ...task, content: [...content, { type: 'text' as const, text: `\n\n${note}` }] }, ...run.slice(keep)];
  }
@@ -826,6 +826,10 @@ index eac10ad..433050e 100644
 +  let end = normalized.length;
 +  while (end > 0) {
 +    const last = normalized[end - 1];
++    if (last.role === 'system') {
++      end--;
++      continue;
++    }
 +    const isCompletedAssistant =
 +      last.role === 'assistant' &&
 +      last.stopReason === 'stop' &&
@@ -836,18 +840,27 @@ index eac10ad..433050e 100644
 +      break;
 +    }
 +  }
-+  let start = end;
++
++  // Find the last completed assistant response before end.
++  let lastCompletedAssistantIdx = -1;
 +  for (let i = end - 1; i >= 0; i--) {
 +    const m = normalized[i];
-+    if (m.role === 'system') break;
-+    if (m.role === 'assistant') {
-+      const hasToolCall = m.content.some(b => b.type === 'toolCall');
-+      if (m.stopReason !== 'toolUse' && !hasToolCall) {
-+        break;
-+      }
++    if (m.role === 'assistant' && m.stopReason === 'stop' && Boolean(m.content?.length)) {
++      lastCompletedAssistantIdx = i;
++      break;
 +    }
-+    start = i;
 +  }
++
++  // Current run starts at the first user message after the last completed assistant.
++  let start = -1;
++  for (let i = lastCompletedAssistantIdx + 1; i < end; i++) {
++    if (normalized[i].role === 'user') {
++      start = i;
++      break;
++    }
++  }
++
++  if (start === -1) return [];
 +  return normalized.slice(start, end).filter(m => m.role !== 'system');
 +}
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts

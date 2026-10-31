@@ -6256,13 +6256,13 @@ index 0000000..a329c3c
 +});
 diff --git a/lib/optchat-continue-after-restart.test.mjs b/lib/optchat-continue-after-restart.test.mjs
 new file mode 100644
-index 0000000..2c0f0c2
+index 0000000..4f59feb
 --- /dev/null
 +++ b/lib/optchat-continue-after-restart.test.mjs
-@@ -0,0 +1,157 @@
-+import test from 'node:test';
+@@ -0,0 +1,431 @@
++import test, { describe } from 'node:test';
 +import assert from 'node:assert/strict';
-+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
++import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 +import { tmpdir } from 'node:os';
 +import { join } from 'node:path';
 +import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
@@ -6278,12 +6278,12 @@ index 0000000..2c0f0c2
 +  },
 +});
 +
-+const { handleOptchatAgentPost, ensureMainOptchatSession } = await jiti.import('./optchat-bridge.ts');
-+const { startRpcSession, getRpcSession } = await jiti.import('./rpc-manager.ts');
++const { ensureMainOptchatSession } = await jiti.import('./optchat-bridge.ts');
++const { startRpcSession } = await jiti.import('./rpc-manager.ts');
 +const { createProfile, loadConfig, profilePath, saveConfig } = await jiti.import('/home/nixos/workspaces/pi-optchat/src/profiles.ts');
 +
-+test('continue from interrupted toolUse assistant message succeeds, while completed stop assistant message is rejected', async () => {
-+  const testRoot = mkdtempSync(join(tmpdir(), 'optchat-continue-tooluse-test-'));
++function setupTestEnvironment() {
++  const testRoot = mkdtempSync(join(tmpdir(), 'optchat-continue-suite-'));
 +  const origOptchatHome = process.env.OPTCHAT_HOME;
 +  const origPiDir = process.env.PI_CODING_AGENT_DIR;
 +  process.env.OPTCHAT_HOME = join(testRoot, 'optchat');
@@ -6314,11 +6314,6 @@ index 0000000..2c0f0c2
 +    ],
 +  });
 +
-+  // Response for the continuation
-+  faux.setResponses([
-+    fauxAssistantMessage([{ type: 'text', text: 'Service restarted successfully, continuing work.' }]),
-+  ]);
-+
 +  globalThis.__testFaux = faux;
 +  mkdirSync(join(process.env.PI_CODING_AGENT_DIR, 'extensions'), { recursive: true });
 +  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'extensions', 'faux.ts'), `
@@ -6328,6 +6323,10 @@ index 0000000..2c0f0c2
 +  }
 +}
 +`);
++
++  // Symlink pi-optchat into extensions so OptChat lifecycle hooks and context_with_system are active
++  symlinkSync('/home/nixos/workspaces/pi-optchat', join(process.env.PI_CODING_AGENT_DIR, 'extensions', 'pi-optchat'));
++
 +  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({
 +    providers: {
 +      faux: {
@@ -6358,6 +6357,246 @@ index 0000000..2c0f0c2
 +    faux: { type: 'api_key', key: 'synthetic' },
 +  }));
 +
++  const cleanup = () => {
++    delete globalThis.__testFaux;
++    process.env.OPTCHAT_HOME = origOptchatHome;
++    process.env.PI_CODING_AGENT_DIR = origPiDir;
++    rmSync(testRoot, { recursive: true, force: true });
++  };
++
++  return { testRoot, faux, cleanup };
++}
++
++describe('OptChat Continue suite', { concurrency: false }, () => {
++test('continue after self-restart tool execution (toolResult + system tool declarations + aborted assistant)', async () => {
++  const { testRoot, faux, cleanup } = setupTestEnvironment();
++  try {
++    faux.setResponses([
++      fauxAssistantMessage([{ type: 'text', text: 'Continuing work after service restart and toolResult.' }]),
++    ]);
++
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, 'sessions');
++    const main = ensureMainOptchatSession(sessionsDir, 'default');
++
++    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
++    const inner = session.inner;
++
++    // Track extension errors
++    const errors = [];
++    const origCreateContext = inner.extensionRunner.createContext.bind(inner.extensionRunner);
++    inner.extensionRunner.createContext = function () {
++      const ctx = origCreateContext();
++      return {
++        ...ctx,
++        ui: {
++          ...ctx.ui,
++          notify(msg, level) {
++            if (level === 'error') errors.push(msg);
++            ctx.ui.notify?.(msg, level);
++          },
++        },
++      };
++    };
++
++    // Simulate history: prior turn, current turn with tool call, toolResult, system tool change, and aborted assistant
++    inner.agent.state.messages.push(
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'First request' }],
++        timestamp: Date.now() - 5000,
++      },
++      {
++        role: 'assistant',
++        content: [{ type: 'text', text: 'First answer complete' }],
++        stopReason: 'stop',
++        timestamp: Date.now() - 4000,
++      },
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'Please restart service via xonsh' }],
++        timestamp: Date.now() - 3000,
++      },
++      {
++        role: 'assistant',
++        content: [
++          { type: 'toolCall', id: 'call_1', name: 'xonsh', arguments: { command: 'sudo systemctl restart pi-web' } },
++        ],
++        stopReason: 'toolUse',
++        timestamp: Date.now() - 2000,
++      },
++      {
++        role: 'toolResult',
++        toolCallId: 'call_1',
++        toolName: 'xonsh',
++        content: [{ type: 'text', text: 'Restart timer running' }],
++        isError: false,
++        timestamp: Date.now() - 1500,
++      },
++      {
++        role: 'system',
++        content: '',
++        timestamp: Date.now() - 1000,
++        toolsRemoved: [{ name: 'mcp__test' }],
++      },
++      {
++        role: 'assistant',
++        content: [],
++        stopReason: 'error',
++        errorMessage: 'This operation was aborted',
++        timestamp: Date.now() - 500,
++      }
++    );
++
++    // Send continue
++    await session.send({ type: 'continue' });
++
++    for (let i = 0; i < 30; i++) {
++      if (!session.isRunning()) break;
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    assert.equal(session.isRunning(), false, 'Continuation should settle');
++
++    // Must NOT emit "OptChat has no current user message"
++    assert.equal(errors.length, 0, `Expected 0 extension errors, got: ${errors.join(', ')}`);
++
++    const lastMsg = inner.agent.state.messages[inner.agent.state.messages.length - 1];
++    assert.equal(lastMsg.role, 'assistant');
++    assert.equal(lastMsg.stopReason, 'stop');
++    assert.equal(lastMsg.content[0].text, 'Continuing work after service restart and toolResult.');
++
++    await session.shutdown();
++  } finally {
++    cleanup();
++  }
++});
++
++test('continue after user abort mid-stream (prunes aborted assistant and resumes)', async () => {
++  const { testRoot, faux, cleanup } = setupTestEnvironment();
++  try {
++    faux.setResponses([
++      fauxAssistantMessage([{ type: 'text', text: 'Resumed after user aborted mid-stream.' }]),
++    ]);
++
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, 'sessions');
++    const main = ensureMainOptchatSession(sessionsDir, 'default');
++
++    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
++    const inner = session.inner;
++
++    const errors = [];
++    const origCreateContext = inner.extensionRunner.createContext.bind(inner.extensionRunner);
++    inner.extensionRunner.createContext = function () {
++      const ctx = origCreateContext();
++      return {
++        ...ctx,
++        ui: {
++          ...ctx.ui,
++          notify(msg, level) {
++            if (level === 'error') errors.push(msg);
++            ctx.ui.notify?.(msg, level);
++          },
++        },
++      };
++    };
++
++    inner.agent.state.messages.push(
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'Generate an essay' }],
++        timestamp: Date.now() - 2000,
++      },
++      {
++        role: 'assistant',
++        content: [{ type: 'text', text: 'Partial text before user pressed Esc...' }],
++        stopReason: 'aborted',
++        timestamp: Date.now() - 1000,
++      }
++    );
++
++    await session.send({ type: 'continue' });
++
++    for (let i = 0; i < 30; i++) {
++      if (!session.isRunning()) break;
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    assert.equal(session.isRunning(), false);
++    assert.equal(errors.length, 0, `Expected 0 extension errors, got: ${errors.join(', ')}`);
++
++    const lastMsg = inner.agent.state.messages[inner.agent.state.messages.length - 1];
++    assert.equal(lastMsg.role, 'assistant');
++    assert.equal(lastMsg.stopReason, 'stop');
++    assert.equal(lastMsg.content[0].text, 'Resumed after user aborted mid-stream.');
++
++    await session.shutdown();
++  } finally {
++    cleanup();
++  }
++});
++
++test('multiple consecutive continue attempts work properly without desync', async () => {
++  const { testRoot, faux, cleanup } = setupTestEnvironment();
++  try {
++    faux.setResponses([
++      fauxAssistantMessage([{ type: 'text', text: 'Final complete answer.' }]),
++    ]);
++
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, 'sessions');
++    const main = ensureMainOptchatSession(sessionsDir, 'default');
++
++    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
++    const inner = session.inner;
++
++    // Simulate multi-turn with tool result followed by interrupted assistant error
++    inner.agent.state.messages.push(
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'Multi-step task' }],
++        timestamp: Date.now() - 3000,
++      },
++      {
++        role: 'assistant',
++        content: [{ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'a.txt' } }],
++        stopReason: 'toolUse',
++        timestamp: Date.now() - 2000,
++      },
++      {
++        role: 'toolResult',
++        toolCallId: 'c1',
++        toolName: 'read',
++        content: [{ type: 'text', text: 'a.txt content' }],
++        isError: false,
++        timestamp: Date.now() - 1000,
++      },
++      {
++        role: 'assistant',
++        content: [],
++        stopReason: 'error',
++        errorMessage: 'Connection reset',
++        timestamp: Date.now() - 500,
++      }
++    );
++
++    // Continue should prune the aborted assistant and continue from toolResult
++    await session.send({ type: 'continue' });
++    for (let i = 0; i < 30; i++) {
++      if (!session.isRunning()) break;
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    assert.equal(session.isRunning(), false);
++
++    const lastMsg = inner.agent.state.messages[inner.agent.state.messages.length - 1];
++    assert.equal(lastMsg.role, 'assistant');
++    assert.equal(lastMsg.stopReason, 'stop');
++    assert.equal(lastMsg.content[0].text, 'Final complete answer.');
++
++    await session.shutdown();
++  } finally {
++    cleanup();
++  }
++});
++
++test('continue on truly completed assistant message (stopReason: stop) is rejected cleanly', async () => {
++  const { testRoot, cleanup } = setupTestEnvironment();
 +  try {
 +    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, 'sessions');
 +    const main = ensureMainOptchatSession(sessionsDir, 'default');
@@ -6365,57 +6604,92 @@ index 0000000..2c0f0c2
 +    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
 +    const inner = session.inner;
 +
-+    // 1. Simulate an interrupted assistant message with stopReason: 'toolUse'
-+    inner.agent.state.messages.push({
-+      role: 'user',
-+      content: [{ type: 'text', text: 'Please restart service' }],
-+      timestamp: Date.now(),
-+    });
-+    inner.agent.state.messages.push({
-+      role: 'assistant',
-+      content: [
-+        { type: 'text', text: 'Restarting now...' },
-+        { type: 'toolCall', id: 'call_1', name: 'xonsh', arguments: { command: 'sudo systemctl restart pi-web.service' } },
-+      ],
-+      stopReason: 'toolUse',
-+      timestamp: Date.now(),
-+    });
++    inner.agent.state.messages.push(
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'Hello' }],
++        timestamp: Date.now() - 2000,
++      },
++      {
++        role: 'assistant',
++        content: [{ type: 'text', text: 'Hello there! How can I help?' }],
++        stopReason: 'stop',
++        timestamp: Date.now() - 1000,
++      }
++    );
 +
-+    // 2. Send continue command - should NOT throw "Cannot continue from completed assistant message"
-+    console.log('Sending continue command on toolUse message...');
++    let caught = null;
++    try {
++      await session.send({ type: 'continue' });
++    } catch (err) {
++      caught = err;
++    }
++    assert.ok(caught, 'Should throw when continuing from completed assistant');
++    assert.match(caught.message, /Cannot continue from completed assistant message/);
++
++    await session.shutdown();
++  } finally {
++    cleanup();
++  }
++});
++
++test('continue with mid-turn steering message preserves both user inputs', async () => {
++  const { testRoot, faux, cleanup } = setupTestEnvironment();
++  try {
++    faux.setResponses([
++      fauxAssistantMessage([{ type: 'text', text: 'Completed with steer input.' }]),
++    ]);
++
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, 'sessions');
++    const main = ensureMainOptchatSession(sessionsDir, 'default');
++
++    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
++    const inner = session.inner;
++
++    inner.agent.state.messages.push(
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'Initial user prompt' }],
++        timestamp: Date.now() - 3000,
++      },
++      {
++        role: 'assistant',
++        content: [{ type: 'toolCall', id: 'call_x', name: 'read', arguments: { path: 'x' } }],
++        stopReason: 'toolUse',
++        timestamp: Date.now() - 2000,
++      },
++      {
++        role: 'toolResult',
++        toolCallId: 'call_x',
++        toolName: 'read',
++        content: [{ type: 'text', text: 'result x' }],
++        isError: false,
++        timestamp: Date.now() - 1500,
++      },
++      {
++        role: 'user',
++        content: [{ type: 'text', text: 'Steered correction' }],
++        timestamp: Date.now() - 1000,
++      }
++    );
++
 +    await session.send({ type: 'continue' });
-+
-+    // Wait for the continuation run to settle
 +    for (let i = 0; i < 30; i++) {
 +      if (!session.isRunning()) break;
 +      await new Promise((r) => setTimeout(r, 50));
 +    }
-+    assert.equal(session.isRunning(), false, 'Session continuation should settle');
++    assert.equal(session.isRunning(), false);
 +
 +    const lastMsg = inner.agent.state.messages[inner.agent.state.messages.length - 1];
-+    console.log('After continuation, last message:', lastMsg.role, lastMsg.stopReason, lastMsg.errorMessage, lastMsg.content);
 +    assert.equal(lastMsg.role, 'assistant');
 +    assert.equal(lastMsg.stopReason, 'stop');
-+    assert.equal(lastMsg.content[0].text, 'Service restarted successfully, continuing work.');
-+
-+    // 3. Now verify that attempting continue on a truly completed assistant message ('stop') is rejected
-+    let completedError = null;
-+    try {
-+      await session.send({ type: 'continue' });
-+    } catch (err) {
-+      completedError = err;
-+    }
-+    assert.ok(completedError, 'Should reject continue when assistant message has stopReason stop');
-+    assert.match(completedError.message, /Cannot continue from completed assistant message/);
-+    console.log('Completed message rejection confirmed:', completedError.message);
++    assert.equal(lastMsg.content[0].text, 'Completed with steer input.');
 +
 +    await session.shutdown();
 +  } finally {
-+    delete globalThis.__testFaux;
-+    process.env.OPTCHAT_HOME = origOptchatHome;
-+    process.env.PI_CODING_AGENT_DIR = origPiDir;
-+    rmSync(testRoot, { recursive: true, force: true });
++    cleanup();
 +  }
++});
 +});
 diff --git a/lib/optchat-main-abort-continue.test.mjs b/lib/optchat-main-abort-continue.test.mjs
 new file mode 100644
