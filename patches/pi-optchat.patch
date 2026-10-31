@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..3b233aa 100644
+index d80e546..324c3de 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -24,6 +24,7 @@ export interface LiveRun {
@@ -241,7 +241,7 @@ index d80e546..3b233aa 100644
          const sent = await this.steer(live, text);
          if (sent !== undefined && sent !== text) guidance.sent = sent;
        } else { live.pendingGuidance.push(guidance); live.wake?.(); } // Waiting, paused or being interrupted: this message starts its next turn.
-@@ -614,20 +719,18 @@ export class Children {
+@@ -614,13 +719,11 @@ export class Children {
      live.requeueing = work;
      return work;
    }
@@ -260,14 +260,6 @@ index d80e546..3b233aa 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-         : `Only ${id}'s parent ${run.parentId} can resume it, and that parent is no longer running. Resume ${run.parentId} instead, or spawn a new subagent.`);
-     }
-     if (this.closing) throw new Error('Profile is closing.');
--    if (this.full(1)) throw new Error(`Profile limit: at most ${this.settings.maxAgents} active agents, including parents and descendants. ${id} can be resumed when one finishes.`);
-+    if (this.full(1)) throw new Error(`Profile limit: at most ${this.settings().maxAgents} active agents, including parents and descendants. ${id} can be resumed when one finishes.`);
-     const manager = savedSession(run);
-     if (!manager?.getEntries().some(e => e.type === 'message')) throw new Error(`The saved transcript of ${id} is missing or unreadable, so it cannot be resumed. Spawn a fresh subagent and give it the context it needs.`);
-     if (!existsSync(run.cwd) || !statSync(run.cwd).isDirectory()) throw new Error(`${id}'s directory ${run.cwd} no longer exists, so it cannot be resumed. Spawn a fresh subagent instead.`);
 @@ -637,24 +740,24 @@ export class Children {
      let reserved = true;
      try {
@@ -321,7 +313,7 @@ index d80e546..3b233aa 100644
 +   * Resumes the main agent's subagents that the last Pi close or crash cut off, according to the resumePolicy.
     */
    async resumeCutOff() {
-+    const policy = (this.settings() as any)?.resumePolicy ?? 'manual';
++    const policy = (this.settings as any)?.resumePolicy ?? 'manual';
 +    if (policy === 'manual') return;
 +
      const cut = [...this.history.records.values()].filter(run => run.cutOff).sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
@@ -366,7 +358,7 @@ index d80e546..3b233aa 100644
 -      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
 +    if (policy === 'prompt' && (!resumed.length && !lines.length)) return;
 +    if (policy === 'prompt') {
-+      await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings().groupReports
++      await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
 +        ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
 +    }
    }
