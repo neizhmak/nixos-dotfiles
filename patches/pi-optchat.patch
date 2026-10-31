@@ -1,7 +1,16 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..84e309a 100644
+index d80e546..2f74760 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
+@@ -13,7 +13,7 @@ import type { ModelChoice } from './compactor.ts';
+ import { cachePayload } from './cache.ts';
+ import { CUT_OFF, RunHistory, isRunning, transition, sessionMessages, savedSession, undelivered, sentText, type Guidance, type RunInfo, type RunState, type FinishReason } from './runs.ts';
+ import { UsageLedger } from './usage.ts';
+-import { fullChat, refreshFraction, textContent } from './transcript.ts';
++import { fullChat, refreshFraction, reportReceipt, textContent } from './transcript.ts';
+ import { Type, type Static } from 'typebox';
+ import { result } from './tools.ts';
+ import { handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
 @@ -24,6 +24,7 @@ export interface LiveRun {
    session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
    tools: Map<string, { name: string; args: unknown; output?: unknown; started: number }>;
@@ -34,7 +43,7 @@ index d80e546..84e309a 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
        this.completions.add(work);
-@@ -396,14 +400,77 @@ export class Children {
+@@ -396,14 +400,82 @@ export class Children {
      try { session.dispose(); } catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
    }
    private directChildren(id: string) { return [...this.running.values()].filter(c => c.info.parentId === id); }
@@ -89,7 +98,12 @@ index d80e546..84e309a 100644
      try {
 -      if (info.connected) await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`);
 +      if (info.connected && info.guidance.filter(g => g.from === 'user').length <= 1) {
-+        await this.report(`[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`);
++        const text = `[${info.id}] User started a connected conversation in ${info.cwd}. That agent is handling this request with the user directly; don't do it yourself. Initial message: ${info.task}\n\nUse tell with this agent ID only if you know something it needs. It stays open between replies and sends a final handoff on completion or disconnect.`;
++        if (this.settings.silentUserSubagents) {
++          this.memory.append('work', text, undefined, reportReceipt(text));
++        } else {
++          await this.report(text);
++        }
 +      }
        // A stop that lands before the first prompt has no turn to abort, so it is honoured here.
        const state: RunState = info.state; // a local, so the loop below still sees later state changes
@@ -115,7 +129,7 @@ index d80e546..84e309a 100644
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -434,23 +501,56 @@ export class Children {
+@@ -434,23 +506,56 @@ export class Children {
            continue;
          }
          const paused = info.state === 'paused';
@@ -176,7 +190,7 @@ index d80e546..84e309a 100644
            continue;
          }
          const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-@@ -466,8 +566,14 @@ export class Children {
+@@ -466,8 +571,14 @@ export class Children {
        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
          : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
      } catch (error) {
@@ -193,7 +207,7 @@ index d80e546..84e309a 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -476,13 +582,13 @@ export class Children {
+@@ -476,13 +587,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -210,7 +224,7 @@ index d80e546..84e309a 100644
            if (unread.length) info.handoff.unread = unread;
            transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
            this.save(info);
-@@ -494,10 +600,13 @@ export class Children {
+@@ -494,10 +605,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -227,7 +241,7 @@ index d80e546..84e309a 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -538,26 +647,26 @@ export class Children {
+@@ -538,26 +652,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
@@ -260,7 +274,7 @@ index d80e546..84e309a 100644
    }
    /**
     * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
-@@ -574,7 +683,8 @@ export class Children {
+@@ -574,7 +688,8 @@ export class Children {
      live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
      const texts = new Set(guidance.map(sentText));
      // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
@@ -270,7 +284,7 @@ index d80e546..84e309a 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -591,10 +701,17 @@ export class Children {
+@@ -591,10 +706,17 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -292,7 +306,7 @@ index d80e546..84e309a 100644
      }
      live.info.guidance.splice(live.info.guidance.indexOf(guidance), 1); this.save(live.info);
      return guidance.text;
-@@ -606,21 +723,28 @@ export class Children {
+@@ -606,21 +728,28 @@ export class Children {
      live.steering = sent.catch(() => undefined);
      return sent;
    }
@@ -330,7 +344,7 @@ index d80e546..84e309a 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -637,24 +761,24 @@ export class Children {
+@@ -637,24 +766,24 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -361,7 +375,7 @@ index d80e546..84e309a 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -662,35 +786,57 @@ export class Children {
+@@ -662,35 +791,57 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
@@ -434,7 +448,7 @@ index d80e546..84e309a 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -698,11 +844,19 @@ export class Children {
+@@ -698,11 +849,19 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -455,7 +469,20 @@ index d80e546..84e309a 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -805,8 +959,11 @@ export class Children {
+@@ -751,7 +910,11 @@ export class Children {
+       handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
+       run.report = handoff.text; this.save(run);
+     }
+-    await this.report(handoff.text, { once: true });
++    if (this.settings.silentUserSubagents) {
++      this.memory.append('work', handoff.text, undefined, reportReceipt(handoff.text));
++    } else {
++      await this.report(handoff.text, { once: true });
++    }
+     handoff.delivered = true; this.save(run);
+   }
+   /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
+@@ -805,8 +968,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -469,7 +496,7 @@ index d80e546..84e309a 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -845,8 +1002,12 @@ export class Children {
+@@ -845,8 +1011,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -485,7 +512,7 @@ index d80e546..84e309a 100644
      await Promise.allSettled(this.launches);
      await Promise.allSettled(this.completions);
 diff --git a/src/index.ts b/src/index.ts
-index c9caf4e..9907244 100644
+index c9caf4e..55b4c0f 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -126,8 +126,12 @@ export default function optchat(pi: ExtensionAPI) {
@@ -524,6 +551,15 @@ index c9caf4e..9907244 100644
        const sessionId = ctx.sessionManager.getSessionId();
        const usage = new UsageLedger(dir);
        usage.backfill(ctx.sessionManager.getEntries(), sessionId);
+@@ -245,7 +252,7 @@ export default function optchat(pi: ExtensionAPI) {
+       const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
+       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
+       const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${instructions(dir)}\n\n${IMPORT_GUIDANCE}`,
+-        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => config, hold: holdReports,
++        deliverReport, text => ctx.ui.notify(text, 'error'), dir, { parentSession: sessionId, usage, builtins: () => loadedBuiltins(pi), settings: () => ({ ...config, ...(existsSync(join(dir, 'config.json')) ? loadConfig(dir) : {}) }), hold: holdReports,
+           summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId)) });
+       const loggedReports = new Set(memory.root.map(e => e.receipt));
+       // Reports a crash held back with their unfinished siblings are delivered now, as they are.
 @@ -255,6 +262,10 @@ export default function optchat(pi: ExtensionAPI) {
        rememberProfile(name);
        active = { name, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
@@ -609,16 +645,19 @@ index 2364329..6889433 100644
        } catch { this.warnings.push(`Could not read run metadata: ${file}`); }
      }
 diff --git a/src/settings.ts b/src/settings.ts
-index e11f508..27b95ea 100644
+index e11f508..9ed98f0 100644
 --- a/src/settings.ts
 +++ b/src/settings.ts
-@@ -29,18 +29,25 @@ export const SETTINGS = {
+@@ -29,18 +29,28 @@ export const SETTINGS = {
    refreshAt: { kind: 'percent', label: 'Turn refresh threshold', default: 0.3, min: 0, max: 0.9,
      description: 'When a turn fills this share of the context window, it moves into memory and continues in a fresh window. 0%: off (Victor\'s recipe). OPTCHAT_REFRESH_AT overrides it.',
      applies: 'Applies from the next call and to new or resumed subagents.' },
 +  resumePolicy: { kind: 'select', label: 'Resume policy', default: 'manual' as const,
 +    description: 'How interrupted chats and subagents are handled after restart. manual: Resume button only; silent: silent auto-resume; prompt: auto-resume with prompt and report.',
 +    applies: 'Applies on restart and to cut-off runs.' },
++  silentUserSubagents: { kind: 'toggle', label: 'Quiet user subagents', default: true,
++    description: 'On: subagents started by the user in connected windows save start and completion handoffs directly to memory without interrupting the main chat (recommended). Off: user subagents send messages to the main chat and trigger an assistant reply (standard pi-optchat behavior).',
++    applies: 'Applies to new and ending connected subagents.' },
  } as const;
  
 +export type ResumePolicy = 'manual' | 'silent' | 'prompt';

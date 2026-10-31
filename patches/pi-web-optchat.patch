@@ -807,6 +807,141 @@ index 909cd98..7ea6e4e 100644
          completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        },
        { headers: { "Cache-Control": "no-store" } },
+diff --git a/app/api/silent-user-subagents/route.test.mjs b/app/api/silent-user-subagents/route.test.mjs
+new file mode 100644
+index 0000000..96381c4
+--- /dev/null
++++ b/app/api/silent-user-subagents/route.test.mjs
+@@ -0,0 +1,81 @@
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test from "node:test";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, {
++  alias: { "@": process.cwd() },
++  interopDefault: true,
++  moduleCache: false,
++});
++const { GET, PUT } = await jiti.import("./route.ts");
++const { readSilentUserSubagents, writeSilentUserSubagents } = await jiti.import("@/lib/resume-policy.ts");
++
++test("API /api/silent-user-subagents: reads and updates silentUserSubagents setting", async (t) => {
++  const dir = mkdtempSync(join(tmpdir(), "optchat-silent-api-"));
++  const oldOptHome = process.env.OPTCHAT_HOME;
++  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
++  process.env.OPTCHAT_HOME = dir;
++  process.env.PI_CODING_AGENT_DIR = dir;
++
++  t.after(() => {
++    if (oldOptHome === undefined) delete process.env.OPTCHAT_HOME;
++    else process.env.OPTCHAT_HOME = oldOptHome;
++    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
++    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
++    rmSync(dir, { recursive: true, force: true });
++  });
++
++  // Create default profile config
++  const profDir = join(dir, "profiles", "default");
++  mkdirSync(profDir, { recursive: true });
++  writeFileSync(join(profDir, "config.json"), JSON.stringify({ resumePolicy: "manual" }, null, 2) + "\n");
++
++  // 1. Initial read defaults to true
++  const initialRes = await GET();
++  const initialJson = await initialRes.json();
++  assert.equal(initialJson.enabled, true);
++  assert.equal(readSilentUserSubagents(), true);
++
++  // 2. PUT false (disable our quiet behavior to restore pi-optchat behavior)
++  const putReq = new Request("http://localhost/api/silent-user-subagents", {
++    method: "PUT",
++    headers: {
++      "Content-Type": "application/json",
++      origin: "http://localhost",
++      host: "localhost",
++    },
++    body: JSON.stringify({ enabled: false }),
++  });
++
++  const putRes = await PUT(putReq);
++  assert.equal(putRes.status, 200);
++  const putJson = await putRes.json();
++  assert.equal(putJson.enabled, false);
++  assert.equal(readSilentUserSubagents(), false);
++
++  // Verify written to profile config.json
++  const savedConfig = JSON.parse(readFileSync(join(profDir, "config.json"), "utf8"));
++  assert.equal(savedConfig.silentUserSubagents, false);
++
++  // 3. PUT true (re-enable quiet behavior)
++  const putReq2 = new Request("http://localhost/api/silent-user-subagents", {
++    method: "PUT",
++    headers: {
++      "Content-Type": "application/json",
++      origin: "http://localhost",
++      host: "localhost",
++    },
++    body: JSON.stringify({ enabled: true }),
++  });
++  const putRes2 = await PUT(putReq2);
++  assert.equal(putRes2.status, 200);
++  const putJson2 = await putRes2.json();
++  assert.equal(putJson2.enabled, true);
++  assert.equal(readSilentUserSubagents(), true);
++
++  const savedConfig2 = JSON.parse(readFileSync(join(profDir, "config.json"), "utf8"));
++  assert.equal(savedConfig2.silentUserSubagents, true);
++});
+diff --git a/app/api/silent-user-subagents/route.ts b/app/api/silent-user-subagents/route.ts
+new file mode 100644
+index 0000000..086302b
+--- /dev/null
++++ b/app/api/silent-user-subagents/route.ts
+@@ -0,0 +1,42 @@
++import { NextResponse } from "next/server";
++import { readSilentUserSubagents, writeSilentUserSubagents } from "@/lib/resume-policy";
++import { hasJsonContentType, isApiRequestAllowed } from "@/lib/request-security";
++
++export const dynamic = "force-dynamic";
++
++function errorResponse(error: unknown) {
++  return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
++}
++
++export async function GET() {
++  try {
++    return NextResponse.json({ enabled: readSilentUserSubagents() });
++  } catch (error) {
++    return errorResponse(error);
++  }
++}
++
++export async function PUT(req: Request) {
++  if (!isApiRequestAllowed(req)) {
++    return NextResponse.json({ error: "Untrusted API request" }, { status: 403 });
++  }
++  if (!hasJsonContentType(req)) {
++    return NextResponse.json({ error: "Content-Type must be application/json" }, { status: 415 });
++  }
++  let body: unknown;
++  try {
++    body = await req.json();
++  } catch {
++    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
++  }
++  const enabled = (body as { enabled?: unknown } | null)?.enabled;
++  if (typeof enabled !== "boolean") {
++    return NextResponse.json({ error: "enabled must be a boolean" }, { status: 400 });
++  }
++  try {
++    writeSilentUserSubagents(enabled);
++    return NextResponse.json({ enabled: readSilentUserSubagents() });
++  } catch (error) {
++    return errorResponse(error);
++  }
++}
 diff --git a/app/layout.tsx b/app/layout.tsx
 index 62c25e4..7bbf5be 100644
 --- a/app/layout.tsx
@@ -2628,7 +2763,7 @@ index f96a924..e7a0008 100644
            <span className="session-tree-title-base">{forkTitle.base}</span>
            <span className="session-tree-title-suffix">{forkTitle.suffix}</span>
 diff --git a/components/SettingsPanel.tsx b/components/SettingsPanel.tsx
-index c5f4676..8d6d08a 100644
+index c5f4676..2816da7 100644
 --- a/components/SettingsPanel.tsx
 +++ b/components/SettingsPanel.tsx
 @@ -14,6 +14,7 @@ import {
@@ -2647,7 +2782,56 @@ index c5f4676..8d6d08a 100644
    const filesPlacement = useFilesPlacement();
    const [shellSettings, setShellSettings] = useState<ToolSettingsResponse | null>(null);
    const [shellSaving, setShellSaving] = useState(false);
-@@ -221,7 +223,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+@@ -87,6 +89,9 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+   const [cacheMissNotices, setCacheMissNotices] = useState<boolean | null>(null);
+   const [cacheMissNoticesSaving, setCacheMissNoticesSaving] = useState(false);
+   const [cacheMissNoticesError, setCacheMissNoticesError] = useState<string | null>(null);
++  const [silentUserSubagents, setSilentUserSubagents] = useState<boolean | null>(null);
++  const [silentUserSubagentsSaving, setSilentUserSubagentsSaving] = useState(false);
++  const [silentUserSubagentsError, setSilentUserSubagentsError] = useState<string | null>(null);
+   const [pushRegistering, setPushRegistering] = useState(false);
+   const [pushStatus, setPushStatus] = useState<{ kind: "ok" | "error"; message: string } | null>(null);
+   const [webAuthEnabled, setWebAuthEnabled] = useState(false);
+@@ -99,6 +104,12 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+       .then((response) => response.ok ? response.json() : null)
+       .then((data: { enabled?: boolean } | null) => setWebAuthEnabled(data?.enabled === true))
+       .catch(() => {});
++    void fetch("/api/silent-user-subagents")
++      .then((res) => (res.ok ? res.json() : null))
++      .then((data: { enabled?: boolean } | null) => {
++        if (typeof data?.enabled === "boolean") setSilentUserSubagents(data.enabled);
++      })
++      .catch(() => {});
+   }, []);
+ 
+   const logOut = async () => {
+@@ -164,6 +175,25 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+     }
+   };
+ 
++  const toggleSilentUserSubagents = async (enabled: boolean) => {
++    setSilentUserSubagentsSaving(true);
++    setSilentUserSubagentsError(null);
++    try {
++      const res = await fetch("/api/silent-user-subagents", {
++        method: "PUT",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ enabled }),
++      });
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      const data = (await res.json()) as { enabled?: boolean };
++      setSilentUserSubagents(data.enabled ?? enabled);
++    } catch (err) {
++      setSilentUserSubagentsError(String(err));
++    } finally {
++      setSilentUserSubagentsSaving(false);
++    }
++  };
++
+   const togglePowerShell = async (enabled: boolean) => {
+     setShellSaving(true);
+     setShellError(null);
+@@ -221,7 +251,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
                  key={option.id}
                  className="settings-theme-option"
                  data-system={option.id === "auto" || undefined}
@@ -2656,7 +2840,7 @@ index c5f4676..8d6d08a 100644
                >
                  <input
                    type="radio"
-@@ -366,6 +368,44 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+@@ -366,6 +396,44 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
                </label>
              </div>
            </div>
@@ -2701,15 +2885,28 @@ index c5f4676..8d6d08a 100644
            <div className="settings-chat-option settings-chat-switch-option">
              <span>{t("settings.cacheMissNotices")}</span>
              <ConfigSwitch
-@@ -377,6 +417,7 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+@@ -376,7 +444,20 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+               onChange={(enabled) => void toggleCacheMissNotices(enabled)}
              />
            </div>
++          <div className="settings-chat-option settings-chat-switch-option">
++            <span>{t("settings.silentUserSubagents")}</span>
++            <ConfigSwitch
++              checked={silentUserSubagents !== false}
++              loading={(silentUserSubagents === null && !silentUserSubagentsError) || silentUserSubagentsSaving}
++              label={t("settings.silentUserSubagents")}
++              describedBy="settings-silent-user-subagents-description"
++              onChange={(enabled) => void toggleSilentUserSubagents(enabled)}
++            />
++          </div>
          </div>
 +        <p id="settings-resume-policy-description" className="settings-general-description">{t("settings.resumePolicyDescription")}</p>
++        <p id="settings-silent-user-subagents-description" className="settings-general-description">{t("settings.silentUserSubagentsDescription")}</p>
++        {silentUserSubagentsError && <p role="alert" className="settings-general-error">{silentUserSubagentsError}</p>}
          <p id="settings-cache-miss-notices-description" className="settings-general-description">{t("settings.cacheMissNoticesDescription")}</p>
          {cacheMissNoticesError && <p role="alert" className="settings-general-error">{cacheMissNoticesError}</p>}
        </section>
-@@ -515,7 +556,7 @@ export function SettingsPanel({
+@@ -515,7 +596,7 @@ export function SettingsPanel({
    onProjectTrustChanged,
  }: Props) {
    const { t } = useI18n();
@@ -2718,7 +2915,7 @@ index c5f4676..8d6d08a 100644
    const [mountedSections, setMountedSections] = useState<ReadonlySet<SettingsSection>>(
      () => new Set([section]),
    );
-@@ -524,7 +565,6 @@ export function SettingsPanel({
+@@ -524,7 +605,6 @@ export function SettingsPanel({
      { id: "general", label: t("settings.general") },
      { id: "models", label: t("common.models") },
      { id: "skills", label: t("common.skills") },
@@ -2895,7 +3092,7 @@ index 0000000..e47455a
 +  return { resumePolicy, setResumePolicy, loading };
 +}
 diff --git a/lib/i18n/messages/en.ts b/lib/i18n/messages/en.ts
-index af91df9..975a160 100644
+index af91df9..4a2daf2 100644
 --- a/lib/i18n/messages/en.ts
 +++ b/lib/i18n/messages/en.ts
 @@ -51,6 +51,7 @@ export const enLocale: LocalePlugin = {
@@ -2906,7 +3103,7 @@ index af91df9..975a160 100644
      "settings.themeSystem": "System",
      "settings.thinkingDisplay": "Thinking display",
      "settings.thinkingDisplayDescription": "Choose whether model reasoning blocks are expanded when messages load.",
-@@ -59,6 +60,11 @@ export const enLocale: LocalePlugin = {
+@@ -59,6 +60,13 @@ export const enLocale: LocalePlugin = {
      "settings.enterSendMode": "Send key",
      "settings.enterSendModeEnter": "Enter",
      "settings.enterSendModeCtrlEnter": "Ctrl/Cmd+Enter",
@@ -2915,10 +3112,12 @@ index af91df9..975a160 100644
 +    "settings.resumePolicyManual": "Manual",
 +    "settings.resumePolicySilent": "Silent Auto",
 +    "settings.resumePolicyPrompt": "Prompt Auto",
++    "settings.silentUserSubagents": "Quiet user subagents",
++    "settings.silentUserSubagentsDescription": "Save user-created subagents' start and completion handoffs directly to memory without interrupting the main chat or triggering assistant turns. Turn off to restore standard pi-optchat messaging.",
      "settings.quoteSelection": "Show actions for selected text",
      "settings.sidebar": "Sidebar",
      "settings.filesPlacement": "File browser",
-@@ -185,6 +191,7 @@ export const enLocale: LocalePlugin = {
+@@ -185,6 +193,7 @@ export const enLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "Main agent",
      "agentSwitcher.subagent": "Sub-agent",
@@ -2926,7 +3125,7 @@ index af91df9..975a160 100644
      "agentSwitcher.current": "Current",
      "agentSwitcher.count": "{count} sub-agents",
      "agentSwitcher.runningCount": "{count} running",
-@@ -568,6 +575,9 @@ export const enLocale: LocalePlugin = {
+@@ -568,6 +577,9 @@ export const enLocale: LocalePlugin = {
      "chat.modelScopeWarning": "Model scope warning",
      "chat.modelScopeWarnings": "Model scope warnings",
      "chat.send": "Send",
@@ -2937,7 +3136,7 @@ index af91df9..975a160 100644
      "chat.askInCurrent": "Ask here",
      "chat.askInNewChat": "Ask in new chat",
 diff --git a/lib/i18n/messages/zh-CN.ts b/lib/i18n/messages/zh-CN.ts
-index 28d0592..6938709 100644
+index 28d0592..e842099 100644
 --- a/lib/i18n/messages/zh-CN.ts
 +++ b/lib/i18n/messages/zh-CN.ts
 @@ -51,6 +51,7 @@ export const zhCNLocale: LocalePlugin = {
@@ -2948,7 +3147,7 @@ index 28d0592..6938709 100644
      "settings.themeSystem": "跟随系统",
      "settings.thinkingDisplay": "思考过程显示",
      "settings.thinkingDisplayDescription": "选择消息加载时模型思考块是否默认展开。",
-@@ -59,6 +60,11 @@ export const zhCNLocale: LocalePlugin = {
+@@ -59,6 +60,13 @@ export const zhCNLocale: LocalePlugin = {
      "settings.enterSendMode": "发送按键",
      "settings.enterSendModeEnter": "Enter",
      "settings.enterSendModeCtrlEnter": "Ctrl/Cmd+Enter",
@@ -2957,10 +3156,12 @@ index 28d0592..6938709 100644
 +    "settings.resumePolicyManual": "手动",
 +    "settings.resumePolicySilent": "静默自动",
 +    "settings.resumePolicyPrompt": "提示自动",
++    "settings.silentUserSubagents": "静默用户子代理",
++    "settings.silentUserSubagentsDescription": "将用户创建的子代理的启动和完成交接直接保存到内存中，而不会打断主聊天或触发助手回复。关闭以恢复标准 pi-optchat 消息行为。",
      "settings.quoteSelection": "选中文字时显示提问浮窗",
      "settings.sidebar": "侧边栏",
      "settings.filesPlacement": "文件浏览器",
-@@ -185,6 +191,7 @@ export const zhCNLocale: LocalePlugin = {
+@@ -185,6 +193,7 @@ export const zhCNLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
@@ -2968,7 +3169,7 @@ index 28d0592..6938709 100644
      "agentSwitcher.current": "当前",
      "agentSwitcher.count": "{count} 个子 Agent",
      "agentSwitcher.runningCount": "{count} 个运行中",
-@@ -568,6 +575,9 @@ export const zhCNLocale: LocalePlugin = {
+@@ -568,6 +577,9 @@ export const zhCNLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型范围警告",
      "chat.modelScopeWarnings": "模型范围警告",
      "chat.send": "发送",
@@ -2979,7 +3180,7 @@ index 28d0592..6938709 100644
      "chat.askInCurrent": "在当前对话询问",
      "chat.askInNewChat": "在新对话询问",
 diff --git a/lib/i18n/messages/zh-TW.ts b/lib/i18n/messages/zh-TW.ts
-index 2eb4400..31836f7 100644
+index 2eb4400..370f6ac 100644
 --- a/lib/i18n/messages/zh-TW.ts
 +++ b/lib/i18n/messages/zh-TW.ts
 @@ -51,6 +51,7 @@ export const zhTWLocale: LocalePlugin = {
@@ -2990,7 +3191,7 @@ index 2eb4400..31836f7 100644
      "settings.themeSystem": "跟隨系統",
      "settings.thinkingDisplay": "思考過程顯示",
      "settings.thinkingDisplayDescription": "選擇訊息載入時模型思考區塊是否預設展開。",
-@@ -59,6 +60,11 @@ export const zhTWLocale: LocalePlugin = {
+@@ -59,6 +60,13 @@ export const zhTWLocale: LocalePlugin = {
      "settings.enterSendMode": "傳送按鍵",
      "settings.enterSendModeEnter": "Enter",
      "settings.enterSendModeCtrlEnter": "Ctrl/Cmd+Enter",
@@ -2999,10 +3200,12 @@ index 2eb4400..31836f7 100644
 +    "settings.resumePolicyManual": "手動",
 +    "settings.resumePolicySilent": "靜默自動",
 +    "settings.resumePolicyPrompt": "提示自動",
++    "settings.silentUserSubagents": "靜默使用者子代理",
++    "settings.silentUserSubagentsDescription": "將使用者建立的子代理的啟動和完成交接直接儲存到記憶體中，而不會打斷主聊天或觸發助手回覆。關閉以恢復標準 pi-optchat 訊息行為。",
      "settings.quoteSelection": "選取文字時顯示提問浮窗",
      "settings.sidebar": "側邊欄",
      "settings.filesPlacement": "檔案瀏覽器",
-@@ -185,6 +191,7 @@ export const zhTWLocale: LocalePlugin = {
+@@ -185,6 +193,7 @@ export const zhTWLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
@@ -3010,7 +3213,7 @@ index 2eb4400..31836f7 100644
      "agentSwitcher.current": "目前",
      "agentSwitcher.count": "{count} 個子 Agent",
      "agentSwitcher.runningCount": "{count} 個執行中",
-@@ -568,6 +575,9 @@ export const zhTWLocale: LocalePlugin = {
+@@ -568,6 +577,9 @@ export const zhTWLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型範圍警告",
      "chat.modelScopeWarnings": "模型範圍警告",
      "chat.send": "傳送",
@@ -4843,10 +5046,10 @@ index 4695506..bcf6b4b 100644
  export const RIGHT_PANEL_FALLBACK_WIDTH = 560;
 diff --git a/lib/resume-policy.ts b/lib/resume-policy.ts
 new file mode 100644
-index 0000000..92478f0
+index 0000000..528d9d2
 --- /dev/null
 +++ b/lib/resume-policy.ts
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,156 @@
 +import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 +import { homedir } from "node:os";
 +import { join, resolve } from "node:path";
@@ -4940,6 +5143,69 @@ index 0000000..92478f0
 +    console.warn("Could not write resumePolicy to profile configs:", err);
 +  }
 +}
++
++export function readSilentUserSubagents(): boolean {
++  // 1. Check ~/.pi/agent/settings.json
++  const settingsFile = join(getAgentDir(), "settings.json");
++  try {
++    if (existsSync(settingsFile)) {
++      const data = JSON.parse(readFileSync(settingsFile, "utf8"));
++      if (typeof data.silentUserSubagents === "boolean") {
++        return data.silentUserSubagents;
++      }
++    }
++  } catch {}
++
++  // 2. Check default OptChat profile config.json
++  try {
++    const defaultProfileConfig = join(getOptchatDir(), "profiles", "default", "config.json");
++    if (existsSync(defaultProfileConfig)) {
++      const data = JSON.parse(readFileSync(defaultProfileConfig, "utf8"));
++      if (typeof data.silentUserSubagents === "boolean") {
++        return data.silentUserSubagents;
++      }
++    }
++  } catch {}
++
++  return true;
++}
++
++export function writeSilentUserSubagents(enabled: boolean): void {
++  // 1. Write to ~/.pi/agent/settings.json
++  try {
++    const agentDir = getAgentDir();
++    if (!existsSync(agentDir)) mkdirSync(agentDir, { recursive: true });
++    const settingsFile = join(agentDir, "settings.json");
++    let settings: Record<string, unknown> = {};
++    if (existsSync(settingsFile)) {
++      try {
++        settings = JSON.parse(readFileSync(settingsFile, "utf8"));
++      } catch {}
++    }
++    settings.silentUserSubagents = enabled;
++    writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + "\n", "utf8");
++  } catch (err) {
++    console.warn("Could not write silentUserSubagents to settings.json:", err);
++  }
++
++  // 2. Write to all OptChat profile configs
++  try {
++    const profiles = listOptchatProfiles();
++    for (const p of profiles) {
++      const configFile = join(getOptchatDir(), "profiles", p, "config.json");
++      if (existsSync(configFile)) {
++        try {
++          const config = JSON.parse(readFileSync(configFile, "utf8"));
++          config.silentUserSubagents = enabled;
++          writeFileSync(configFile, JSON.stringify(config, null, 2) + "\n", "utf8");
++        } catch {}
++      }
++    }
++  } catch (err) {
++    console.warn("Could not write silentUserSubagents to profile configs:", err);
++  }
++}
++
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
 index 5119d66..82e4fc8 100644
 --- a/lib/rpc-manager.ts
@@ -5305,6 +5571,192 @@ index 533bc07..91aec94 100644
      { kind: "action", id: status.unread ? "mark-read" : "mark-unread", shortcut: "U" },
      // A running family would come straight back: archiving waits for the run.
      status.running
+diff --git a/lib/silent-user-subagents.integration.test.mjs b/lib/silent-user-subagents.integration.test.mjs
+new file mode 100644
+index 0000000..7670e18
+--- /dev/null
++++ b/lib/silent-user-subagents.integration.test.mjs
+@@ -0,0 +1,180 @@
++import assert from "node:assert/strict";
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test from "node:test";
++import { fauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai";
++import { createAgentSession, ModelRegistry, ModelRuntime } from "@earendil-works/pi-coding-agent";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++  alias: {
++    "@earendil-works/pi-coding-agent": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-coding-agent/dist/index.js",
++    "@earendil-works/pi-ai": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-ai/dist/index.js",
++  },
++});
++
++const { Children } = await jiti.import("/home/nixos/workspaces/pi-optchat/src/agents.ts");
++const { Memory } = await jiti.import("/home/nixos/workspaces/pi-optchat/src/memory.ts");
++
++async function until(predicate) {
++  const deadline = Date.now() + 5000;
++  while (!predicate()) {
++    if (Date.now() > deadline) throw new Error("Timed out waiting for predicate");
++    await new Promise((resolve) => setTimeout(resolve, 20));
++  }
++}
++
++test("silentUserSubagents: quiet memory logging vs pi-optchat report behavior", async (t) => {
++  const testDir = mkdtempSync(join(tmpdir(), "optchat-silent-test-"));
++  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
++  process.env.PI_CODING_AGENT_DIR = testDir;
++
++  t.after(() => {
++    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
++    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
++    rmSync(testDir, { recursive: true, force: true });
++  });
++
++  const faux = fauxProvider({
++    models: [{ id: "mock-child", reasoning: false }],
++  });
++  faux.setResponses([
++    fauxAssistantMessage([fauxText("Task finished")]),
++    fauxAssistantMessage([fauxText("Task finished")]),
++    fauxAssistantMessage([fauxText("Task finished")]),
++  ]);
++
++  writeFileSync(join(testDir, "models.json"), JSON.stringify({
++    providers: {
++      faux: {
++        name: "Faux",
++        api: "openai-completions",
++        apiKey: "fake-key",
++        models: [],
++      },
++    },
++  }));
++  const runtime = await ModelRuntime.create({
++    authPath: join(testDir, "auth.json"),
++    modelsPath: join(testDir, "models.json"),
++    modelsStorePath: join(testDir, "models-cache.json"),
++    refreshOnCreate: false,
++  });
++  runtime.registerNativeProvider(faux.provider);
++
++  // --- Case 1: silentUserSubagents = true (default) ---
++  {
++    const mem1Dir = join(testDir, "mem1");
++    const mem1Runs = join(mem1Dir, "runs");
++    mkdirSync(mem1Runs, { recursive: true });
++    const memory = new Memory(mem1Dir, async (input) => input.source.slice(0, 100), () => {});
++    const reports = [];
++    const reportCallback = async (text, options) => {
++      reports.push({ text, options });
++    };
++
++    const choice = () => ({ provider: "faux", model: "mock-child", thinking: "low" });
++    const children = new Children(
++      memory,
++      new ModelRegistry(runtime),
++      choice,
++      () => "instructions",
++      reportCallback,
++      (w) => console.warn(w),
++      mem1Dir,
++      {
++        createSession: (options) => createAgentSession({ ...options, modelRuntime: runtime }),
++        summarizeHandoff: async () => "Summary of user subagent work",
++        settings: () => ({ maxAgents: 8, subagentLevels: 1, silentUserSubagents: true }),
++      }
++    );
++
++    // 1. User-created connected subagent
++    const [userChildId] = await children.spawn(
++      [{ task: "User numerical methods calculation", cwd: testDir }],
++      testDir,
++      undefined,
++      undefined,
++      true // connected
++    );
++
++    // Main agent must NOT receive a report message or be awakened
++    assert.equal(reports.length, 0, "No reports should be sent to main agent for user subagent start");
++    // Start notification must be silently appended to memory root
++    const startEntries = memory.root.filter((e) => e.kind === "work" && e.text.includes("User started a connected conversation"));
++    assert.equal(startEntries.length, 1, "Start announcement must be in memory as 'work'");
++
++    // Complete user subagent
++    await children.finish(userChildId, "complete");
++
++    // Main agent must NOT receive completion report or be awakened
++    assert.equal(reports.length, 0, "No reports should be sent to main agent for user subagent completion");
++    // Handoff must be silently appended to memory root
++    const handoffEntries = memory.root.filter((e) => e.kind === "work" && e.text.includes("Connected conversation completed by user"));
++    assert.equal(handoffEntries.length, 1, "Handoff must be in memory as 'work'");
++
++    // 2. Model-created subagent (spawned by assistant)
++    const [agentChildId] = await children.spawn(
++      [{ task: "Delegated sub-task by model", cwd: testDir }],
++      testDir,
++      undefined,
++      undefined,
++      false // NOT connected (model subagent)
++    );
++
++    await until(() => !children.active);
++
++    // Model subagent MUST report to main agent so model continues its work
++    assert.equal(reports.length, 1, "Model subagent must deliver report to main agent");
++    assert.ok(reports[0].text.includes(agentChildId), "Report is for model subagent");
++  }
++
++  // --- Case 2: silentUserSubagents = false (pi-optchat legacy mode) ---
++  {
++    const mem2Dir = join(testDir, "mem2");
++    const mem2Runs = join(mem2Dir, "runs");
++    mkdirSync(mem2Runs, { recursive: true });
++    const memory = new Memory(mem2Dir, async (input) => input.source.slice(0, 100), () => {});
++    const reports = [];
++    const reportCallback = async (text, options) => {
++      reports.push({ text, options });
++    };
++
++    const choice = () => ({ provider: "faux", model: "mock-child", thinking: "low" });
++    const children = new Children(
++      memory,
++      new ModelRegistry(runtime),
++      choice,
++      () => "instructions",
++      reportCallback,
++      (w) => console.warn(w),
++      mem2Dir,
++      {
++        createSession: (options) => createAgentSession({ ...options, modelRuntime: runtime }),
++        summarizeHandoff: async () => "Summary of work in legacy mode",
++        settings: () => ({ maxAgents: 8, subagentLevels: 1, silentUserSubagents: false }),
++      }
++    );
++
++    const [userChildId] = await children.spawn(
++      [{ task: "User calculation in legacy mode", cwd: testDir }],
++      testDir,
++      undefined,
++      undefined,
++      true // connected
++    );
++
++    // In legacy mode, start report is delivered to main agent
++    assert.equal(reports.length, 1, "Legacy mode delivers start report to main agent");
++    assert.ok(reports[0].text.includes("User started a connected conversation"));
++
++    await children.finish(userChildId, "complete");
++
++    // In legacy mode, handoff report is also delivered to main agent
++    assert.equal(reports.length, 2, "Legacy mode delivers handoff report to main agent");
++    assert.ok(reports[1].text.includes("Connected conversation completed"));
++  }
++});
 diff --git a/lib/theme.ts b/lib/theme.ts
 index d3e54cb..11ff64e 100644
 --- a/lib/theme.ts
