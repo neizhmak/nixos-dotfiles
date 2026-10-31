@@ -543,11 +543,15 @@ index e11f508..27b95ea 100644
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
-index 68b118f..f492136 100644
+index 68b118f..8e0bef3 100644
 --- a/src/window-bridge.ts
 +++ b/src/window-bridge.ts
-@@ -11,7 +11,7 @@ import { HANDOFF_REQUEST } from './prompts.ts';
- const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'withdraw', 'complete'] as const;
+@@ -8,10 +8,10 @@ import { textContent } from './transcript.ts';
+ import { isActiveRun, type RunInfo } from './runs.ts';
+ import { HANDOFF_REQUEST } from './prompts.ts';
+ 
+-const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'withdraw', 'complete'] as const;
++const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'withdraw', 'complete', 'continue'] as const;
  type Action = typeof ACTIONS[number];
  const isAction = (value: unknown): value is Action => ACTIONS.some(action => action === value);
 -interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; activeOnly?: boolean }
