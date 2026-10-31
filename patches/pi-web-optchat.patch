@@ -2989,11 +2989,11 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..db72c31
+index 0000000..c259049
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1518 @@
-+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+@@ -0,0 +1,1534 @@
++import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
 +import { createConnection, type Socket } from "node:net";
@@ -3686,9 +3686,25 @@ index 0000000..db72c31
 +  text?: string;
 +}
 +
++async function isSocketAlive(sockPath: string): Promise<boolean> {
++  if (!existsSync(sockPath)) return false;
++  return new Promise<boolean>((resolve) => {
++    const s = createConnection(sockPath);
++    s.once("connect", () => {
++      s.destroy();
++      resolve(true);
++    });
++    s.once("error", () => {
++      s.destroy();
++      try { unlinkSync(sockPath); } catch {}
++      resolve(false);
++    });
++  });
++}
++
 +export async function ensureWindowsSocket(profile: string = getOptchatProfile()): Promise<void> {
 +  const sockPath = getWindowsSock(profile);
-+  if (existsSync(sockPath)) return;
++  if (await isSocketAlive(sockPath)) return;
 +  try {
 +    const { startRpcSession } = await import("./rpc-manager");
 +    const sessionsDir = join(getAgentDir(), "sessions");
@@ -3700,7 +3716,7 @@ index 0000000..db72c31
 +      await startRpcSession(tempKey, "", homedir(), { profile }).catch(() => {});
 +    }
 +    for (let i = 0; i < 40; i++) {
-+      if (existsSync(sockPath)) break;
++      if (await isSocketAlive(sockPath)) break;
 +      await new Promise((r) => setTimeout(r, 100));
 +    }
 +  } catch {
