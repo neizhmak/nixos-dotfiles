@@ -1426,7 +1426,7 @@ index bcc3807..3263ee1 100644
                      ];
                      const section = (
 diff --git a/components/ChatInput.tsx b/components/ChatInput.tsx
-index 9a0a1b7..621fe63 100644
+index 9a0a1b7..3084026 100644
 --- a/components/ChatInput.tsx
 +++ b/components/ChatInput.tsx
 @@ -47,6 +47,8 @@ export interface AttachedImage {
@@ -1756,30 +1756,61 @@ index 9a0a1b7..621fe63 100644
                  busy={modelSwitching}
                  isAutoSelection={isAutoModelSelection}
                  defaultValue={defaultModel}
-@@ -2532,7 +2622,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2532,10 +2622,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
              {onThinkingLevelChange && (
                <div ref={thinkingDropdownRef} style={{ position: "relative" }}>
                  <button
 -                  onClick={() => setThinkingDropdownOpen((v) => !v)}
+-                  title={isStreaming
+-                    ? t("chat.currentReasoning", { level: thinkingDisplayLabel })
+-                    : t("chat.changeReasoning", { level: thinkingDisplayLabel })}
 +                  onClick={() => {
-+                    if (!disabled) setThinkingDropdownOpen((v) => !v);
++                    if (!disabled && !isStreaming) setThinkingDropdownOpen((v) => !v);
 +                  }}
 +                  disabled={disabled || isStreaming}
-                   title={isStreaming
-                     ? t("chat.currentReasoning", { level: thinkingDisplayLabel })
-                     : t("chat.changeReasoning", { level: thinkingDisplayLabel })}
-@@ -2626,8 +2719,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
++                  title={disabled
++                    ? undefined
++                    : isStreaming
++                      ? t("chat.currentReasoning", { level: thinkingDisplayLabel })
++                      : t("chat.changeReasoning", { level: thinkingDisplayLabel })}
+                   aria-label={t("chat.changeReasoningLabel")}
+                   style={{
+                     display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
+@@ -2546,15 +2641,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                     border: "none",
+                     borderRadius: 9,
+                     color: "var(--text-muted)",
+-                    cursor: "pointer",
++                    cursor: disabled || isStreaming ? "not-allowed" : "pointer",
+                     fontSize: 12,
+-                    transition: "background 0.12s, color 0.12s",
++                    opacity: disabled || isStreaming ? 0.5 : 1,
++                    transition: "background 0.12s, color 0.12s, opacity 0.12s",
+                   }}
+                   onMouseEnter={(e) => {
++                    if (disabled || isStreaming) return;
+                     e.currentTarget.style.background = "var(--bg-hover)";
+                     e.currentTarget.style.color = "var(--text)";
+                   }}
+                   onMouseLeave={(e) => {
++                    if (disabled) return;
+                     e.currentTarget.style.background = thinkingDropdownOpen ? "var(--bg-hover)" : "none";
+                     e.currentTarget.style.color = "var(--text-muted)";
+                   }}
+@@ -2626,9 +2724,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
              {!isStreaming && onToolPresetChange && (
                <div ref={toolDropdownRef} style={{ position: "relative" }}>
                  <button
 -                  onClick={(e) => { if (!isStreaming && !isStrayClick(e)) setToolDropdownOpen((v) => !v); }}
 -                  disabled={isStreaming}
+-                  title={t("chat.changeToolPreset") + `: ${toolPresetLabel}`}
 +                  onClick={(e) => { if (!disabled && !isStreaming && !isStrayClick(e)) setToolDropdownOpen((v) => !v); }}
 +                  disabled={disabled || isStreaming}
-                   title={t("chat.changeToolPreset") + `: ${toolPresetLabel}`}
++                  title={disabled ? undefined : t("chat.changeToolPreset") + `: ${toolPresetLabel}`}
                    aria-label={t("chat.changeToolPreset")}
                    style={{
-@@ -2639,9 +2732,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                     display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
+@@ -2639,9 +2737,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                      border: "none",
                      borderRadius: 9,
                      color: "var(--text-muted)",
@@ -1791,6 +1822,41 @@ index 9a0a1b7..621fe63 100644
                      transition: "background 0.12s, color 0.12s",
                    }}
                    onMouseEnter={(e) => {
+@@ -2777,9 +2875,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+ 
+             {onSoundToggle !== undefined && (
+               <button
+-                onClick={onSoundToggle}
+-                 title={soundEnabled ? t("chat.disableSound") : t("chat.enableSound")}
+-                 aria-label={soundEnabled ? t("chat.disableSound") : t("chat.enableSound")}
++                onClick={disabled ? undefined : onSoundToggle}
++                disabled={disabled}
++                title={disabled ? undefined : soundEnabled ? t("chat.disableSound") : t("chat.enableSound")}
++                aria-label={soundEnabled ? t("chat.disableSound") : t("chat.enableSound")}
+                 style={{
+                   display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
+                   width: isMobile ? 32 : 32,
+@@ -2789,16 +2888,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                   border: "none",
+                   borderRadius: 9,
+                   color: soundEnabled ? "var(--text-muted)" : "var(--text-dim)",
+-                  cursor: "pointer",
+-                  opacity: soundEnabled ? 1 : 0.55,
++                  cursor: disabled ? "not-allowed" : "pointer",
++                  opacity: disabled ? 0.35 : soundEnabled ? 1 : 0.55,
+                   transition: "background 0.12s, color 0.12s, opacity 0.12s",
+                 }}
+                 onMouseEnter={(e) => {
++                  if (disabled) return;
+                   e.currentTarget.style.background = "var(--bg-hover)";
+                   e.currentTarget.style.color = "var(--text)";
+                   e.currentTarget.style.opacity = "1";
+                 }}
+                 onMouseLeave={(e) => {
++                  if (disabled) return;
+                   e.currentTarget.style.background = "none";
+                   e.currentTarget.style.color = soundEnabled ? "var(--text-muted)" : "var(--text-dim)";
+                   e.currentTarget.style.opacity = soundEnabled ? "1" : "0.55";
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
 index ef7a23f..67e727e 100644
 --- a/components/ChatWindow.tsx
