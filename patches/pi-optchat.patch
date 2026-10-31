@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..2f74760 100644
+index d80e546..3256c31 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -13,7 +13,7 @@ import type { ModelChoice } from './compactor.ts';
@@ -375,11 +375,15 @@ index d80e546..2f74760 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -662,35 +791,57 @@ export class Children {
+@@ -662,35 +791,72 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
 +  async continue(id: string) {
++    if (id === 'main' || (this.options.parentSession && id === this.options.parentSession)) {
++      await this.resumeCutOff(this.options.parentSession, true);
++      return;
++    }
 +    const live = this.running.get(id);
 +    if (live) {
 +      if (live.info.state === 'running' && live.session.isStreaming) return;
@@ -396,13 +400,18 @@ index d80e546..2f74760 100644
 -   * Cut-off children of a cut-off parent wait for it: resuming it names them, and its `tell` resumes them.
 +   * Resumes the main agent's subagents that the last Pi close or crash cut off, according to the resumePolicy.
     */
-   async resumeCutOff() {
-+    const policy = (this.settings as any)?.resumePolicy ?? 'manual';
-+    if (policy === 'manual') return;
-+
-     const cut = [...this.history.records.values()].filter(run => run.cutOff).sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
+-  async resumeCutOff() {
+-    const cut = [...this.history.records.values()].filter(run => run.cutOff).sort((a, b) => a.depth - b.depth || a.started - b.started).map(run => run.id);
 -    const resumed: string[] = [], lines: string[] = [], orphans: string[] = [];
 -    // Always the current record: a `tell` during startup may have resumed the run and replaced it meanwhile.
++  async resumeCutOff(parentSession?: string, force = false): Promise<string[]> {
++    const policy = (this.settings as any)?.resumePolicy ?? 'manual';
++    if (policy === 'manual' && !force) return [];
++
++    const cut = [...this.history.records.values()]
++      .filter(run => run.cutOff && !run.connected && (!parentSession || run.parentSession === parentSession))
++      .sort((a, b) => a.depth - b.depth || a.started - b.started)
++      .map(run => run.id);
 +    const resumed: string[] = [], lines: string[] = [];
      const current = (id: string) => { const run = this.history.records.get(id); return run?.cutOff ? run : undefined; };
 -    const drop = (run: RunInfo) => { delete run.cutOff; this.save(run); };
@@ -412,21 +421,28 @@ index d80e546..2f74760 100644
 -      if (run.parentId) {
 -        // Its parent was not cut off (it was paused, say) or could not be resumed: nobody else will mention it.
 -        if (!this.history.records.get(run.parentId)?.cutOff && !this.running.has(run.parentId)) { orphans.push(`${run.id} (under ${run.parentId})`); drop(run); }
++      if (this.running.has(id) || run.state === 'running' || run.state === 'completed' || run.state === 'stopped' || run.state === 'failed') {
+         continue;
+       }
+-      try { await this.track(this.resume(id, RESTARTED, undefined)); resumed.push(id); }
+-      catch (error) {
 +      // Do not auto-resume after API error!
 +      const manager = savedSession(run);
 +      const messages = manager?.getEntries().flatMap(e => e.type === 'message' ? [e.message] : []);
 +      const last = messages?.findLast(m => m.role === 'assistant');
 +      if (last?.role === 'assistant' && (last.stopReason === 'error' || (last as any).stopReason === 'aborted' && (last as any).errorMessage)) {
-         continue;
-       }
--      try { await this.track(this.resume(id, RESTARTED, undefined)); resumed.push(id); }
--      catch (error) {
++        continue;
++      }
++      const lastEntry = messages?.[messages.length - 1];
++      if ((policy === 'silent' || force) && lastEntry?.role === 'assistant' && lastEntry.stopReason === 'stop') {
++        continue;
++      }
 +      try {
-+        if (policy === 'silent') {
-+          await this.track(this.resume(id, '', undefined));
++        if (policy === 'silent' || force) {
++          await this.track(this.resume(id, '', undefined, false));
 +          resumed.push(id);
 +        } else if (policy === 'prompt') {
-+          await this.track(this.resume(id, RESTARTED, undefined));
++          await this.track(this.resume(id, RESTARTED, undefined, false));
 +          resumed.push(id);
 +        }
 +      } catch (error) {
@@ -440,15 +456,16 @@ index d80e546..2f74760 100644
 -    if (!resumed.length && !lines.length) return;
 -    await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
 -      ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
-+    if (policy === 'prompt' && (!resumed.length && !lines.length)) return;
-+    if (policy === 'prompt') {
++    if (policy === 'prompt' && !force && (!resumed.length && !lines.length)) return resumed;
++    if (policy === 'prompt' && !force) {
 +      await this.report([`Pi restarted while subagents were working.${resumed.length ? ` Resumed ${resumed.join(', ')} from where ${resumed.length > 1 ? 'they' : 'it'} left off; ${this.settings.groupReports
 +        ? 'grouped reports do not survive a restart, so each one reports on its own.' : 'reports arrive as usual.'}` : ''}`, ...lines].join('\n'));
 +    }
++    return resumed;
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -698,11 +849,19 @@ export class Children {
+@@ -698,11 +864,19 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -469,7 +486,7 @@ index d80e546..2f74760 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -751,7 +910,11 @@ export class Children {
+@@ -751,7 +925,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -482,7 +499,7 @@ index d80e546..2f74760 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -805,8 +968,11 @@ export class Children {
+@@ -805,8 +983,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -496,7 +513,7 @@ index d80e546..2f74760 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -845,8 +1011,12 @@ export class Children {
+@@ -845,8 +1026,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -680,7 +697,7 @@ index e11f508..9ed98f0 100644
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
-index 68b118f..b6b15a0 100644
+index 68b118f..5da9078 100644
 --- a/src/window-bridge.ts
 +++ b/src/window-bridge.ts
 @@ -8,15 +8,15 @@ import { textContent } from './transcript.ts';
@@ -688,11 +705,11 @@ index 68b118f..b6b15a0 100644
  import { HANDOFF_REQUEST } from './prompts.ts';
  
 -const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'withdraw', 'complete'] as const;
-+const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'withdraw', 'complete', 'continue'] as const;
++const ACTIONS = ['list-agents', 'attach', 'start', 'say', 'tell-main', 'answer', 'interrupt', 'withdraw', 'complete', 'continue', 'resume-subagents'] as const;
  type Action = typeof ACTIONS[number];
  const isAction = (value: unknown): value is Action => ACTIONS.some(action => action === value);
 -interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; activeOnly?: boolean }
-+interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; images?: any[]; activeOnly?: boolean; streamingBehavior?: 'steer' | 'followUp' }
++interface Request { kind: 'request'; id: number; action: Action; text?: string; cwd?: string; images?: any[]; activeOnly?: boolean; streamingBehavior?: 'steer' | 'followUp'; parentSession?: string }
  interface Reply { kind: 'reply'; id: number; error?: string; text?: string }
  /** A tool the subagent is running right now, with its streamed output so far. */
  export interface LiveTool { id: string; name: string; args: unknown; output?: unknown; started: number }
@@ -713,23 +730,34 @@ index 68b118f..b6b15a0 100644
  function parse(value: unknown): Frame {
    if (!record(value)) throw new Error('Invalid window message');
    const name = value.name, action = value.action, from = value.from;
-@@ -44,8 +46,13 @@ function parse(value: unknown): Frame {
+@@ -44,8 +46,15 @@ function parse(value: unknown): Frame {
      return { kind: 'reply', id: value.id, error: value.error, text: value.text };
    if (value.kind === 'request' && isAction(action)
      && (value.text === undefined || typeof value.text === 'string') && (value.cwd === undefined || typeof value.cwd === 'string')
 -    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean'))
 -    return { kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd, activeOnly: value.activeOnly as boolean | undefined };
 +    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean')
-+    && (value.streamingBehavior === undefined || value.streamingBehavior === 'steer' || value.streamingBehavior === 'followUp'))
++    && (value.streamingBehavior === undefined || value.streamingBehavior === 'steer' || value.streamingBehavior === 'followUp')
++    && (value.parentSession === undefined || typeof value.parentSession === 'string'))
 +    return {
 +      kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd,
 +      activeOnly: value.activeOnly as boolean | undefined,
 +      streamingBehavior: value.streamingBehavior as 'steer' | 'followUp' | undefined,
++      parentSession: value.parentSession as string | undefined,
 +    };
    throw new Error('Invalid window message');
  }
  const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]';
-@@ -120,24 +127,25 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -115,29 +124,34 @@ export async function serveWindows(directory: string, children: Children, availa
+                 && (info.state === 'running' || info.state === 'waiting' || info.state === 'paused'))
+               .map(info => ({ id: info.id, task: info.task.slice(0, 200), state: info.state })) : [];
+             send({ kind: 'reply', id: frame.id, text: JSON.stringify(agents) }); return;
++          } else if (frame.action === 'resume-subagents') {
++            const parent = typeof frame.parentSession === 'string' ? frame.parentSession : undefined;
++            const resumed = await children.resumeCutOff(parent, true);
++            send({ kind: 'reply', id: frame.id, text: JSON.stringify(resumed) }); return;
+           } else if (frame.action === 'attach') {
+             if (child) throw new Error('This window already has a conversation');
              if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready');
              const id = frame.text?.trim();
              if (!id || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('An exact agent ID is required');
@@ -764,7 +792,7 @@ index 68b118f..b6b15a0 100644
              send({ kind: 'event', name: 'started', text: child });
            } else {
              if (!child) throw new Error('Send your first request to start a conversation');
-@@ -156,16 +164,20 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -156,16 +170,20 @@ export async function serveWindows(directory: string, children: Children, availa
                send({ kind: 'reply', id: frame.id, text: await Promise.race([interrupting, undefined]) }); return;
              }
              if (frame.action === 'withdraw') { send({ kind: 'reply', id: frame.id, text: children.withdraw(child) }); return; }
@@ -789,7 +817,7 @@ index 68b118f..b6b15a0 100644
                else await report(`[${child}] User message from connected window: ${frame.text}`);
              }
            }
-@@ -224,11 +236,13 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -224,11 +242,13 @@ export async function serveWindows(directory: string, children: Children, availa
          tools: working ? [...working.tools].map(([id, t]) => ({ id, name: t.name, args: t.args, output: clipOutput(t.output), started: t.started })) : [],
          // A finished child counts until its report has reached this agent, so the agent never looks idle in between.
          agents: [...children.history.records.values()].filter(run => run.parentId === child && (isActiveRun(run) || children.live(run.id))).length,
@@ -805,7 +833,7 @@ index 68b118f..b6b15a0 100644
          try { if (!drainMessages(finalMessages ??= children.retained(child), info)) return; }
          catch (error) { send({ kind: 'event', name: 'message', text: `Could not read the final transcript: ${errorText(error)}` }); }
          ending = true;
-@@ -239,7 +253,6 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -239,7 +259,6 @@ export async function serveWindows(directory: string, children: Children, availa
      const connection = ended.then(async () => {
        clearInterval(timer); controller.abort(); connections.delete(socket);
        await queue;
@@ -813,3 +841,19 @@ index 68b118f..b6b15a0 100644
      });
      track(connection);
      socket.once('close', resolve);
+@@ -282,13 +301,13 @@ export async function connectWindow(directory: string, event: (event: WindowEven
+   });
+   socket.setTimeout(0);
+   return {
+-    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean } = {}) {
++    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean; parentSession?: string } = {}) {
+       if (socket.destroyed) throw new Error('The original Pi window is disconnected');
+       if (text && text.length > 256_000) throw new Error('Connected-window messages are limited to 256,000 characters');
+       const id = next++;
+       return await new Promise<string | undefined>((resolve, reject) => {
+         const timer = setTimeout(() => { pending.delete(id); reject(new Error('Owner response timed out; closing this connection')); socket.destroy(); }, options.timeout ?? 120_000);
+-        pending.set(id, { resolve, reject, timer }); send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly });
++        pending.set(id, { resolve, reject, timer }); send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly, parentSession: options.parentSession });
+       });
+     },
+     close() { socket.destroy(); },
