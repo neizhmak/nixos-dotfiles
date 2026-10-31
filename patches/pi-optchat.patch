@@ -313,7 +313,7 @@ index 7ea6c43..bab906d 100644
  };
  export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 diff --git a/src/runs.ts b/src/runs.ts
-index 2364329..d2cf09b 100644
+index 2364329..534e68f 100644
 --- a/src/runs.ts
 +++ b/src/runs.ts
 @@ -23,7 +23,7 @@ export interface RunInfo {
@@ -339,19 +339,28 @@ index 2364329..d2cf09b 100644
  };
  /** Every run state change goes through here, so a late stop cannot rewrite a finished run. Returns whether the run is now in `to` (true for a repeat, so a second stop can still abort a child that ignored the first). */
  export function transition(run: RunInfo, to: RunState) {
-@@ -90,9 +93,7 @@ export class RunHistory {
+@@ -89,14 +92,15 @@ export class RunHistory {
+         // Never follow a stored transcript pointer outside this profile's run directory.
          if (run.sessionFile) run.sessionFile = join(this.directory, basename(run.sessionFile));
          this.records.set(run.id, run);
-         if (isActiveRun(run)) {
+-        if (isActiveRun(run)) {
 -          if (run.connected) run.handoff ??= { reason: 'owner-stopped' };
 -          // Paused runs wait for the user and stopping ones were stopped on purpose: neither is picked up again by itself.
 -          else if (run.state === 'running' || run.state === 'waiting') run.cutOff = true;
++        if (run.state === 'running' || run.state === 'stopping') {
 +          run.cutOff = true;
            transition(run, 'interrupted'); run.ended = Date.now();
            run.report = CUT_OFF;
            for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
+           this.save(run);
++        } else if (run.state === 'waiting') {
++          for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
++          this.save(run);
+         }
+       } catch { this.warnings.push(`Could not read run metadata: ${file}`); }
+     }
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
-index 68b118f..1918e4c 100644
+index 68b118f..d4867a2 100644
 --- a/src/window-bridge.ts
 +++ b/src/window-bridge.ts
 @@ -11,7 +11,7 @@ import { HANDOFF_REQUEST } from './prompts.ts';
@@ -398,8 +407,15 @@ index 68b118f..1918e4c 100644
              send({ kind: 'event', name: 'started', text: child });
            } else {
              if (!child) throw new Error('Send your first request to start a conversation');
-@@ -165,7 +166,7 @@ export async function serveWindows(directory: string, children: Children, availa
-                 : 'Conversation ended by you. The original window is stopping remaining work and preparing the handoff.' });
+@@ -160,12 +161,11 @@ export async function serveWindows(directory: string, children: Children, availa
+               const live = children.live(child);
+               if (live) drainMessages(children.retained(child), live.info);
+               ending = true;
+-              if (!attached) track(children.finish(child, 'complete').then(() => {}));
+-              send({ kind: 'event', name: 'finished', text: attached ? 'Detached. The background agent remains with its original parent.'
+-                : 'Conversation ended by you. The original window is stopping remaining work and preparing the handoff.' });
++              track(children.finish(child, 'complete').then(() => {}));
++              send({ kind: 'event', name: 'finished', text: 'Conversation ended by you. The original window is stopping remaining work and preparing the handoff.' });
              } else {
                if (!frame.text?.trim()) throw new Error('Message is empty');
 -              if (frame.action === 'say') await children.tell(child, frame.text, 'user');
@@ -407,7 +423,7 @@ index 68b118f..1918e4c 100644
                else await report(`[${child}] User message from connected window: ${frame.text}`);
              }
            }
-@@ -228,7 +229,7 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -228,7 +228,7 @@ export async function serveWindows(directory: string, children: Children, availa
        if (!fits(state)) state = { ...state, streaming: undefined, tools: state.tools.map(t => ({ ...t, args: {}, output: undefined })) };
        const status = JSON.stringify(state);
        if (status !== lastStatus) { lastStatus = status; send({ kind: 'event', name: 'status', text, live: state }); }
@@ -416,7 +432,7 @@ index 68b118f..1918e4c 100644
          try { if (!drainMessages(finalMessages ??= children.retained(child), info)) return; }
          catch (error) { send({ kind: 'event', name: 'message', text: `Could not read the final transcript: ${errorText(error)}` }); }
          ending = true;
-@@ -239,7 +240,6 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -239,7 +239,6 @@ export async function serveWindows(directory: string, children: Children, availa
      const connection = ended.then(async () => {
        clearInterval(timer); controller.abort(); connections.delete(socket);
        await queue;

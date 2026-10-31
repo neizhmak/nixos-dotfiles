@@ -2757,10 +2757,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..cd59fbc
+index 0000000..bdb064c
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1487 @@
+@@ -0,0 +1,1512 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -3668,8 +3668,8 @@ index 0000000..cd59fbc
 +      } else if (event.name === "status" && event.live) {
 +        const live = event.live;
 +        const wasStreaming = this._isStreaming;
-+        this._isStreaming = (live.state === "running" && (Boolean(live.streaming) || (live.tools && live.tools.length > 0))) || Boolean(live.streaming);
-+        if (wasStreaming && !this._isStreaming && live.state === "waiting") {
++        this._isStreaming = live.state === "running" && (Boolean(live.streaming) || (Boolean(live.tools && live.tools.length > 0)));
++        if (wasStreaming && !this._isStreaming) {
 +          this.lastStreamingText = "";
 +          this.seenToolIds.clear();
 +          this.emitAgentEvent({ type: "agent_end" });
@@ -3768,30 +3768,55 @@ index 0000000..cd59fbc
 +        this._isStreaming = true;
 +        this.emitAgentEvent({ type: "agent_start" });
 +        const images = Array.isArray(command.images) ? command.images : undefined;
-+        return await this.client.request("say", text, undefined, images);
++        try {
++          return await this.client.request("say", text, undefined, images);
++        } catch (err) {
++          this._isStreaming = false;
++          this.emitAgentEvent({ type: "agent_end" });
++          this.emitAgentEvent({ type: "turn_end" });
++          this.emitAgentEvent({ type: "agent_settled" });
++          throw err;
++        }
 +      }
 +      case "continue": {
 +        this._isStreaming = true;
 +        this.emitAgentEvent({ type: "agent_start" });
-+        return await this.client.request("say", "Continue your task.");
++        try {
++          return await this.client.request("say", "Continue your task.");
++        } catch (err) {
++          this._isStreaming = false;
++          this.emitAgentEvent({ type: "agent_end" });
++          this.emitAgentEvent({ type: "turn_end" });
++          this.emitAgentEvent({ type: "agent_settled" });
++          throw err;
++        }
 +      }
 +      case "abort": {
 +        this._isStreaming = false;
++        this.emitAgentEvent({ type: "agent_end" });
++        this.emitAgentEvent({ type: "turn_end" });
++        this.emitAgentEvent({ type: "agent_settled" });
 +        return await this.client.request("interrupt");
 +      }
 +      case "complete": {
 +        const res = await this.client.request("complete");
 +        this.alive = false;
 +        this._isStreaming = false;
++        this.emitAgentEvent({ type: "agent_end" });
++        this.emitAgentEvent({ type: "turn_end" });
++        this.emitAgentEvent({ type: "agent_settled" });
 +        return res;
 +      }
 +      case "get_state": {
 +        const runInfo = findOptchatRunInfo(this.subagentId);
 +        const diskRunning = runInfo ? runInfo.state === "running" : false;
-+        const isRunning = this.isAlive() && (this._isStreaming || diskRunning);
++        if (!diskRunning) {
++          this._isStreaming = false;
++        }
++        const isRunning = this.isAlive() && (this._isStreaming && diskRunning);
 +        return {
 +          isRunning,
-+          isStreaming: Boolean(this._isStreaming),
++          isStreaming: isRunning,
 +          isPromptRunning: isRunning,
 +          model: { id: "gemini-3.8-flash-high", provider: "cliproxyapi" },
 +          thinkingLevel: "high",
