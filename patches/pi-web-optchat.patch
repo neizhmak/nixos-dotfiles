@@ -3374,10 +3374,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..a4c40ef
+index 0000000..166fa2d
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1658 @@
+@@ -0,0 +1,1664 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -4265,7 +4265,9 @@ index 0000000..a4c40ef
 +export class OptchatSubagentSession implements AgentEventStreamSession {
 +  private _isStreaming = false;
 +  get isStreaming(): boolean {
-+    return this._isStreaming;
++    const runInfo = findOptchatRunInfo(this.subagentId);
++    const diskRunning = runInfo ? runInfo.state === "running" : false;
++    return this.isAlive() && (this._isStreaming || diskRunning);
 +  }
 +  readonly streamingMessage: unknown = undefined;
 +  private listeners = new Set<(event: AgentEventLike) => void>();
@@ -4281,6 +4283,10 @@ index 0000000..a4c40ef
 +    this.subagentId = subagentId;
 +    this.cwd = cwd;
 +    this.profileName = findOptchatSubagentProfile(subagentId) ?? getOptchatProfile();
++    const runInfo = findOptchatRunInfo(subagentId);
++    if (runInfo?.state === "running") {
++      this._isStreaming = true;
++    }
 +  }
 +
 +  setRealSubagentId(realId: string) {
@@ -4323,10 +4329,6 @@ index 0000000..a4c40ef
 +          this.emitAgentEvent({ type: "message_end", message: msg });
 +          this.lastStreamingText = "";
 +          this.seenToolIds.clear();
-+          this._isStreaming = false;
-+          this.emitAgentEvent({ type: "agent_end" });
-+          this.emitAgentEvent({ type: "turn_end" });
-+          this.emitAgentEvent({ type: "agent_settled" });
 +        } else if (msg.role === "toolResult") {
 +          this.seenToolIds.delete(msg.toolCallId);
 +          this.emitAgentEvent({
@@ -4347,9 +4349,13 @@ index 0000000..a4c40ef
 +            followUp: live.followUp ?? [],
 +          });
 +        }
-+        const wasStreaming = this._isStreaming;
-+        this._isStreaming = live.state === "running" && (Boolean(live.streaming) || (Boolean(live.tools && live.tools.length > 0)));
-+        if (wasStreaming && !this._isStreaming) {
++        const wasRunning = this._isStreaming;
++        const isNowRunning = live.state === "running";
++        this._isStreaming = isNowRunning;
++        if (!wasRunning && isNowRunning) {
++          this.emitAgentEvent({ type: "agent_start" });
++        }
++        if (wasRunning && !isNowRunning) {
 +          this.lastStreamingText = "";
 +          this.seenToolIds.clear();
 +          this.emitAgentEvent({ type: "agent_end" });
@@ -4504,10 +4510,10 @@ index 0000000..a4c40ef
 +      case "get_state": {
 +        const runInfo = findOptchatRunInfo(this.subagentId);
 +        const diskRunning = runInfo ? runInfo.state === "running" : false;
-+        if (!diskRunning) {
++        if (!diskRunning && !this._isStreaming) {
 +          this._isStreaming = false;
 +        }
-+        const isRunning = this.isAlive() && (this._isStreaming && diskRunning);
++        const isRunning = this.isAlive() && (this._isStreaming || diskRunning);
 +        return {
 +          isRunning,
 +          isStreaming: isRunning,
@@ -5069,6 +5075,196 @@ index 0000000..936941c
 +  if (path.includes("/runs/")) return true;
 +  return false;
 +}
+diff --git a/lib/optchat-subagent-stream.test.mjs b/lib/optchat-subagent-stream.test.mjs
+new file mode 100644
+index 0000000..6a8d3f0
+--- /dev/null
++++ b/lib/optchat-subagent-stream.test.mjs
+@@ -0,0 +1,184 @@
++import assert from "node:assert/strict";
++import { EventEmitter } from "node:events";
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test from "node:test";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++});
++
++test("subagent streaming: correct isRunning state, continuous stream without premature settlement", async (t) => {
++  const tmpOptchat = mkdtempSync(join(tmpdir(), "optchat-test-stream-"));
++  const runsDir = join(tmpOptchat, "profiles", "default", "runs");
++  mkdirSync(runsDir, { recursive: true });
++
++  const oldOptchatHome = process.env.OPTCHAT_HOME;
++  process.env.OPTCHAT_HOME = tmpOptchat;
++
++  t.after(() => {
++    if (oldOptchatHome === undefined) delete process.env.OPTCHAT_HOME;
++    else process.env.OPTCHAT_HOME = oldOptchatHome;
++    rmSync(tmpOptchat, { recursive: true, force: true });
++  });
++
++  const { OptchatSubagentSession, findOptchatRunInfo } = await jiti.import("./optchat-bridge.ts");
++
++  // CASE 1: Subagent already running on disk
++  const subagentId1 = "sub_running_1";
++  writeFileSync(
++    join(runsDir, `${subagentId1}.optchat.json`),
++    JSON.stringify({
++      id: subagentId1,
++      task: "Running subagent task",
++      cwd: "/home/nixos",
++      model: "faux/model",
++      state: "running",
++      started: Date.now(),
++      guidance: [],
++    }),
++  );
++
++  const session1 = new OptchatSubagentSession(subagentId1, "/home/nixos");
++  const mockClient1 = new EventEmitter();
++  mockClient1.isConnected = true;
++  mockClient1.request = async () => ({});
++  session1.adoptClient(mockClient1);
++
++  assert.equal(session1.isStreaming, true, "Running subagent on disk must report isStreaming: true");
++  const stateResult1 = await session1.send({ type: "get_state" });
++  assert.equal(stateResult1.isRunning, true, "Running subagent must report isRunning: true in get_state");
++  assert.equal(stateResult1.isStreaming, true, "Running subagent must report isStreaming: true in get_state");
++  assert.equal(stateResult1.isPromptRunning, true, "Running subagent must report isPromptRunning: true in get_state");
++
++  // CASE 2: Multi-step execution: assistant message with toolCall must not settle
++  const events1 = [];
++  session1.onEvent((e) => events1.push(e));
++
++  // Assistant emits tool call
++  mockClient1.emit("event", {
++    kind: "event",
++    name: "message",
++    message: {
++      role: "assistant",
++      content: [{ type: "toolCall", id: "call_1", name: "xonsh", arguments: { command: "date" } }],
++      stopReason: "toolUse",
++    },
++  });
++
++  assert.deepEqual(events1.map((e) => e.type), ["message_end"]);
++
++  // Quiet period between tool execution (tools: [], streaming: undefined) must NOT settle
++  mockClient1.emit("event", {
++    kind: "event",
++    name: "status",
++    text: "running",
++    live: {
++      state: "running",
++      model: "faux/model",
++      tools: [],
++      streaming: undefined,
++    },
++  });
++
++  assert.equal(session1.isStreaming, true, "Session must stay streaming between tool steps");
++  assert.equal(events1.filter((e) => e.type === "agent_settled").length, 0, "Must not settle between tool steps");
++
++  // Tool completes
++  mockClient1.emit("event", {
++    kind: "event",
++    name: "message",
++    message: {
++      role: "toolResult",
++      toolCallId: "call_1",
++      content: [{ type: "text", text: "Sat Oct 31" }],
++      isError: false,
++    },
++  });
++
++  assert.ok(events1.some((e) => e.type === "tool_execution_end"));
++  assert.equal(events1.filter((e) => e.type === "agent_settled").length, 0, "Must not settle on toolResult");
++
++  // Final assistant response arrives
++  mockClient1.emit("event", {
++    kind: "event",
++    name: "message",
++    message: {
++      role: "assistant",
++      content: [{ type: "text", text: "Final report" }],
++      stopReason: "stop",
++    },
++  });
++
++  // Finally finished event arrives from OptChat
++  mockClient1.emit("event", {
++    kind: "event",
++    name: "finished",
++    text: "Conversation ended.",
++  });
++
++  assert.equal(session1.isStreaming, false, "Session must stop streaming after finished");
++  assert.equal(session1.isAlive(), false, "Session must be closed after finished");
++  assert.ok(events1.some((e) => e.type === "agent_settled"), "agent_settled must be emitted on finished");
++
++  // CASE 3: Subagent starts running while connected (transition from idle to running)
++  const subagentId2 = "sub_idle_2";
++  writeFileSync(
++    join(runsDir, `${subagentId2}.optchat.json`),
++    JSON.stringify({
++      id: subagentId2,
++      task: "Idle subagent task",
++      cwd: "/home/nixos",
++      model: "faux/model",
++      state: "waiting",
++      started: Date.now(),
++      guidance: [],
++    }),
++  );
++
++  const session2 = new OptchatSubagentSession(subagentId2, "/home/nixos");
++  const mockClient2 = new EventEmitter();
++  mockClient2.isConnected = true;
++  mockClient2.request = async () => ({});
++  session2.adoptClient(mockClient2);
++
++  assert.equal(session2.isStreaming, false, "Waiting subagent must not be streaming initially");
++
++  const events2 = [];
++  session2.onEvent((e) => events2.push(e));
++
++  // Turn starts: live.state transitions to 'running'
++  mockClient2.emit("event", {
++    kind: "event",
++    name: "status",
++    text: "running",
++    live: {
++      state: "running",
++      model: "faux/model",
++      tools: [],
++      streaming: undefined,
++    },
++  });
++
++  assert.equal(session2.isStreaming, true, "Session must be streaming after status 'running'");
++  assert.ok(events2.some((e) => e.type === "agent_start"), "agent_start must be emitted on transition to running");
++
++  // Turn completes and transitions back to 'waiting'
++  mockClient2.emit("event", {
++    kind: "event",
++    name: "status",
++    text: "waiting",
++    live: {
++      state: "waiting",
++      model: "faux/model",
++      tools: [],
++      streaming: undefined,
++    },
++  });
++
++  assert.equal(session2.isStreaming, false, "Session must stop streaming after status 'waiting'");
++  assert.ok(events2.some((e) => e.type === "agent_settled"), "agent_settled must be emitted on transition to waiting");
++});
 diff --git a/lib/optchat-subagent-visibility.test.mjs b/lib/optchat-subagent-visibility.test.mjs
 new file mode 100644
 index 0000000..02af61e
