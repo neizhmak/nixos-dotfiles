@@ -985,7 +985,7 @@ index 62c25e4..7bbf5be 100644
  import "./sidebar.css";
  import "./sidebar-menu.css";
 diff --git a/app/settings.css b/app/settings.css
-index f0e2e95..6450a5b 100644
+index f0e2e95..b3c9ee9 100644
 --- a/app/settings.css
 +++ b/app/settings.css
 @@ -1599,15 +1599,16 @@
@@ -1027,14 +1027,241 @@ index f0e2e95..6450a5b 100644
  }
  
  .settings-theme-swatch {
+@@ -2585,12 +2586,181 @@ select.mcp-add-input {
+   overflow-wrap: anywhere;
+ }
+ 
++/* Subagent Push to Main Modal */
++.subagent-push-backdrop {
++  position: fixed;
++  inset: 0;
++  z-index: 1200;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
++  background: rgba(0, 0, 0, 0.45);
++  backdrop-filter: blur(2px);
++}
++
++.subagent-push-dialog {
++  display: flex;
++  flex-direction: column;
++  width: 460px;
++  max-width: 100%;
++  max-height: 100%;
++  overflow: hidden;
++  border: 1px solid var(--border);
++  border-radius: 8px;
++  background: var(--bg-panel);
++  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.28);
++}
++
++.subagent-push-dialog:focus {
++  outline: none;
++}
++
++.subagent-push-body {
++  display: flex;
++  flex: 1 1 auto;
++  gap: 14px;
++  min-height: 0;
++  padding: 18px 18px 14px;
++}
++
++.subagent-push-icon-wrap {
++  flex-shrink: 0;
++  width: 36px;
++  height: 36px;
++  border-radius: 8px;
++  background: color-mix(in srgb, var(--accent) 15%, transparent);
++  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
++  display: flex;
++  align-items: center;
++  justify-content: center;
++}
++
++.subagent-push-content {
++  flex: 1;
++  min-width: 0;
++}
++
++.subagent-push-title {
++  color: var(--text);
++  font-size: 15px;
++  font-weight: 700;
++}
++
++.subagent-push-text {
++  margin-top: 6px;
++  color: var(--text-muted);
++  font-size: 13px;
++  line-height: 1.5;
++}
++
++.subagent-push-target {
++  margin-top: 8px;
++  padding: 6px 10px;
++  border: 1px solid var(--border);
++  border-radius: 6px;
++  background: var(--bg);
++  color: var(--text);
++  font-size: 12px;
++  font-family: var(--font-mono);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.subagent-push-points {
++  margin: 12px 0 0;
++  padding: 0;
++  list-style: none;
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++}
++
++.subagent-push-point {
++  display: flex;
++  align-items: flex-start;
++  gap: 8px;
++  font-size: 12px;
++  line-height: 1.45;
++  color: var(--text);
++}
++
++.subagent-push-point-bullet {
++  flex-shrink: 0;
++  width: 16px;
++  height: 16px;
++  border-radius: 50%;
++  display: grid;
++  place-items: center;
++  font-size: 10px;
++  line-height: 1;
++  margin-top: 1px;
++}
++
++.subagent-push-point.is-warning .subagent-push-point-bullet {
++  background: #d97706;
++  color: #fff;
++  font-weight: 800;
++}
++
++.subagent-push-point.is-info .subagent-push-point-bullet {
++  background: var(--accent);
++  color: var(--accent-contrast, #fff);
++  font-weight: 700;
++}
++
++.subagent-push-footer {
++  display: flex;
++  justify-content: flex-end;
++  gap: 8px;
++  padding: 12px 18px;
++  border-top: 1px solid var(--border);
++  background: color-mix(in srgb, var(--bg-panel) 90%, var(--bg));
++}
++
++.subagent-push-button {
++  padding: 7px 14px;
++  font-size: 12px;
++  font-weight: 600;
++  border-radius: 6px;
++  cursor: pointer;
++  transition: opacity 0.12s, background 0.12s;
++}
++
++.subagent-push-button:disabled {
++  opacity: 0.5;
++  cursor: not-allowed;
++}
++
++.subagent-push-button.is-secondary {
++  border: 1px solid var(--border);
++  background: var(--bg);
++  color: var(--text-muted);
++}
++
++.subagent-push-button.is-secondary:hover:not(:disabled) {
++  background: var(--bg-hover);
++  color: var(--text);
++}
++
++.subagent-push-button.is-primary {
++  border: 1px solid var(--accent);
++  background: var(--accent);
++  color: var(--accent-contrast, #fff);
++}
++
++.subagent-push-button.is-primary:hover:not(:disabled) {
++  filter: brightness(1.08);
++}
++
+ /* iOS standalone: env() can report 0, so keep a device-sized fallback on the
+    status-bar edge and cap dialog surfaces to the resulting safe box. */
+ @supports (-webkit-touch-callout: none) {
+   @media (display-mode: standalone) {
+     .settings-dialog-backdrop,
+     .project-trust-backdrop,
++    .subagent-push-backdrop,
+     .config-panel-root.is-modal {
+       padding-top: max(59px, env(safe-area-inset-top));
+       padding-right: max(8px, env(safe-area-inset-right));
+@@ -2608,6 +2778,7 @@ select.mcp-add-input {
+   @media (display-mode: standalone) and (orientation: landscape) {
+     .settings-dialog-backdrop,
+     .project-trust-backdrop,
++    .subagent-push-backdrop,
+     .config-panel-root.is-modal {
+       padding-top: max(8px, env(safe-area-inset-top));
+       padding-right: max(59px, env(safe-area-inset-right));
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..5ef0248 100644
+index 0b8f66a..1220ade 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
-@@ -317,6 +317,65 @@ a.session-tree-main {
+@@ -317,6 +317,102 @@ a.session-tree-main {
    color: var(--text-muted);
  }
  
++/* Main Chat in session tree */
++.session-tree-session.is-optchat-main {
++  font-weight: 550;
++  border-left: 2px solid var(--accent);
++}
++
++.session-tree-main-chat-title {
++  display: flex;
++  align-items: center;
++  min-width: 0;
++  gap: 5px;
++}
++
++.session-tree-main-badge {
++  display: inline-flex;
++  align-items: center;
++  flex: 0 0 auto;
++  font-size: 10px;
++  font-weight: 700;
++  line-height: 1.2;
++  padding: 1px 5px;
++  border-radius: 4px;
++  background: color-mix(in srgb, var(--accent) 18%, transparent);
++  color: var(--accent);
++  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
++  letter-spacing: 0.02em;
++}
++
++.session-tree-main-chat-text {
++  flex: 1 1 auto;
++  min-width: 0;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  font-weight: 600;
++}
++
 +/* Subagents in session tree */
 +.session-tree-session.is-subagent-inactive {
 +  opacity: 0.65;
@@ -1097,7 +1324,7 @@ index 0b8f66a..5ef0248 100644
  /* A Fork's copy: the ellipsis cuts its title before the suffix that tells it
     from its source ("… · 3f9a"), never the suffix. */
  .session-tree-title.has-fork-suffix {
-@@ -940,6 +999,7 @@ a.session-tree-main {
+@@ -940,6 +1036,7 @@ a.session-tree-main {
  /* The chat bar's cells: a 2px line on top that takes the accent when the
     cell is the one chosen (a tab, the open search). */
  .sidebar-tab,
@@ -1105,7 +1332,7 @@ index 0b8f66a..5ef0248 100644
  .sidebar-new-button,
  .sidebar-search-toggle {
    display: flex;
-@@ -960,10 +1020,52 @@ a.session-tree-main {
+@@ -960,10 +1057,52 @@ a.session-tree-main {
  }
  
  .sidebar-tab,
@@ -1158,7 +1385,7 @@ index 0b8f66a..5ef0248 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1099,6 +1201,85 @@ a.session-tree-main {
+@@ -1099,6 +1238,85 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
@@ -1272,18 +1499,19 @@ index 0000000..0c40c48
 +  --bg-subtle: rgba(255,255,255,0.06);
 +}
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index bcc3807..3263ee1 100644
+index bcc3807..a67b6f8 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
-@@ -15,6 +15,7 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
+@@ -15,6 +15,8 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
  import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
  import { SystemPromptPanel } from "./SystemPromptPanel";
  import { ToolDefinitionsPanel } from "./ToolDefinitionsPanel";
-+import { isOptchatSubagentSession } from "@/lib/optchat-shared";
++import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
++import { SubagentPushModal } from "./SubagentPushModal";
  import { AgentSessionPanel } from "./AgentSessionPanel";
  import { SubagentViewer } from "./SubagentViewer";
  import { TerminalPanel } from "./TerminalPanel";
-@@ -172,6 +173,7 @@ export function AppShell() {
+@@ -172,6 +174,7 @@ export function AppShell() {
      () => getSessionFamily(sessionsWithSelection, selectedSession?.id),
      [selectedSession?.id, sessionsWithSelection],
    );
@@ -1291,17 +1519,33 @@ index bcc3807..3263ee1 100644
    const hasSubagentSessions = Boolean(activeSessionFamily?.subagents.length);
    const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
    const handleRunningSessionIdsChange = useCallback((ids: Set<string>) => {
-@@ -312,7 +314,8 @@ export function AppShell() {
+@@ -312,7 +315,24 @@ export function AppShell() {
    const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
    const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
    const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
 -  const sessionHasBranches = hasSessionBranches(branchTree);
++  const [showPushConfirm, setShowPushConfirm] = useState(false);
++  const [pushingToMain, setPushingToMain] = useState(false);
++
++  const handlePushSubagentToMain = useCallback(async () => {
++    if (!selectedSession?.id) return;
++    setPushingToMain(true);
++    try {
++      await sendAgentCommand(selectedSession.id, { type: "complete" });
++      setSelectedSession((current) => current ? { ...current, subagentStatus: "completed" } : current);
++      setShowPushConfirm(false);
++    } catch (err) {
++      console.error("Failed to push subagent to main:", err);
++    } finally {
++      setPushingToMain(false);
++    }
++  }, [selectedSession?.id]);
 +  // OptChat memory is strictly linear: branching and in-session tree navigation are disabled.
 +  const sessionHasBranches = false;
  
    const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
      setBranchTree(tree);
-@@ -404,6 +407,7 @@ export function AppShell() {
+@@ -404,6 +424,7 @@ export function AppShell() {
      keepMobileToolbarOpen = false,
    ) => {
      if (isMobile) setSidebarOpen(false);
@@ -1309,7 +1553,35 @@ index bcc3807..3263ee1 100644
      setActiveTopPanel((cur) => cur === panel ? null : panel);
      if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
    }, [isMobile, isNarrowMobile]);
-@@ -1606,84 +1610,7 @@ export function AppShell() {
+@@ -1543,8 +1564,27 @@ export function AppShell() {
+ 
+   const renderChatToolbarActions = (mobile: boolean) => {
+     if (!mobile && !showChat) return null;
++    const isMainSession = !isOptchatSubagent && isOptchatMainSession(selectedSession);
+     return (
+       <div style={{ display: "flex", alignItems: "stretch", height: "100%" }}>
++        {isMainSession && (
++          <div
++            key="main-chat-indicator"
++            style={{
++              display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
++              width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
++              height: "100%", padding: mobile ? 0 : "0 10px",
++              borderRight: "1px solid var(--border)",
++              color: "var(--accent)", fontSize: 11, fontWeight: 700, letterSpacing: "0.02em", whiteSpace: "nowrap",
++            }}
++            title={translate("chat.mainBadgeTooltip")}
++          >
++            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" style={{ flexShrink: 0 }}>
++              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
++            </svg>
++            {!mobile && <span>{translate("chat.mainTitle")}</span>}
++          </div>
++        )}
+         <button
+           type="button"
+           onClick={() => {
+@@ -1606,84 +1646,7 @@ export function AppShell() {
            </svg>
            {!mobile && <span>{translate("history.label")}</span>}
          </button>
@@ -1395,7 +1667,7 @@ index bcc3807..3263ee1 100644
          {hasSubagentSessions && (
            <button
              type="button"
-@@ -1762,78 +1689,82 @@ export function AppShell() {
+@@ -1762,78 +1725,137 @@ export function AppShell() {
              hasSession
            />
          ))}
@@ -1547,10 +1819,65 @@ index bcc3807..3263ee1 100644
 +            </button>
 +          </>
 +        )}
++        {isOptchatSubagent && (
++          selectedSession?.subagentStatus === "completed" ? (
++            <div
++              key="pushed-to-main"
++              style={{
++                display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
++                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
++                height: "100%", padding: mobile ? 0 : "0 10px",
++                borderRight: "1px solid var(--border)",
++                color: "var(--text-muted)", fontSize: 11, fontWeight: 500, whiteSpace: "nowrap",
++              }}
++              title={translate("subagent.pushedToMain")}
++            >
++              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: "var(--accent)" }} aria-hidden="true">
++                <polyline points="20 6 9 17 4 12" />
++              </svg>
++              {!mobile && <span>{translate("subagent.pushedToMain")}</span>}
++            </div>
++          ) : (
++            <button
++              key="push-to-main"
++              type="button"
++              onClick={() => setShowPushConfirm(true)}
++              title={translate("subagent.pushToMainTooltip")}
++              aria-label={translate("subagent.pushToMain")}
++              style={{
++                display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
++                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
++                height: "100%", padding: mobile ? 0 : "0 12px",
++                background: "color-mix(in srgb, var(--accent) 12%, transparent)",
++                border: "none",
++                borderTop: "2px solid var(--accent)",
++                borderRight: "1px solid var(--border)",
++                cursor: "pointer",
++                color: "var(--accent)",
++                fontSize: 11, fontWeight: 650, whiteSpace: "nowrap",
++                transition: "background 0.12s, color 0.12s",
++              }}
++              onMouseEnter={(e) => {
++                e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 20%, transparent)";
++              }}
++              onMouseLeave={(e) => {
++                e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 12%, transparent)";
++              }}
++              data-mobile-toolbar-action={mobile ? "push-main" : undefined}
++            >
++              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
++                <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
++                <polyline points="16 6 12 2 8 6" />
++                <line x1="12" y1="2" x2="12" y2="15" />
++              </svg>
++              {!mobile && <span>{translate("subagent.pushToMain")}</span>}
++            </button>
++          )
++        )}
        </div>
      );
    };
-@@ -2318,14 +2249,14 @@ export function AppShell() {
+@@ -2318,14 +2340,14 @@ export function AppShell() {
                    onToggleSubagentTab={handleToggleSubagentTab}
                  />
                )}
@@ -1567,7 +1894,7 @@ index bcc3807..3263ee1 100644
                  <ToolDefinitionsPanel
                    loading={systemInfoLoading}
                    tools={systemTools}
-@@ -2361,19 +2292,21 @@ export function AppShell() {
+@@ -2361,19 +2383,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -1596,6 +1923,24 @@ index bcc3807..3263ee1 100644
                           : []),
                      ];
                      const section = (
+@@ -2791,6 +2815,17 @@ export function AppShell() {
+         onStatus={setProjectTrust}
+       />
+     )}
++    {showPushConfirm && (
++      <SubagentPushModal
++        isOpen={showPushConfirm}
++        busy={pushingToMain}
++        subagentName={selectedSession?.name?.replace(/^\[Subagent\]\s*/, "")}
++        onCancel={() => {
++          if (!pushingToMain) setShowPushConfirm(false);
++        }}
++        onConfirm={() => void handlePushSubagentToMain()}
++      />
++    )}
+     </>
+   );
+ }
 diff --git a/components/ChatInput.tsx b/components/ChatInput.tsx
 index 9a0a1b7..3084026 100644
 --- a/components/ChatInput.tsx
@@ -2029,7 +2374,7 @@ index 9a0a1b7..3084026 100644
                    e.currentTarget.style.color = soundEnabled ? "var(--text-muted)" : "var(--text-dim)";
                    e.currentTarget.style.opacity = soundEnabled ? "1" : "0.55";
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..67e727e 100644
+index ef7a23f..8476c42 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
@@ -2181,7 +2526,45 @@ index ef7a23f..67e727e 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1153,19 +1210,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1091,6 +1148,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+         >
+           <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
+             <div ref={messageContentRef} onPointerUp={captureQuotedSelection} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
++            {isSubagent && (
++              <div
++                style={{
++                  margin: "0 0 14px 0",
++                  padding: "8px 12px",
++                  borderRadius: 6,
++                  background: "color-mix(in srgb, var(--bg-panel) 85%, var(--bg))",
++                  border: "1px solid var(--border)",
++                  display: "flex",
++                  alignItems: "center",
++                  gap: 8,
++                  fontSize: 12,
++                  color: isTerminalSubagent ? "var(--text-muted)" : "var(--text)",
++                }}
++              >
++                {isTerminalSubagent ? (
++                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true">
++                    <polyline points="20 6 9 17 4 12" />
++                  </svg>
++                ) : (
++                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }} aria-hidden="true">
++                    <circle cx="12" cy="12" r="10" />
++                    <line x1="12" y1="16" x2="12" y2="12" />
++                    <line x1="12" y1="8" x2="12.01" y2="8" />
++                  </svg>
++                )}
++                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
++                  {isTerminalSubagent ? t("subagent.bannerCompleted") : t("subagent.bannerNotice")}
++                </span>
++              </div>
++            )}
+             {(() => {
+               let lastUserIdx = -1;
+               for (let i = messages.length - 1; i >= 0; i--) {
+@@ -1153,19 +1241,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
@@ -2744,7 +3127,7 @@ index 2fec0df..4ff50a0 100644
            type="button"
            className="sidebar-new-button"
 diff --git a/components/SessionTree.tsx b/components/SessionTree.tsx
-index f96a924..e7a0008 100644
+index f96a924..85ae431 100644
 --- a/components/SessionTree.tsx
 +++ b/components/SessionTree.tsx
 @@ -29,6 +29,7 @@ import {
@@ -2755,7 +3138,7 @@ index f96a924..e7a0008 100644
  import { isPlainActivation, sessionDeepLink } from "@/lib/session-links";
  import { formatRelativeTime, formatShortRelativeTime } from "@/lib/i18n/format";
  import { skillExpansionToCommand } from "@/lib/slash-display";
-@@ -517,10 +518,14 @@ const SessionRowView = memo(function SessionRowView({
+@@ -517,10 +518,16 @@ const SessionRowView = memo(function SessionRowView({
    const root = family.root;
    const title = sessionRowTitle(root);
    const nowDate = new Date(now);
@@ -2763,22 +3146,23 @@ index f96a924..e7a0008 100644
 +  const isTerminalSubagent = root.subagentStatus === "completed" || root.subagentStatus === "interrupted" || root.subagentStatus === "failed";
 +  const isSubagentRunning = isSubagent && !isTerminalSubagent && status.running;
 +  const isInactiveSubagent = isSubagent && !isSubagentRunning;
++  const isMain = isOptchatMainSession(root);
    const className = [
      "session-tree-row session-tree-session",
++    isMain ? "is-optchat-main" : "",
      status.selected ? "is-selected" : "",
 -    status.running ? "is-running" : "",
 +    isSubagent ? (isSubagentRunning ? "is-running is-subagent-active" : "is-subagent-inactive") : (status.running ? "is-running" : ""),
      context === "archive" ? "is-archived" : "",
      menuOpen ? "is-menu-open" : "",
      confirming ? "is-confirming" : "",
-@@ -609,12 +614,23 @@ const SessionRowView = memo(function SessionRowView({
+@@ -609,12 +616,32 @@ const SessionRowView = memo(function SessionRowView({
    }
  
    // Archive (or restore) one click away: desktop only, never for a running
 -  // family, which would come straight back.
 -  const quickAction = layout === "desktop" && (context === "archive" || !status.running);
 +  // family, which would come straight back, nor for an OptChat main profile session.
-+  const isMain = isOptchatMainSession(family.root);
 +  const quickAction = layout === "desktop" && (context === "archive" || (!status.running && !isMain));
 +
 +  const isSubagentTitle = isSubagent && title.startsWith("[Subagent]");
@@ -2787,7 +3171,17 @@ index f96a924..e7a0008 100644
    const mainContent = (
      <>
 -      {forkTitle ? (
-+      {subagentTask !== null ? (
++      {isMain ? (
++        <span className="session-tree-title session-tree-main-chat-title">
++          <span className="session-tree-main-badge" title={t("chat.mainBadgeTooltip")}>
++            <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" style={{ display: "inline-block", verticalAlign: "-1px", marginRight: 3 }}>
++              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
++            </svg>
++            {t("chat.mainBadge")}
++          </span>
++          <span className="session-tree-main-chat-text">{title}</span>
++        </span>
++      ) : subagentTask !== null ? (
 +        <span className={`session-tree-title session-tree-subagent-title ${isInactiveSubagent ? "is-inactive" : "is-active"}`}>
 +          <span className={`session-tree-subagent-badge ${isInactiveSubagent ? "is-inactive" : "is-active"}`}>
 +            {t("agentSwitcher.subagent")}
@@ -3001,6 +3395,133 @@ index 0666b96..ae92e31 100644
  export function FolderIcon(props: SidebarIconProps) {
    return <SidebarIcon {...props}><path d="M3 8a2 2 0 0 1 2-2h3.4l1.9 1.9H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" /></SidebarIcon>;
  }
+diff --git a/components/SubagentPushModal.tsx b/components/SubagentPushModal.tsx
+new file mode 100644
+index 0000000..b1de58d
+--- /dev/null
++++ b/components/SubagentPushModal.tsx
+@@ -0,0 +1,121 @@
++"use client";
++
++import { useEffect, useRef } from "react";
++import { useI18n } from "@/hooks/useI18n";
++import { openStackedDialog } from "@/lib/stacked-dialog";
++
++export interface SubagentPushModalProps {
++  isOpen: boolean;
++  busy?: boolean;
++  subagentName?: string;
++  onCancel: () => void;
++  onConfirm: () => void;
++}
++
++export function SubagentPushModal({
++  isOpen,
++  busy = false,
++  subagentName,
++  onCancel,
++  onConfirm,
++}: SubagentPushModalProps) {
++  const { t } = useI18n();
++  const dialogRef = useRef<HTMLDivElement>(null);
++  const busyRef = useRef(busy);
++  const onCancelRef = useRef(onCancel);
++
++  useEffect(() => {
++    busyRef.current = busy;
++    onCancelRef.current = onCancel;
++  }, [busy, onCancel]);
++
++  useEffect(() => {
++    if (!isOpen) return;
++    return openStackedDialog(document, dialogRef.current, () => {
++      if (!busyRef.current) onCancelRef.current();
++    });
++  }, [isOpen]);
++
++  if (!isOpen) return null;
++
++  return (
++    <div
++      role="presentation"
++      className="subagent-push-backdrop"
++      onClick={(e) => {
++        if (!busy && e.target === e.currentTarget) onCancel();
++      }}
++    >
++      <div
++        ref={dialogRef}
++        role="dialog"
++        aria-modal="true"
++        aria-labelledby="subagent-push-title"
++        aria-describedby="subagent-push-description"
++        tabIndex={-1}
++        className="subagent-push-dialog"
++      >
++        <div className="subagent-push-body">
++          <div className="subagent-push-icon-wrap" aria-hidden="true">
++            <svg
++              width="22"
++              height="22"
++              viewBox="0 0 24 24"
++              fill="none"
++              stroke="var(--accent)"
++              strokeWidth="2.2"
++              strokeLinecap="round"
++              strokeLinejoin="round"
++            >
++              <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
++              <polyline points="16 6 12 2 8 6" />
++              <line x1="12" y1="2" x2="12" y2="15" />
++            </svg>
++          </div>
++          <div className="subagent-push-content">
++            <div id="subagent-push-title" className="subagent-push-title">
++              {t("subagent.pushConfirmTitle")}
++            </div>
++            <div id="subagent-push-description" className="subagent-push-text">
++              {t("subagent.pushConfirmDescription")}
++            </div>
++            {subagentName && (
++              <div className="subagent-push-target">
++                {subagentName}
++              </div>
++            )}
++            <ul className="subagent-push-points">
++              <li className="subagent-push-point is-warning">
++                <span className="subagent-push-point-bullet" aria-hidden="true">!</span>
++                <span>{t("subagent.pushConfirmNotice1")}</span>
++              </li>
++              <li className="subagent-push-point is-info">
++                <span className="subagent-push-point-bullet" aria-hidden="true">•</span>
++                <span>{t("subagent.pushConfirmNotice2")}</span>
++              </li>
++            </ul>
++          </div>
++        </div>
++        <div className="subagent-push-footer">
++          <button
++            type="button"
++            className="subagent-push-button is-secondary"
++            onClick={onCancel}
++            disabled={busy}
++          >
++            {t("chat.cancel")}
++          </button>
++          <button
++            type="button"
++            className="subagent-push-button is-primary"
++            onClick={onConfirm}
++            disabled={busy}
++            autoFocus
++          >
++            {busy ? t("subagent.pushing") : t("subagent.pushConfirmAction")}
++          </button>
++        </div>
++      </div>
++    </div>
++  );
++}
 diff --git a/demo/lib/message-display.ts b/demo/lib/message-display.ts
 index 7634206..d36efc7 100644
 --- a/demo/lib/message-display.ts
@@ -3150,7 +3671,7 @@ index 0000000..e47455a
 +  return { resumePolicy, setResumePolicy, loading };
 +}
 diff --git a/lib/i18n/messages/en.ts b/lib/i18n/messages/en.ts
-index af91df9..4a2daf2 100644
+index af91df9..d00d3fa 100644
 --- a/lib/i18n/messages/en.ts
 +++ b/lib/i18n/messages/en.ts
 @@ -51,6 +51,7 @@ export const enLocale: LocalePlugin = {
@@ -3175,15 +3696,29 @@ index af91df9..4a2daf2 100644
      "settings.quoteSelection": "Show actions for selected text",
      "settings.sidebar": "Sidebar",
      "settings.filesPlacement": "File browser",
-@@ -185,6 +193,7 @@ export const enLocale: LocalePlugin = {
+@@ -185,6 +193,21 @@ export const enLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "Main agent",
      "agentSwitcher.subagent": "Sub-agent",
 +    "subagent.completed": "Subagent execution completed",
++    "chat.mainTitle": "Main Chat",
++    "chat.mainBadge": "Main",
++    "chat.mainBadgeTooltip": "Main Chat — primary OptChat coordinator session",
++    "subagent.pushToMain": "Push to main",
++    "subagent.pushedToMain": "Pushed to main",
++    "subagent.pushing": "Pushing…",
++    "subagent.pushToMainTooltip": "Push to main: completes this subagent and delivers handoff to main chat. Without pushing, the main chat will never receive results from this subagent.",
++    "subagent.pushConfirmTitle": "Push to main chat?",
++    "subagent.pushConfirmDescription": "Complete this subagent conversation and hand off results to the main chat.",
++    "subagent.pushConfirmNotice1": "The main chat will never receive information or findings from this subagent until you push.",
++    "subagent.pushConfirmNotice2": "After pushing, this subagent becomes inactive (read-only) and cannot be continued.",
++    "subagent.pushConfirmAction": "Push to main",
++    "subagent.bannerNotice": "Subagent workspace · Changes & findings remain isolated until you Push to main",
++    "subagent.bannerCompleted": "Subagent completed · Handoff report delivered to main chat",
      "agentSwitcher.current": "Current",
      "agentSwitcher.count": "{count} sub-agents",
      "agentSwitcher.runningCount": "{count} running",
-@@ -568,6 +577,9 @@ export const enLocale: LocalePlugin = {
+@@ -568,6 +591,9 @@ export const enLocale: LocalePlugin = {
      "chat.modelScopeWarning": "Model scope warning",
      "chat.modelScopeWarnings": "Model scope warnings",
      "chat.send": "Send",
@@ -3194,7 +3729,7 @@ index af91df9..4a2daf2 100644
      "chat.askInCurrent": "Ask here",
      "chat.askInNewChat": "Ask in new chat",
 diff --git a/lib/i18n/messages/zh-CN.ts b/lib/i18n/messages/zh-CN.ts
-index 28d0592..e842099 100644
+index 28d0592..527c6c7 100644
 --- a/lib/i18n/messages/zh-CN.ts
 +++ b/lib/i18n/messages/zh-CN.ts
 @@ -51,6 +51,7 @@ export const zhCNLocale: LocalePlugin = {
@@ -3219,15 +3754,29 @@ index 28d0592..e842099 100644
      "settings.quoteSelection": "选中文字时显示提问浮窗",
      "settings.sidebar": "侧边栏",
      "settings.filesPlacement": "文件浏览器",
-@@ -185,6 +193,7 @@ export const zhCNLocale: LocalePlugin = {
+@@ -185,6 +193,21 @@ export const zhCNLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
 +    "subagent.completed": "子 Agent 运行已完成",
++    "chat.mainTitle": "主对话",
++    "chat.mainBadge": "主",
++    "chat.mainBadgeTooltip": "主对话 — OptChat 核心协调会话",
++    "subagent.pushToMain": "Push to main",
++    "subagent.pushedToMain": "已同步到主对话",
++    "subagent.pushing": "正在同步…",
++    "subagent.pushToMainTooltip": "Push to main: 结束此子会话并将结果交接给主对话。若未推送，主对话将永远无法获取此子会话的信息。",
++    "subagent.pushConfirmTitle": "同步并结束子对话？",
++    "subagent.pushConfirmDescription": "结束此子对话并将交接报告发送给主对话。",
++    "subagent.pushConfirmNotice1": "在您点击推送前，主对话绝不会收到此子会话的任何信息与成果。",
++    "subagent.pushConfirmNotice2": "推送完成后，此子会话将变为只读/非活动状态，无法继续对话。",
++    "subagent.pushConfirmAction": "Push to main",
++    "subagent.bannerNotice": "子 Agent 独立工作区 · 更改与成果在 Push to main 之前保持隔离",
++    "subagent.bannerCompleted": "子 Agent 已结束 · 交接报告已送达主对话",
      "agentSwitcher.current": "当前",
      "agentSwitcher.count": "{count} 个子 Agent",
      "agentSwitcher.runningCount": "{count} 个运行中",
-@@ -568,6 +577,9 @@ export const zhCNLocale: LocalePlugin = {
+@@ -568,6 +591,9 @@ export const zhCNLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型范围警告",
      "chat.modelScopeWarnings": "模型范围警告",
      "chat.send": "发送",
@@ -3238,7 +3787,7 @@ index 28d0592..e842099 100644
      "chat.askInCurrent": "在当前对话询问",
      "chat.askInNewChat": "在新对话询问",
 diff --git a/lib/i18n/messages/zh-TW.ts b/lib/i18n/messages/zh-TW.ts
-index 2eb4400..370f6ac 100644
+index 2eb4400..4afa3ef 100644
 --- a/lib/i18n/messages/zh-TW.ts
 +++ b/lib/i18n/messages/zh-TW.ts
 @@ -51,6 +51,7 @@ export const zhTWLocale: LocalePlugin = {
@@ -3263,15 +3812,29 @@ index 2eb4400..370f6ac 100644
      "settings.quoteSelection": "選取文字時顯示提問浮窗",
      "settings.sidebar": "側邊欄",
      "settings.filesPlacement": "檔案瀏覽器",
-@@ -185,6 +193,7 @@ export const zhTWLocale: LocalePlugin = {
+@@ -185,6 +193,21 @@ export const zhTWLocale: LocalePlugin = {
      "agentSwitcher.title": "Agents",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
 +    "subagent.completed": "子 Agent 執行已完成",
++    "chat.mainTitle": "主對話",
++    "chat.mainBadge": "主",
++    "chat.mainBadgeTooltip": "主對話 — OptChat 核心協調會話",
++    "subagent.pushToMain": "Push to main",
++    "subagent.pushedToMain": "已同步到主對話",
++    "subagent.pushing": "正在同步…",
++    "subagent.pushToMainTooltip": "Push to main: 結束此子會話並將結果交接給主對話。若未推送，主對話將永遠無法獲取此子會話的資訊。",
++    "subagent.pushConfirmTitle": "同步並結束子對話？",
++    "subagent.pushConfirmDescription": "結束此子對話並將交接報告發送給主對話。",
++    "subagent.pushConfirmNotice1": "在您點擊推送前，主對話絕不會收到此子會話的任何資訊與成果。",
++    "subagent.pushConfirmNotice2": "推送完成後，此子會話將變為唯讀/非活動狀態，無法繼續對話。",
++    "subagent.pushConfirmAction": "Push to main",
++    "subagent.bannerNotice": "子 Agent 獨立工作區 · 變更與成果在 Push to main 之前保持隔離",
++    "subagent.bannerCompleted": "子 Agent 已結束 · 交接報告已送達主對話",
      "agentSwitcher.current": "目前",
      "agentSwitcher.count": "{count} 個子 Agent",
      "agentSwitcher.runningCount": "{count} 個執行中",
-@@ -568,6 +577,9 @@ export const zhTWLocale: LocalePlugin = {
+@@ -568,6 +591,9 @@ export const zhTWLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型範圍警告",
      "chat.modelScopeWarnings": "模型範圍警告",
      "chat.send": "傳送",
@@ -6033,6 +6596,142 @@ index 0000000..cf18378
 +    rmSync(dir, { recursive: true, force: true });
 +  }
 +});
+diff --git a/lib/optchat-main-highlight-and-push.test.mjs b/lib/optchat-main-highlight-and-push.test.mjs
+new file mode 100644
+index 0000000..446f431
+--- /dev/null
++++ b/lib/optchat-main-highlight-and-push.test.mjs
+@@ -0,0 +1,130 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url);
++const { getSessionFamily, listSessionFamilies } = await jiti.import("./session-family.ts");
++const { buildSessionTree } = await jiti.import("./session-tree.ts");
++const { isOptchatMainSession, isOptchatSubagentSession } = await jiti.import("./optchat-shared.ts");
++
++function createMockSession(id, name, modified, relation, cwd = "/home/nixos") {
++  return {
++    path: `/home/nixos/.pi/agent/sessions/--home-nixos--/${id}.jsonl`,
++    id,
++    name,
++    cwd,
++    created: modified,
++    modified,
++    messageCount: 5,
++    firstMessage: name,
++    ...(relation ? { relation } : {}),
++  };
++}
++
++test("OptChat main session identification", () => {
++  assert.equal(isOptchatMainSession({ id: "optchat_main_default", name: "OptChat" }), true);
++  assert.equal(isOptchatMainSession({ id: "uuid-1234", name: "OptChat (default)" }), true);
++  assert.equal(isOptchatMainSession({ id: "uuid-1234", name: "OptChat (dev)" }), true);
++  assert.equal(isOptchatMainSession({ id: "uuid-1234", name: "[Subagent] Task" }), false);
++  assert.equal(isOptchatMainSession({ id: "uuid-1234", name: "Regular Chat" }), false);
++});
++
++test("OptChat main chat always sorts first in listSessionFamilies even when subagents are newer", () => {
++  const mainSession = createMockSession(
++    "main-uuid",
++    "OptChat (default)",
++    "2026-10-01T00:00:00.000Z",
++  );
++  const userSubagent1 = createMockSession(
++    "user-sub-1",
++    "[Subagent] Run background worker",
++    "2026-10-31T12:00:00.000Z",
++    { kind: "fork", originSessionId: "main-uuid" },
++  );
++  const userSubagent2 = createMockSession(
++    "user-sub-2",
++    "[Subagent] Clean logs",
++    "2026-10-30T10:00:00.000Z",
++    { kind: "fork", originSessionId: "main-uuid" },
++  );
++
++  const families = listSessionFamilies([userSubagent2, userSubagent1, mainSession]);
++  assert.equal(families.length, 3);
++  assert.equal(families[0].root.id, "main-uuid", "Main session must be sorted first");
++  assert.equal(families[1].root.id, "user-sub-1");
++  assert.equal(families[2].root.id, "user-sub-2");
++});
++
++test("OptChat main chat is always at top of the project session tree", () => {
++  const mainSession = createMockSession(
++    "main-uuid",
++    "OptChat (default)",
++    "2026-10-01T00:00:00.000Z",
++  );
++  const userSubagent = createMockSession(
++    "user-sub-1",
++    "[Subagent] Run background worker",
++    "2026-10-31T15:00:00.000Z",
++    { kind: "fork", originSessionId: "main-uuid" },
++  );
++
++  const tree = buildSessionTree({
++    sessions: [userSubagent, mainSession],
++    uiState: {
++      projects: {},
++      sessions: {},
++      projectOrder: [],
++    },
++    runningIds: new Set(),
++    awaitingIds: new Set(),
++    unreadIds: new Set(),
++    selectedSessionId: "main-uuid",
++    currentProject: null,
++    groupExpansion: { "/home/nixos": true },
++    moreShown: {},
++    pinnedCollapsed: false,
++  });
++
++  const sessionRows = tree.rows.filter((row) => row.kind === "session");
++  assert.ok(sessionRows.length >= 2);
++  assert.equal(sessionRows[0].family.root.id, "main-uuid", "Main chat must be first session row in the project");
++  assert.equal(isOptchatMainSession(sessionRows[0].family.root), true);
++  assert.equal(sessionRows[1].family.root.id, "user-sub-1");
++});
++
++test("Project containing OptChat main session sorts above other projects", () => {
++  const otherProjectSession = createMockSession(
++    "other-proj-session",
++    "Work in other repo",
++    "2026-10-31T20:00:00.000Z",
++    undefined,
++    "/home/nixos/other-repo",
++  );
++  const mainSession = createMockSession(
++    "main-uuid",
++    "OptChat (default)",
++    "2026-10-01T00:00:00.000Z",
++    undefined,
++    "/home/nixos/main-repo",
++  );
++
++  const tree = buildSessionTree({
++    sessions: [otherProjectSession, mainSession],
++    uiState: {
++      projects: {},
++      sessions: {},
++      projectOrder: [],
++    },
++    runningIds: new Set(),
++    awaitingIds: new Set(),
++    unreadIds: new Set(),
++    selectedSessionId: "main-uuid",
++    currentProject: null,
++    groupExpansion: { "/home/nixos/main-repo": true, "/home/nixos/other-repo": true },
++    moreShown: {},
++    pinnedCollapsed: false,
++  });
++
++  assert.equal(tree.projects[0].key, "/home/nixos/main-repo", "Project with main chat must sort to the top");
++  assert.equal(tree.projects[1].key, "/home/nixos/other-repo");
++});
 diff --git a/lib/optchat-main-prompt-persistence.test.mjs b/lib/optchat-main-prompt-persistence.test.mjs
 new file mode 100644
 index 0000000..92172d5
@@ -7348,10 +8047,31 @@ index e7736d7..470fb80 100644
      if (filePath) targets.set(id, filePath);
      else missing.push(id);
 diff --git a/lib/session-family.ts b/lib/session-family.ts
-index 9d39c43..a2f772e 100644
+index 9d39c43..1453a93 100644
 --- a/lib/session-family.ts
 +++ b/lib/session-family.ts
-@@ -73,8 +73,12 @@ export function getSessionFamily(
+@@ -1,4 +1,5 @@
+ import type { SessionInfo } from "./types";
++import { isOptchatMainSession } from "./optchat-shared";
+ 
+ export interface SessionFamily {
+   root: SessionInfo;
+@@ -65,7 +66,13 @@ export function listSessionFamilies(sessions: readonly SessionInfo[]): SessionFa
+     if (session.modified > family.latestModified) family.latestModified = session.modified;
+   }
+ 
+-  return [...families.values()].sort((a, b) => b.latestModified.localeCompare(a.latestModified));
++  return [...families.values()].sort((a, b) => {
++    const aMain = isOptchatMainSession(a.root);
++    const bMain = isOptchatMainSession(b.root);
++    if (aMain && !bMain) return -1;
++    if (!aMain && bMain) return 1;
++    return b.latestModified.localeCompare(a.latestModified);
++  });
+ }
+ 
+ export function getSessionFamily(
+@@ -73,8 +80,12 @@ export function getSessionFamily(
    sessionId: string | null | undefined,
  ): SessionFamily | null {
    if (!sessionId) return null;
@@ -7454,7 +8174,7 @@ index ea96bc0..18be5e9 100644
  }
  
 diff --git a/lib/session-tree.ts b/lib/session-tree.ts
-index 89560fb..08ed115 100644
+index 89560fb..de7d058 100644
 --- a/lib/session-tree.ts
 +++ b/lib/session-tree.ts
 @@ -21,6 +21,7 @@ import { listSessionFamilies, type SessionFamily } from "./session-family";
@@ -7473,7 +8193,59 @@ index 89560fb..08ed115 100644
    const archivedAt = finiteNumber(familyEntry(state, family.root.id)?.archivedAt);
    if (archivedAt === null) return false;
    if (anyMemberIn(family, runningIds)) return false;
-@@ -619,6 +621,7 @@ export function familiesToArchive(
+@@ -440,7 +442,13 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+     const pinnedAt = (family: SessionFamily) => finiteNumber(familyEntry(uiState, family.root.id)?.pinnedAt) ?? 0;
+     const sorted = pinnedFamilies
+       .map((family, index) => ({ family, index }))
+-      .sort((a, b) => compareDesc(pinnedAt(a.family), pinnedAt(b.family)) || a.index - b.index)
++      .sort((a, b) => {
++        const aMain = isOptchatMainSession(a.family.root);
++        const bMain = isOptchatMainSession(b.family.root);
++        if (aMain && !bMain) return -1;
++        if (!aMain && bMain) return 1;
++        return compareDesc(pinnedAt(a.family), pinnedAt(b.family)) || a.index - b.index;
++      })
+       .map(({ family }) => family);
+     let running = 0;
+     let unread = 0;
+@@ -498,9 +506,19 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+     indexed.filter(({ project }) => project.pinned),
+     (a, b) => compareDesc(projectPinnedAt(b.project), projectPinnedAt(a.project)) || a.index - b.index,
+   );
++  const hasOptchatMain = (project: SidebarProject) => {
++    const list = projectFamilies.get(project.key);
++    return list?.some((family) => isOptchatMainSession(family.root)) ?? false;
++  };
+   const otherProjects = orderBand(
+     indexed.filter(({ project }) => !project.pinned),
+-    (a, b) => compareDesc(activityOf(a.project), activityOf(b.project)) || a.index - b.index,
++    (a, b) => {
++      const aMain = hasOptchatMain(a.project);
++      const bMain = hasOptchatMain(b.project);
++      if (aMain && !bMain) return -1;
++      if (!aMain && bMain) return 1;
++      return compareDesc(activityOf(a.project), activityOf(b.project)) || a.index - b.index;
++    },
+   );
+   const orderedProjects = [...pinnedProjects, ...otherProjects];
+   const unorderedKeys = (band: SidebarProject[]) => band.filter((project) => !rank.has(project.key)).map((project) => project.key);
+@@ -510,7 +528,14 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+     .map((project) => project.key);
+ 
+   for (const project of orderedProjects) {
+-    const groupFamilies = projectFamilies.get(project.key) ?? [];
++    const rawGroupFamilies = projectFamilies.get(project.key) ?? [];
++    const groupFamilies = [...rawGroupFamilies].sort((a, b) => {
++      const aMain = isOptchatMainSession(a.root);
++      const bMain = isOptchatMainSession(b.root);
++      if (aMain && !bMain) return -1;
++      if (!aMain && bMain) return 1;
++      return 0;
++    });
+     const expanded = isGroupExpanded(project, input.groupExpansion);
+     let running = 0;
+     let unread = 0;
+@@ -619,6 +644,7 @@ export function familiesToArchive(
    const ids: string[] = [];
    for (const family of listSessionFamilies(input.sessions)) {
      if (familyProjectKey(family) !== projectKey) continue;
@@ -7481,7 +8253,7 @@ index 89560fb..08ed115 100644
      if (isFamilyArchived(family, input.uiState, input.runningIds)) continue;
      if (isFamilyPinned(family, input.uiState, input.runningIds)) continue;
      const status = familyStatus(family, input);
-@@ -667,7 +670,7 @@ export function familiesToDelete(
+@@ -667,7 +693,7 @@ export function familiesToDelete(
    const ids: string[] = [];
    let running = 0;
    for (const family of listSessionFamilies(input.sessions)) {
