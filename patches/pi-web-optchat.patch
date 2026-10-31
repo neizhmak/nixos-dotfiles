@@ -3374,10 +3374,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..1061cc3
+index 0000000..a4c40ef
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1648 @@
+@@ -0,0 +1,1658 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -3916,6 +3916,8 @@ index 0000000..1061cc3
 +  const taskTitle = run.task.trim().replace(/\s+/g, " ");
 +  const shortTitle = taskTitle.length > 60 ? `${taskTitle.slice(0, 57)}...` : taskTitle;
 +
++  const isUserSubagent = Boolean(run.connected);
++
 +  return {
 +    id: sessionId,
 +    path: sessionPath,
@@ -3926,10 +3928,18 @@ index 0000000..1061cc3
 +    messageCount: 1,
 +    firstMessage: taskTitle,
 +    parentSessionId,
-+    relation: {
-+      kind: "fork",
-+      originSessionId: parentSessionId,
-+    },
++    relation: isUserSubagent
++      ? {
++          kind: "fork",
++          originSessionId: parentSessionId,
++        }
++      : {
++          kind: "subagent",
++          parentSessionId,
++          description: taskTitle,
++          profile: run.model || "subagent",
++          status,
++        },
 +    subagentStatus: status,
 +    transient: false,
 +  };
@@ -5059,6 +5069,146 @@ index 0000000..936941c
 +  if (path.includes("/runs/")) return true;
 +  return false;
 +}
+diff --git a/lib/optchat-subagent-visibility.test.mjs b/lib/optchat-subagent-visibility.test.mjs
+new file mode 100644
+index 0000000..02af61e
+--- /dev/null
++++ b/lib/optchat-subagent-visibility.test.mjs
+@@ -0,0 +1,134 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++});
++
++const { optchatSubagentToSessionInfo } = await jiti.import("./optchat-bridge.ts");
++const { listSessionFamilies, getSessionFamily } = await jiti.import("./session-family.ts");
++const { buildSessionTree } = await jiti.import("./session-tree.ts");
++
++test("subagent visibility: agent-created subagents appear in Agents panel, user-created appear in sidebar", () => {
++  const tmp = mkdtempSync(join(tmpdir(), "subagent-visibility-test-"));
++  try {
++    const parentSessionId = "01a18777-3808-7690-af6f-a0e2fd9ffed4";
++    const mainSession = {
++      id: parentSessionId,
++      path: join(tmp, "main.jsonl"),
++      cwd: tmp,
++      name: "OptChat (default)",
++      created: new Date().toISOString(),
++      modified: new Date().toISOString(),
++      messageCount: 5,
++      firstMessage: "Hello",
++      transient: false,
++    };
++    writeFileSync(mainSession.path, JSON.stringify({ type: "session", id: parentSessionId }) + "\n");
++
++    const userRunPath = join(tmp, "user-subagent.jsonl");
++    writeFileSync(userRunPath, JSON.stringify({ type: "session", id: "user_subagent_1" }) + "\n");
++    const userSubagentItem = {
++      sessionId: "user_subagent_1",
++      sessionPath: userRunPath,
++      run: {
++        id: "u1111111",
++        task: "User created task in connected window",
++        cwd: tmp,
++        model: "gemini-3.8-flash-high",
++        parentSession: parentSessionId,
++        started: Date.now() - 60000,
++        ended: Date.now() - 30000,
++        state: "completed",
++        connected: true, // Created by user
++      },
++    };
++
++    const agentRunPath = join(tmp, "agent-subagent.jsonl");
++    writeFileSync(agentRunPath, JSON.stringify({ type: "session", id: "agent_subagent_2" }) + "\n");
++    const agentSubagentItem = {
++      sessionId: "agent_subagent_2",
++      sessionPath: agentRunPath,
++      run: {
++        id: "a2222222",
++        task: "Agent spawned task to search logs",
++        cwd: tmp,
++        model: "gemini-3.8-flash-high",
++        parentSession: parentSessionId,
++        started: Date.now() - 20000,
++        ended: Date.now() - 10000,
++        state: "completed",
++        // connected is undefined: spawned by agent
++      },
++    };
++
++    const userInfo = optchatSubagentToSessionInfo(userSubagentItem, parentSessionId);
++    const agentInfo = optchatSubagentToSessionInfo(agentSubagentItem, parentSessionId);
++
++    // 1. User-created subagent must have relation.kind: "fork"
++    assert.equal(userInfo.relation?.kind, "fork", "User subagent must be relation kind 'fork'");
++
++    // 2. Agent-created subagent must have relation.kind: "subagent"
++    assert.equal(agentInfo.relation?.kind, "subagent", "Agent subagent must be relation kind 'subagent'");
++    assert.equal(agentInfo.relation?.parentSessionId, parentSessionId);
++    assert.equal(agentInfo.relation?.description, "Agent spawned task to search logs");
++
++    // 3. Family grouping:
++    const allSessions = [mainSession, userInfo, agentInfo];
++    const families = listSessionFamilies(allSessions);
++
++    // Main family must contain the agent-created subagent in its subagents list
++    const mainFamily = getSessionFamily(allSessions, parentSessionId);
++    assert.ok(mainFamily, "Main family must exist");
++    assert.equal(mainFamily.root.id, parentSessionId);
++    assert.equal(mainFamily.subagents.length, 1, "Main family should contain exactly 1 subagent (the agent-spawned one)");
++    assert.equal(mainFamily.subagents[0].id, "agent_subagent_2");
++
++    // Placeholder ID 'optchat_main_default' must also resolve to the main family
++    const placeholderFamily = getSessionFamily(allSessions, "optchat_main_default");
++    assert.ok(placeholderFamily, "Placeholder ID must resolve to main family");
++    assert.equal(placeholderFamily.root.id, parentSessionId);
++    assert.equal(placeholderFamily.subagents.length, 1);
++
++    // Selected agent subagent must also resolve to the family (keeping top bar Agents button visible)
++    const agentSubagentFamily = getSessionFamily(allSessions, "agent_subagent_2");
++    assert.ok(agentSubagentFamily, "Agent subagent must resolve to its family");
++    assert.equal(agentSubagentFamily.root.id, parentSessionId);
++    assert.equal(agentSubagentFamily.subagents.length, 1);
++
++    // User-created subagent must be its own family root (so it appears in sidebar)
++    const userFamily = getSessionFamily(allSessions, "user_subagent_1");
++    assert.ok(userFamily, "User subagent must be its own family");
++    assert.equal(userFamily.root.id, "user_subagent_1");
++    assert.equal(userFamily.subagents.length, 0);
++
++    // 4. Sidebar tree:
++    const tree = buildSessionTree({
++      sessions: allSessions,
++      uiState: { sessions: {}, projects: {}, projectOrder: [] },
++      runningIds: new Set(),
++      unreadIds: new Set(),
++      selectedSessionId: parentSessionId,
++      currentProject: { key: tmp, root: tmp },
++      groupExpansion: {},
++      moreShown: {},
++    });
++
++    const sessionRows = tree.rows.filter((r) => r.kind === "session");
++    const sessionRowIds = sessionRows.map((r) => r.family.root.id);
++
++    // Sidebar MUST display the main session and the user-created subagent
++    assert.ok(sessionRowIds.includes(parentSessionId), "Sidebar must display main session");
++    assert.ok(sessionRowIds.includes("user_subagent_1"), "Sidebar must display user-created subagent");
++
++    // Sidebar MUST NOT display the agent-created subagent
++    assert.ok(!sessionRowIds.includes("agent_subagent_2"), "Sidebar must NOT display agent-created subagent");
++  } finally {
++    rmSync(tmp, { recursive: true, force: true });
++  }
++});
 diff --git a/lib/panel-layout.ts b/lib/panel-layout.ts
 index 4695506..bcf6b4b 100644
 --- a/lib/panel-layout.ts
@@ -5414,6 +5564,23 @@ index e7736d7..470fb80 100644
      const filePath = await resolveSessionPath(id);
      if (filePath) targets.set(id, filePath);
      else missing.push(id);
+diff --git a/lib/session-family.ts b/lib/session-family.ts
+index 9d39c43..a2f772e 100644
+--- a/lib/session-family.ts
++++ b/lib/session-family.ts
+@@ -73,8 +73,12 @@ export function getSessionFamily(
+   sessionId: string | null | undefined,
+ ): SessionFamily | null {
+   if (!sessionId) return null;
++  const isOptchatPlaceholder = sessionId.startsWith("optchat_main_");
++  const optchatProfile = isOptchatPlaceholder ? sessionId.replace("optchat_main_", "") : null;
++
+   return listSessionFamilies(sessions).find((family) => (
+     family.root.id === sessionId
++    || (optchatProfile !== null && family.root.name === `OptChat (${optchatProfile})`)
+     || family.subagents.some((session) => session.id === sessionId)
+   )) ?? null;
+ }
 diff --git a/lib/session-reader.ts b/lib/session-reader.ts
 index 6b8ee45..48499cb 100644
 --- a/lib/session-reader.ts
