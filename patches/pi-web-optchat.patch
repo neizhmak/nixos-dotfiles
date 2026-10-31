@@ -3877,10 +3877,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..7b03d2d
+index 0000000..255bbcb
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1952 @@
+@@ -0,0 +1,1960 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -5388,8 +5388,16 @@ index 0000000..7b03d2d
 +        data: result,
 +      });
 +    }
-+    if (body?.type === "get_tools" || body?.type === "get_commands") {
-+      return NextResponse.json({ success: true, data: [] });
++    if (body?.type === "get_tools" || body?.type === "get_commands" || body?.type === "set_tools") {
++      const { startRpcSession, getRpcSession } = await import("./rpc-manager");
++      const sessionsDir = join(getAgentDir(), "sessions");
++      const main = ensureMainOptchatSession(sessionsDir, profileName);
++      const existing = getRpcSession(main.sessionId) || getRpcSession(id);
++      const session = existing?.isAlive()
++        ? existing
++        : (await startRpcSession(main.sessionId, main.sessionPath, provCwd, { profile: profileName })).session;
++      const result = await session.send(body);
++      return NextResponse.json({ success: true, data: result });
 +    }
 +    return NextResponse.json({ success: true });
 +  }
@@ -7480,6 +7488,139 @@ index 0000000..92172d5
 +    process.env.OPTCHAT_HOME = origOptchatHome;
 +    process.env.PI_CODING_AGENT_DIR = origPiDir;
 +    rmSync(testRoot, { recursive: true, force: true });
++  }
++});
+diff --git a/lib/optchat-main-tools.test.mjs b/lib/optchat-main-tools.test.mjs
+new file mode 100644
+index 0000000..5fae3f6
+--- /dev/null
++++ b/lib/optchat-main-tools.test.mjs
+@@ -0,0 +1,127 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++  alias: {
++    "@earendil-works/pi-coding-agent": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-coding-agent/dist/index.js",
++    "@earendil-works/pi-ai": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-ai/dist/index.js",
++    "@earendil-works/pi-agent-core": "/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-agent-core/dist/index.js",
++  },
++});
++
++const { handleOptchatAgentPost, ensureMainOptchatSession } = await jiti.import("./optchat-bridge.ts");
++const { getRpcSession } = await jiti.import("./rpc-manager.ts");
++const { createProfile, loadConfig, profilePath, saveConfig } = await jiti.import("/home/nixos/workspaces/pi-optchat/src/profiles.ts");
++
++test("reproduce: main chat get_tools and get_commands return real tools instead of empty array", async () => {
++  const testRoot = mkdtempSync(join(tmpdir(), "optchat-main-tools-test-"));
++  const origOptchatHome = process.env.OPTCHAT_HOME;
++  const origPiDir = process.env.PI_CODING_AGENT_DIR;
++  process.env.OPTCHAT_HOME = join(testRoot, "optchat");
++  process.env.PI_CODING_AGENT_DIR = join(testRoot, "pi");
++
++  mkdirSync(process.env.OPTCHAT_HOME, { recursive: true });
++  mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
++
++  createProfile("default");
++  const config = loadConfig(profilePath("default"));
++  saveConfig(profilePath("default"), {
++    ...config,
++    main: { provider: "faux", model: "faux-model", thinking: "off" },
++    compactor: { provider: "faux", model: "faux-model", thinking: "off" },
++  });
++
++  const faux = fauxProvider({
++    models: [
++      {
++        id: "faux-model",
++        name: "Faux Model",
++        reasoning: false,
++        input: ["text"],
++        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++        contextWindow: 100000,
++        maxTokens: 1000,
++      },
++    ],
++  });
++
++  faux.setResponses([
++    fauxAssistantMessage([{ type: "text", text: "Hello from faux" }]),
++  ]);
++
++  globalThis.__testFauxTools = faux;
++  mkdirSync(join(process.env.PI_CODING_AGENT_DIR, "extensions"), { recursive: true });
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "extensions", "faux.ts"), `
++export default function (pi) {
++  if (globalThis.__testFauxTools) {
++    pi.registerProvider("faux", globalThis.__testFauxTools.provider);
++  }
++}
++`);
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "models.json"), JSON.stringify({
++    providers: {
++      faux: {
++        id: "faux",
++        name: "Faux Provider",
++        api: "chat",
++        models: [
++          {
++            id: "faux-model",
++            name: "Faux Model",
++            reasoning: false,
++            input: ["text"],
++            contextWindow: 100000,
++            maxTokens: 1000,
++          },
++        ],
++      },
++    },
++  }, null, 2));
++
++  try {
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, "sessions");
++    const main = ensureMainOptchatSession(sessionsDir, "default");
++
++    // Test get_tools for optchat_main_default
++    const toolsRes1 = await handleOptchatAgentPost("optchat_main_default", { type: "get_tools" });
++    assert(toolsRes1, "handleOptchatAgentPost must return response for get_tools");
++    const json1 = await toolsRes1.json();
++    assert.equal(json1.success, true);
++    // Reproduction assertion: In buggy code, json1.data is [] (0 tools)
++    assert(Array.isArray(json1.data), "data should be an array");
++    assert(json1.data.length > 0, `Expected active tools, but got ${json1.data.length} tools`);
++
++    // Test get_tools for real session UUID
++    const toolsRes2 = await handleOptchatAgentPost(main.sessionId, { type: "get_tools" });
++    assert(toolsRes2, "handleOptchatAgentPost must return response for real sessionId get_tools");
++    const json2 = await toolsRes2.json();
++    assert.equal(json2.success, true);
++    assert(Array.isArray(json2.data), "data should be an array");
++    assert(json2.data.length > 0, `Expected active tools for main.sessionId, but got ${json2.data.length} tools`);
++
++    // Check that standard tools exist
++    const toolNames = json2.data.map((t) => t.name);
++    assert(toolNames.includes("read"), "read tool should be available");
++    assert(toolNames.includes("write"), "write tool should be available");
++
++    // Clean up running session
++    const rpcSession = getRpcSession(main.sessionId);
++    if (rpcSession?.isAlive()) {
++      await rpcSession.shutdown();
++    }
++  } finally {
++    process.env.OPTCHAT_HOME = origOptchatHome;
++    process.env.PI_CODING_AGENT_DIR = origPiDir;
++    delete globalThis.__testFauxTools;
++    try {
++      rmSync(testRoot, { recursive: true, force: true });
++    } catch {}
 +  }
 +});
 diff --git a/lib/optchat-shared.ts b/lib/optchat-shared.ts
