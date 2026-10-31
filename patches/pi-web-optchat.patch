@@ -955,10 +955,16 @@ index 62c25e4..7bbf5be 100644
  import "./sidebar.css";
  import "./sidebar-menu.css";
 diff --git a/app/settings.css b/app/settings.css
-index f0e2e95..06ccdb2 100644
+index f0e2e95..6450a5b 100644
 --- a/app/settings.css
 +++ b/app/settings.css
-@@ -1603,11 +1603,11 @@
+@@ -1599,15 +1599,16 @@
+ }
+ 
+ /* A note on the options above it, not an introduction to them. */
+-.settings-chat-options + .settings-general-description {
++.settings-chat-options + .settings-general-description,
++.settings-chat-option > .settings-general-description {
    margin: 6px 0 0;
  }
  
@@ -973,7 +979,7 @@ index f0e2e95..06ccdb2 100644
    grid-auto-rows: 40px;
    gap: 10px;
    max-width: 428px;
-@@ -1617,7 +1617,7 @@
+@@ -1617,7 +1618,7 @@
  .settings-theme-option {
    position: relative;
    display: flex;
@@ -982,7 +988,7 @@ index f0e2e95..06ccdb2 100644
    min-width: 0;
    border-radius: 9px;
    cursor: pointer;
-@@ -1628,7 +1628,7 @@
+@@ -1628,7 +1629,7 @@
  }
  
  .settings-theme-option[data-wide] {
@@ -2763,7 +2769,7 @@ index f96a924..e7a0008 100644
            <span className="session-tree-title-base">{forkTitle.base}</span>
            <span className="session-tree-title-suffix">{forkTitle.suffix}</span>
 diff --git a/components/SettingsPanel.tsx b/components/SettingsPanel.tsx
-index c5f4676..2816da7 100644
+index c5f4676..c93ca38 100644
 --- a/components/SettingsPanel.tsx
 +++ b/components/SettingsPanel.tsx
 @@ -14,6 +14,7 @@ import {
@@ -2840,73 +2846,95 @@ index c5f4676..2816da7 100644
                >
                  <input
                    type="radio"
-@@ -366,6 +396,44 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
+@@ -366,19 +396,76 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
                </label>
              </div>
            </div>
-+          <div className="settings-chat-option settings-chat-switch-option" role="radiogroup" aria-label={t("settings.resumePolicy")}>
-+            <span>{t("settings.resumePolicy")}</span>
-+            <div className="settings-send-mode-options">
-+              <label className="settings-send-mode-option">
-+                <input
-+                  type="radio"
-+                  name="resume-policy"
-+                  value="manual"
-+                  checked={resumePolicy === "manual"}
-+                  onChange={() => void setResumePolicy("manual")}
-+                  className="sr-only"
-+                />
-+                <span className="settings-send-mode-label">{t("settings.resumePolicyManual")}</span>
-+              </label>
-+              <label className="settings-send-mode-option">
-+                <input
-+                  type="radio"
-+                  name="resume-policy"
-+                  value="silent"
-+                  checked={resumePolicy === "silent"}
-+                  onChange={() => void setResumePolicy("silent")}
-+                  className="sr-only"
-+                />
-+                <span className="settings-send-mode-label">{t("settings.resumePolicySilent")}</span>
-+              </label>
-+              <label className="settings-send-mode-option">
-+                <input
-+                  type="radio"
-+                  name="resume-policy"
-+                  value="prompt"
-+                  checked={resumePolicy === "prompt"}
-+                  onChange={() => void setResumePolicy("prompt")}
-+                  className="sr-only"
-+                />
-+                <span className="settings-send-mode-label">{t("settings.resumePolicyPrompt")}</span>
-+              </label>
+-          <div className="settings-chat-option settings-chat-switch-option">
+-            <span>{t("settings.cacheMissNotices")}</span>
+-            <ConfigSwitch
+-              checked={cacheMissNotices === true}
+-              loading={(cacheMissNotices === null && !cacheMissNoticesError) || cacheMissNoticesSaving}
+-              label={t("settings.cacheMissNotices")}
+-              describedBy="settings-cache-miss-notices-description"
+-              onChange={(enabled) => void toggleCacheMissNotices(enabled)}
+-            />
++          <div className="settings-chat-option">
++            <div className="settings-chat-switch-option" role="radiogroup" aria-label={t("settings.resumePolicy")} aria-describedby="settings-resume-policy-description">
++              <span>{t("settings.resumePolicy")}</span>
++              <div className="settings-send-mode-options">
++                <label className="settings-send-mode-option">
++                  <input
++                    type="radio"
++                    name="resume-policy"
++                    value="manual"
++                    checked={resumePolicy === "manual"}
++                    onChange={() => void setResumePolicy("manual")}
++                    className="sr-only"
++                  />
++                  <span className="settings-send-mode-label">{t("settings.resumePolicyManual")}</span>
++                </label>
++                <label className="settings-send-mode-option">
++                  <input
++                    type="radio"
++                    name="resume-policy"
++                    value="silent"
++                    checked={resumePolicy === "silent"}
++                    onChange={() => void setResumePolicy("silent")}
++                    className="sr-only"
++                  />
++                  <span className="settings-send-mode-label">{t("settings.resumePolicySilent")}</span>
++                </label>
++                <label className="settings-send-mode-option">
++                  <input
++                    type="radio"
++                    name="resume-policy"
++                    value="prompt"
++                    checked={resumePolicy === "prompt"}
++                    onChange={() => void setResumePolicy("prompt")}
++                    className="sr-only"
++                  />
++                  <span className="settings-send-mode-label">{t("settings.resumePolicyPrompt")}</span>
++                </label>
++              </div>
 +            </div>
++            <p id="settings-resume-policy-description" className="settings-general-description">{t("settings.resumePolicyDescription")}</p>
 +          </div>
-           <div className="settings-chat-option settings-chat-switch-option">
-             <span>{t("settings.cacheMissNotices")}</span>
-             <ConfigSwitch
-@@ -376,7 +444,20 @@ function GeneralSettings({ sessionId, onSessionReloaded, quoteSelectionEnabled,
-               onChange={(enabled) => void toggleCacheMissNotices(enabled)}
-             />
++          <div className="settings-chat-option">
++            <div className="settings-chat-switch-option">
++              <span>{t("settings.cacheMissNotices")}</span>
++              <ConfigSwitch
++                checked={cacheMissNotices === true}
++                loading={(cacheMissNotices === null && !cacheMissNoticesError) || cacheMissNoticesSaving}
++                label={t("settings.cacheMissNotices")}
++                describedBy="settings-cache-miss-notices-description"
++                onChange={(enabled) => void toggleCacheMissNotices(enabled)}
++              />
++            </div>
++            <p id="settings-cache-miss-notices-description" className="settings-general-description">{t("settings.cacheMissNoticesDescription")}</p>
++            {cacheMissNoticesError && <p role="alert" className="settings-general-error">{cacheMissNoticesError}</p>}
++          </div>
++          <div className="settings-chat-option">
++            <div className="settings-chat-switch-option">
++              <span>{t("settings.silentUserSubagents")}</span>
++              <ConfigSwitch
++                checked={silentUserSubagents !== false}
++                loading={(silentUserSubagents === null && !silentUserSubagentsError) || silentUserSubagentsSaving}
++                label={t("settings.silentUserSubagents")}
++                describedBy="settings-silent-user-subagents-description"
++                onChange={(enabled) => void toggleSilentUserSubagents(enabled)}
++              />
++            </div>
++            <p id="settings-silent-user-subagents-description" className="settings-general-description">{t("settings.silentUserSubagentsDescription")}</p>
++            {silentUserSubagentsError && <p role="alert" className="settings-general-error">{silentUserSubagentsError}</p>}
            </div>
-+          <div className="settings-chat-option settings-chat-switch-option">
-+            <span>{t("settings.silentUserSubagents")}</span>
-+            <ConfigSwitch
-+              checked={silentUserSubagents !== false}
-+              loading={(silentUserSubagents === null && !silentUserSubagentsError) || silentUserSubagentsSaving}
-+              label={t("settings.silentUserSubagents")}
-+              describedBy="settings-silent-user-subagents-description"
-+              onChange={(enabled) => void toggleSilentUserSubagents(enabled)}
-+            />
-+          </div>
          </div>
-+        <p id="settings-resume-policy-description" className="settings-general-description">{t("settings.resumePolicyDescription")}</p>
-+        <p id="settings-silent-user-subagents-description" className="settings-general-description">{t("settings.silentUserSubagentsDescription")}</p>
-+        {silentUserSubagentsError && <p role="alert" className="settings-general-error">{silentUserSubagentsError}</p>}
-         <p id="settings-cache-miss-notices-description" className="settings-general-description">{t("settings.cacheMissNoticesDescription")}</p>
-         {cacheMissNoticesError && <p role="alert" className="settings-general-error">{cacheMissNoticesError}</p>}
+-        <p id="settings-cache-miss-notices-description" className="settings-general-description">{t("settings.cacheMissNoticesDescription")}</p>
+-        {cacheMissNoticesError && <p role="alert" className="settings-general-error">{cacheMissNoticesError}</p>}
        </section>
-@@ -515,7 +596,7 @@ export function SettingsPanel({
+ 
+       <section className="settings-general-section">
+@@ -515,7 +602,7 @@ export function SettingsPanel({
    onProjectTrustChanged,
  }: Props) {
    const { t } = useI18n();
@@ -2915,7 +2943,7 @@ index c5f4676..2816da7 100644
    const [mountedSections, setMountedSections] = useState<ReadonlySet<SettingsSection>>(
      () => new Set([section]),
    );
-@@ -524,7 +605,6 @@ export function SettingsPanel({
+@@ -524,7 +611,6 @@ export function SettingsPanel({
      { id: "general", label: t("settings.general") },
      { id: "models", label: t("common.models") },
      { id: "skills", label: t("common.skills") },
