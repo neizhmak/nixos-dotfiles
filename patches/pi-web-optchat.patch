@@ -2989,10 +2989,10 @@ index 7634206..d36efc7 100644
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..c259049
+index 0000000..f8cff92
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1534 @@
+@@ -0,0 +1,1532 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -3736,10 +3736,8 @@ index 0000000..c259049
 +  }
 +
 +  async connect(timeoutMs = 5000): Promise<void> {
++    await ensureWindowsSocket(this.profileName);
 +    const sockPath = getWindowsSock(this.profileName);
-+    if (!existsSync(sockPath)) {
-+      await ensureWindowsSocket(this.profileName);
-+    }
 +    if (!existsSync(sockPath)) {
 +      throw new Error(`OptChat windows.sock does not exist at ${sockPath}. Is ${this.profileName} profile running?`);
 +    }
