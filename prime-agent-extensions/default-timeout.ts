@@ -1,5 +1,5 @@
 /**
- * Extension: Default timeout guard for shell commands (bash, powershell).
+ * Extension: Default timeout guard for shell commands (bash, powershell, xonsh).
  * Prevents commands from hanging indefinitely when no explicit timeout is set.
  */
 
@@ -12,7 +12,7 @@ const DEFAULT_TIMEOUT_SECONDS = 120;
 
 export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event) => {
-    if (event.toolName === "bash" || event.toolName === "powershell") {
+    if (event.toolName === "bash" || event.toolName === "powershell" || event.toolName === "xonsh") {
       const input = event.input as { command?: string; timeout?: number };
       if (!input) return;
 

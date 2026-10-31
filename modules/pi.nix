@@ -47,6 +47,7 @@ let
   modelsSeed = ../prime-agent-models.json;
   appendBriefExt = ../prime-agent-extensions/append-brief.ts;
   defaultTimeoutExt = ../prime-agent-extensions/default-timeout.ts;
+  xonshToolExt = ../prime-agent-extensions/xonsh-tool.ts;
 
   piCli = pkgs.writeShellScriptBin "pi" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -102,11 +103,11 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
       ${pkgs.jq}/bin/jq -n \
         --arg shell "${pkgs.xonsh}/bin/xonsh" \
-        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell }' > "$PI_CODING_AGENT_DIR/settings.json"
+        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh"] }' > "$PI_CODING_AGENT_DIR/settings.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
     else
       tmp_settings=$(mktemp)
-      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
+      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = ["-bash", "+xonsh"]' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
         mv "$tmp_settings" "$PI_CODING_AGENT_DIR/settings.json"
         chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
       else
@@ -185,12 +186,12 @@ in {
       if [ ! -e "$agent_dir/settings.json" ]; then
         ${pkgs.jq}/bin/jq -n \
           --arg shell "${pkgs.xonsh}/bin/xonsh" \
-          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell }' > "$agent_dir/settings.json"
+          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh"] }' > "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
       else
         tmp_settings=$(mktemp)
-        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
+        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = ["-bash", "+xonsh"]' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
           mv "$tmp_settings" "$agent_dir/settings.json"
           ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
           ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
@@ -214,6 +215,9 @@ in {
 
       ${pkgs.coreutils}/bin/ln -sfn "${defaultTimeoutExt}" "$agent_dir/extensions/default-timeout.ts"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/default-timeout.ts"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${xonshToolExt}" "$agent_dir/extensions/xonsh-tool.ts"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/xonsh-tool.ts"
 
       # Configure Exa MCP server in mcp.json
       exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"\''${KEY:-\$EXA_API_KEY}\""
@@ -271,13 +275,6 @@ EOF
 
 ## System Configuration (NixOS-first)
 - Предпочтение пользователя — декларативный подход: системные настройки, пакеты, службы, расширения и окружение реализуй через системный конфиг NixOS (`/etc/nixos/`), избегая ручных локальных правок.
-
-## Shell Environment
-- В качестве оболочки для инструмента `bash` настроен `xonsh` (гибрид Python 3 и POSIX shell). Доступен как стандартный shell-синтаксис, так и прямой запуск Python-выражений/однострочников и фильтрация в памяти.
-
-## Shell Execution Timeout
-- Для команд `bash` и `powershell` действует автоматический тайм-аут по умолчанию — 120 секунд.
-- Указывать параметр `timeout` на каждую команду не обязательно; передавайте его только для заведомо долгих операций (> 120 с).
 
 ## Tool Creation & Self-Evolution
 - Для сложных, рутинных или многошаговых задач создавай собственные CLI-скрипты и утилиты (Python, xonsh, bash) в проекте (`scripts/`) или `~/.local/bin/`, вместо громоздких цепочек ручных команд.
