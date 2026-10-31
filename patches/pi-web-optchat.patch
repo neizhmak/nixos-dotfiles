@@ -75,51 +75,34 @@ index 0e81053..2dff4ab 100644
      const { provider, modelId, toolNames, thinkingLevel, ...promptCommand } = command as { provider?: string; modelId?: string; toolNames?: string[]; thinkingLevel?: unknown; [key: string]: unknown };
      if ((provider && !modelId) || (!provider && modelId)) {
 diff --git a/app/api/agent/running/route.ts b/app/api/agent/running/route.ts
-index 1955b93..8812897 100644
+index 1955b93..a2b6010 100644
 --- a/app/api/agent/running/route.ts
 +++ b/app/api/agent/running/route.ts
-@@ -6,6 +6,11 @@ import {
+@@ -6,6 +6,7 @@ import {
    getRunningRpcSessionIds,
  } from "@/lib/rpc-manager";
  import { getSessionUiStateRevision } from "@/lib/session-ui-state";
-+import {
-+  isOptchatEnabled,
-+  getOptchatRunningState,
-+  checkOptchatRunsMembership,
-+} from "@/lib/optchat-bridge";
++import { transformOptchatRunningResponse } from "@/lib/optchat-bridge";
  import { getSessionIdsWithUnsettledSubagentRuns } from "@/lib/subagent-runtime";
  
  export const dynamic = "force-dynamic";
-@@ -16,11 +21,27 @@ export const dynamic = "force-dynamic";
- // subagentsActiveSessionIds: sessions whose subagents can still start a run
+@@ -17,14 +18,14 @@ export const dynamic = "force-dynamic";
  // there, so the sidebar announces their completion only after the last one.
  export async function GET() {
-+  if (isOptchatEnabled()) {
-+    checkOptchatRunsMembership();
-+  }
-+
-+  const rpcRunning = getRunningRpcSessionIds();
-+  const rpcAwaiting = getAwaitingInputRpcSessionIds();
-+
-+  let runningSessionIds = rpcRunning;
-+  let awaitingInputSessionIds = rpcAwaiting;
-+
-+  if (isOptchatEnabled()) {
-+    const optchatRunning = getOptchatRunningState();
-+    runningSessionIds = Array.from(new Set([...rpcRunning, ...optchatRunning.runningSessionIds]));
-+    awaitingInputSessionIds = Array.from(new Set([...rpcAwaiting, ...optchatRunning.awaitingInputSessionIds]));
-+  }
-+
    return NextResponse.json(
-     {
+-    {
++    transformOptchatRunningResponse({
        sessionListVersion: getSessionListVersion(),
--      runningSessionIds: getRunningRpcSessionIds(),
--      awaitingInputSessionIds: getAwaitingInputRpcSessionIds(),
-+      runningSessionIds,
-+      awaitingInputSessionIds,
+       runningSessionIds: getRunningRpcSessionIds(),
+       awaitingInputSessionIds: getAwaitingInputRpcSessionIds(),
        completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        subagentsActiveSessionIds: getSessionIdsWithUnsettledSubagentRuns(),
        sessionUiStateRevision: getSessionUiStateRevision(),
+-    },
++    }),
+     { headers: { "Cache-Control": "no-store" } },
+   );
+ }
 diff --git a/app/api/optchat/profiles/route.ts b/app/api/optchat/profiles/route.ts
 new file mode 100644
 index 0000000..ae67329
@@ -571,7 +554,7 @@ index bda67e9..0012153 100644
        rmSync(outputPath, { force: true });
      }
 diff --git a/app/api/sessions/[id]/route.ts b/app/api/sessions/[id]/route.ts
-index f259d87..0f965ff 100644
+index f259d87..2983b16 100644
 --- a/app/api/sessions/[id]/route.ts
 +++ b/app/api/sessions/[id]/route.ts
 @@ -21,6 +21,18 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
@@ -581,8 +564,8 @@ index f259d87..0f965ff 100644
 +import {
 +  cleanOptchatContextMessages,
 +  cleanOptchatFirstMessage,
++  enrichSessionInfoForOptchat,
 +  ensureMainOptchatSession,
-+  findOptchatRunInfo,
 +  findOptchatSessionPath,
 +  getAgentDir,
 +  isOptchatEnabled,
@@ -655,6 +638,15 @@ index f259d87..0f965ff 100644
      const totalActiveMs = computeSessionTotalActiveMs(entries);
      // Cumulative usage over ALL entries, including history compacted away —
      // the same aggregation the SDK's getSessionStats() uses. Lets the client
+@@ -112,7 +160,7 @@ export async function GET(
+       : null;
+     const toolNames = readSubagentSessionResources(entries as never)?.tools
+       ?? readSessionToolSelection(entries as never);
+-    const info = header ? (await attachSessionProjectInfo([{
++    let info = header ? (await attachSessionProjectInfo([{
+       path: filePath,
+       id: header.id,
+       cwd: header.cwd ?? "",
 @@ -123,7 +171,8 @@ export async function GET(
        firstMessage: firstUserMessage
          ? (() => {
@@ -665,50 +657,16 @@ index f259d87..0f965ff 100644
            })()
          : "(no messages)",
        parentSessionId,
-@@ -135,6 +184,42 @@ export async function GET(
+@@ -135,6 +184,8 @@ export async function GET(
        transient: !filePath || !existsSync(filePath),
      }]))[0] : null;
  
-+    if (info && isOptchatEnabled()) {
-+      if (id.startsWith("optchat_main_")) {
-+        const profileName = id.replace("optchat_main_", "");
-+        info.id = id;
-+        info.name = `OptChat (${profileName})`;
-+      } else {
-+        const runInfo = findOptchatRunInfo(id);
-+        if (runInfo) {
-+          const isUserSubagent = Boolean(runInfo.connected);
-+          const taskTitle = runInfo.task.trim().replace(/\s+/g, " ");
-+          const status =
-+            runInfo.state === "completed" || Boolean(runInfo.handoff?.delivered) ? "completed"
-+            : runInfo.state === "running" || runInfo.state === "waiting" ? "running"
-+            : runInfo.state === "failed" ? "failed"
-+            : "interrupted";
-+          let resolvedParentSessionId = runInfo.parentSession;
-+          if (runInfo.parentId) {
-+            const parentRun = findOptchatRunInfo(runInfo.parentId);
-+            if (parentRun?.sessionFile) {
-+              try {
-+                const smParent = openSessionManager(parentRun.sessionFile);
-+                resolvedParentSessionId = smParent.getHeader()?.id ?? resolvedParentSessionId;
-+              } catch {
-+                // ignore
-+              }
-+            }
-+          }
-+          info.parentSessionId = resolvedParentSessionId;
-+          info.relation = isUserSubagent
-+            ? { kind: "fork", ...(resolvedParentSessionId ? { originSessionId: resolvedParentSessionId } : {}) }
-+            : { kind: "subagent", parentSessionId: resolvedParentSessionId || "", description: taskTitle, profile: runInfo.model || "subagent", status };
-+          info.subagentStatus = status;
-+        }
-+      }
-+    }
++    info = enrichSessionInfoForOptchat(id, info);
 +
      return perf?.attach(jsonResponse(
        req,
        {
-@@ -179,6 +264,9 @@ export async function PATCH(
+@@ -179,6 +230,9 @@ export async function PATCH(
    { params }: { params: Promise<{ id: string }> }
  ) {
    const { id } = await params;
@@ -718,7 +676,7 @@ index f259d87..0f965ff 100644
    try {
      const { name } = await req.json() as { name?: string };
      if (typeof name !== "string") {
-@@ -211,6 +299,9 @@ export async function DELETE(
+@@ -211,6 +265,9 @@ export async function DELETE(
    { params }: { params: Promise<{ id: string }> }
  ) {
    const { id } = await params;
@@ -773,26 +731,18 @@ index d279240..9adbd59 100644
      }
      return NextResponse.json({ running: false });
 diff --git a/app/api/sessions/route.ts b/app/api/sessions/route.ts
-index bb76c6e..db4a05d 100644
+index bb76c6e..bd11841 100644
 --- a/app/api/sessions/route.ts
 +++ b/app/api/sessions/route.ts
-@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
- import { jsonResponse } from "@/lib/json-response";
- import {
-   attachSessionProjectInfo,
-+  getAgentDir,
-   getSessionListVersion,
-   listAllSessions,
-   listSessionSummaries,
-@@ -15,6 +16,7 @@ import {
+@@ -15,6 +15,7 @@ import {
    withSubagentDisplayStatus,
  } from "@/lib/rpc-manager";
  import { startServerPerf } from "@/lib/perf";
-+import { isOptchatEnabled, transformSessionsForOptchat, setActiveOptchatProfile } from "@/lib/optchat-bridge";
++import { transformSessionsApiResponse } from "@/lib/optchat-bridge";
  
  export const dynamic = "force-dynamic";
  
-@@ -37,14 +39,30 @@ export async function GET(req: Request) {
+@@ -37,14 +38,18 @@ export async function GET(req: Request) {
        attachSessionProjectInfo(getRpcSessionInfos()),
      ]);
      perf?.span("scan+projects");
@@ -801,19 +751,7 @@ index bb76c6e..db4a05d 100644
 +
 +    const runningSessionIds = new Set(getRunningRpcSessionIds());
 +    const awaitingInputSessionIds = new Set(getAwaitingInputRpcSessionIds());
-+
-+    if (isOptchatEnabled()) {
-+      const profileParam = searchParams.get("profile");
-+      if (profileParam) {
-+        setActiveOptchatProfile(profileParam);
-+      }
-+      sessions = await transformSessionsForOptchat(
-+        sessions,
-+        runningSessionIds,
-+        awaitingInputSessionIds,
-+        profileParam || undefined,
-+      );
-+    }
++    sessions = await transformSessionsApiResponse(sessions, req, runningSessionIds, awaitingInputSessionIds);
      return perf?.attach(jsonResponse(
        req,
        {
@@ -826,7 +764,7 @@ index bb76c6e..db4a05d 100644
          completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        },
        { headers: { "Cache-Control": "no-store" } },
-@@ -53,8 +71,8 @@ export async function GET(req: Request) {
+@@ -53,8 +58,8 @@ export async function GET(req: Request) {
        {
          sessions,
          sessionListVersion,
@@ -1218,7 +1156,7 @@ index 3820cf8..d7eed59 100644
        padding-top: max(8px, env(safe-area-inset-top));
        padding-right: max(59px, env(safe-area-inset-right));
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 785aab2..eaf392d 100644
+index 785aab2..327c4cf 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
 @@ -321,6 +321,102 @@ a.session-tree-main {
@@ -1471,6 +1409,25 @@ index 785aab2..eaf392d 100644
  .sidebar-new-button:focus-visible,
  .sidebar-search-toggle:focus-visible,
  .sidebar-tab:focus-visible,
+@@ -1641,3 +1859,18 @@ a.session-tree-main {
+     animation: none;
+   }
+ }
++
++/* OptChat: session titles are deterministic; hide upstream autoName button */
++button[data-mobile-toolbar-action="name"],
++button:has(svg path[d*="m15 4 5 5L7 22l-5-5Z"]) {
++  display: none !important;
++}
++
++/* OptChat: disabled fieldset styling (no hover / pointer / clicks in inactive subagents) */
++fieldset:disabled button,
++fieldset:disabled textarea,
++fieldset[disabled] button,
++fieldset[disabled] textarea {
++  pointer-events: none !important;
++  cursor: not-allowed !important;
++}
 diff --git a/app/theme-oled.css b/app/theme-oled.css
 new file mode 100644
 index 0000000..0c40c48
@@ -1499,69 +1456,37 @@ index 0000000..0c40c48
 +  --bg-subtle: rgba(255,255,255,0.06);
 +}
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index 3ef2258..9522679 100644
+index 3ef2258..92a8c59 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
 @@ -15,6 +15,8 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
  import { BranchNavigator, hasSessionBranches } from "./BranchNavigator";
  import { SystemPromptPanel } from "./SystemPromptPanel";
  import { ToolDefinitionsPanel } from "./ToolDefinitionsPanel";
-+import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
-+import { SubagentPushModal } from "./SubagentPushModal";
++import { isOptchatSubagentSession } from "@/lib/optchat-shared";
++import { OptchatToolbarActions } from "./OptchatToolbar";
  import { AgentSessionPanel } from "./AgentSessionPanel";
  import { DebugPanel, DebugPanelBoundary } from "./DebugPanel";
  import { SubagentViewer } from "./SubagentViewer";
-@@ -172,8 +174,23 @@ export function AppShell() {
+@@ -172,6 +174,7 @@ export function AppShell() {
      () => getSessionFamily(sessionsWithSelection, selectedSession?.id),
      [selectedSession?.id, sessionsWithSelection],
    );
 +  const isOptchatSubagent = isOptchatSubagentSession(selectedSession);
    const hasSubagentSessions = Boolean(activeSessionFamily?.subagents.length);
    const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
-+  const isSubagentRunning = Boolean(
-+    selectedSession && (
-+      runningSessionIds.has(selectedSession.id) ||
-+      selectedSession.subagentStatus === "running"
-+    )
-+  );
-+  const isSubagentCompleted = Boolean(
-+    isOptchatSubagent && (
-+      selectedSession?.subagentStatus === "completed" ||
-+      selectedSession?.subagentStatus === "interrupted" ||
-+      selectedSession?.subagentStatus === "failed" ||
-+      !isSubagentRunning
-+    )
-+  );
    const handleRunningSessionIdsChange = useCallback((ids: Set<string>) => {
-     setRunningSessionIds((previous) => {
-       if (previous.size === ids.size && [...ids].every((id) => previous.has(id))) return previous;
-@@ -323,7 +340,24 @@ export function AppShell() {
+@@ -323,7 +326,8 @@ export function AppShell() {
    const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
    const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
    const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
 -  const sessionHasBranches = hasSessionBranches(branchTree);
-+  const [showPushConfirm, setShowPushConfirm] = useState(false);
-+  const [pushingToMain, setPushingToMain] = useState(false);
-+
-+  const handlePushSubagentToMain = useCallback(async () => {
-+    if (!selectedSession?.id) return;
-+    setPushingToMain(true);
-+    try {
-+      await sendAgentCommand(selectedSession.id, { type: "complete" });
-+      setSelectedSession((current) => current ? { ...current, subagentStatus: "completed" } : current);
-+      setShowPushConfirm(false);
-+    } catch (err) {
-+      console.error("Failed to push subagent to main:", err);
-+    } finally {
-+      setPushingToMain(false);
-+    }
-+  }, [selectedSession?.id]);
 +  // OptChat memory is strictly linear: branching and in-session tree navigation are disabled.
 +  const sessionHasBranches = false;
  
    const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
      setBranchTree(tree);
-@@ -426,6 +460,7 @@ export function AppShell() {
+@@ -426,6 +430,7 @@ export function AppShell() {
      keepMobileToolbarOpen = false,
    ) => {
      if (isMobile) setSidebarOpen(false);
@@ -1569,121 +1494,21 @@ index 3ef2258..9522679 100644
      setActiveTopPanel((cur) => cur === panel ? null : panel);
      if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
    }, [isMobile, isNarrowMobile]);
-@@ -1621,8 +1656,27 @@ export function AppShell() {
- 
-   const renderChatToolbarActions = (mobile: boolean) => {
+@@ -1623,6 +1628,13 @@ export function AppShell() {
      if (!mobile && !showChat) return null;
-+    const isMainSession = !isOptchatSubagent && isOptchatMainSession(selectedSession);
      return (
        <div style={{ display: "flex", alignItems: "stretch", height: "100%" }}>
-+        {isMainSession && (
-+          <div
-+            key="main-chat-indicator"
-+            style={{
-+              display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
-+              width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
-+              height: "100%", padding: mobile ? 0 : "0 10px",
-+              borderRight: "1px solid var(--border)",
-+              color: "var(--accent)", fontSize: 11, fontWeight: 700, letterSpacing: "0.02em", whiteSpace: "nowrap",
-+            }}
-+            title={translate("chat.mainBadgeTooltip")}
-+          >
-+            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" style={{ flexShrink: 0 }}>
-+              <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
-+            </svg>
-+            {!mobile && <span>{translate("chat.mainTitle")}</span>}
-+          </div>
-+        )}
++        <OptchatToolbarActions
++          selectedSession={selectedSession}
++          runningSessionIds={runningSessionIds}
++          mobile={mobile}
++          topBarIconSize={TOP_BAR_ICON_BUTTON_SIZE}
++          onSessionUpdated={(updated) => setSelectedSession((curr) => curr?.id === updated.id ? updated : curr)}
++        />
          <button
            type="button"
            onClick={() => {
-@@ -1684,84 +1738,7 @@ export function AppShell() {
-           </svg>
-           {!mobile && <span>{translate("history.label")}</span>}
-         </button>
--        {(() => {
--          // 上下文压缩后当前消息可能不再包含 user 消息，需同时参考会话文件的消息总数。
--          const hasMessages = Boolean(
--            selectedSession
--            && ((sessionStats?.userMessages ?? 0) > 0 || selectedSession.messageCount > 0),
--          );
--          const disabled = !selectedSession || selectedSession.transient || !hasMessages || autoNameStatus.kind === "naming";
--          const isSuccess = autoNameStatus.kind === "success";
--          const isError = autoNameStatus.kind === "error";
--          const label = autoNameStatus.kind === "naming"
--            ? translate("title.generating")
--            : isSuccess
--              ? translate("title.updated")
--              : isError
--                ? translate("title.failed")
--                : translate("title.generate");
--          const title = !selectedSession || selectedSession.transient
--            ? translate("title.unsaved")
--            : !hasMessages
--              ? translate("title.noMessages")
--              : isError
--                ? autoNameStatus.message
--                : translate("title.generateSession");
--
--          return (
--            <button
--              type="button"
--              onClick={() => {
--                void handleAutoName();
--                if (mobile && isNarrowMobile) setMobileToolbarMoreOpen(true);
--              }}
--              disabled={disabled}
--              title={title}
--              aria-label={label}
--              style={{
--                display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
--                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
--                height: "100%", padding: mobile ? 0 : "0 12px",
--                background: "none", border: "none",
--                borderTop: "2px solid transparent",
--                borderRight: "1px solid var(--border)",
--                color: isError ? "#dc2626" : isSuccess ? "var(--accent)" : disabled ? "var(--text-dim)" : "var(--text-muted)",
--                cursor: disabled ? "not-allowed" : "pointer",
--                opacity: disabled && autoNameStatus.kind !== "naming" ? 0.45 : 1,
--                flexShrink: 0, fontSize: 11, whiteSpace: "nowrap",
--                transition: "color 0.1s, background 0.1s, opacity 0.1s",
--              }}
--              onMouseEnter={(event) => {
--                if (disabled) return;
--                event.currentTarget.style.color = isError ? "#dc2626" : "var(--text)";
--                event.currentTarget.style.background = "var(--bg-hover)";
--              }}
--              onMouseLeave={(event) => {
--                event.currentTarget.style.color = isError ? "#dc2626" : isSuccess ? "var(--accent)" : disabled ? "var(--text-dim)" : "var(--text-muted)";
--                event.currentTarget.style.background = "none";
--              }}
--              data-mobile-toolbar-action={mobile ? "name" : undefined}
--            >
--              {autoNameStatus.kind === "naming" ? (
--                <svg className="animate-spin" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
--                  <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="2" opacity="0.25" />
--                  <path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
--                </svg>
--              ) : isSuccess ? (
--                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
--                  <polyline points="20 6 9 17 4 12" />
--                </svg>
--              ) : (
--                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
--                  <path d="m15 4 5 5L7 22l-5-5Z" />
--                  <path d="m14 5 5 5" />
--                  <path d="M6 4V2M5 3H3M19 19v3M17.5 20.5h3" />
--                </svg>
--              )}
--              {!mobile && <span>{label}</span>}
--            </button>
--          );
--        })()}
-+        {/* Generate title is hidden in OptChat: titles are deterministic (OptChat profile or subagent task) */}
-         {hasSubagentSessions && agentsBadge && (
-           <button
-             type="button"
-@@ -1830,78 +1807,137 @@ export function AppShell() {
+@@ -1830,78 +1842,82 @@ export function AppShell() {
              hasSession
            />
          ))}
@@ -1835,65 +1660,10 @@ index 3ef2258..9522679 100644
 +            </button>
 +          </>
 +        )}
-+        {isOptchatSubagent && (
-+          isSubagentCompleted ? (
-+            <div
-+              key="pushed-to-main"
-+              style={{
-+                display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
-+                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
-+                height: "100%", padding: mobile ? 0 : "0 10px",
-+                borderRight: "1px solid var(--border)",
-+                color: "var(--text-muted)", fontSize: 11, fontWeight: 500, whiteSpace: "nowrap",
-+              }}
-+              title={translate("subagent.pushedToMain")}
-+            >
-+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: "var(--accent)" }} aria-hidden="true">
-+                <polyline points="20 6 9 17 4 12" />
-+              </svg>
-+              {!mobile && <span>{translate("subagent.pushedToMain")}</span>}
-+            </div>
-+          ) : (
-+            <button
-+              key="push-to-main"
-+              type="button"
-+              onClick={() => setShowPushConfirm(true)}
-+              title={translate("subagent.pushToMainTooltip")}
-+              aria-label={translate("subagent.pushToMain")}
-+              style={{
-+                display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
-+                width: mobile ? TOP_BAR_ICON_BUTTON_SIZE : undefined,
-+                height: "100%", padding: mobile ? 0 : "0 12px",
-+                background: "color-mix(in srgb, var(--accent) 12%, transparent)",
-+                border: "none",
-+                borderTop: "2px solid var(--accent)",
-+                borderRight: "1px solid var(--border)",
-+                cursor: "pointer",
-+                color: "var(--accent)",
-+                fontSize: 11, fontWeight: 650, whiteSpace: "nowrap",
-+                transition: "background 0.12s, color 0.12s",
-+              }}
-+              onMouseEnter={(e) => {
-+                e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 20%, transparent)";
-+              }}
-+              onMouseLeave={(e) => {
-+                e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 12%, transparent)";
-+              }}
-+              data-mobile-toolbar-action={mobile ? "push-main" : undefined}
-+            >
-+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-+                <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
-+                <polyline points="16 6 12 2 8 6" />
-+                <line x1="12" y1="2" x2="12" y2="15" />
-+              </svg>
-+              {!mobile && <span>{translate("subagent.pushToMain")}</span>}
-+            </button>
-+          )
-+        )}
        </div>
      );
    };
-@@ -2437,14 +2473,14 @@ export function AppShell() {
+@@ -2437,14 +2453,14 @@ export function AppShell() {
                    onToggleSubagentTab={handleToggleSubagentTab}
                  />
                )}
@@ -1910,7 +1680,7 @@ index 3ef2258..9522679 100644
                  <ToolDefinitionsPanel
                    loading={systemInfoLoading}
                    tools={systemTools}
-@@ -2480,19 +2516,21 @@ export function AppShell() {
+@@ -2480,19 +2496,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -1939,24 +1709,6 @@ index 3ef2258..9522679 100644
                           : []),
                      ];
                      const section = (
-@@ -2921,6 +2959,17 @@ export function AppShell() {
-         onStatus={setProjectTrust}
-       />
-     )}
-+    {showPushConfirm && (
-+      <SubagentPushModal
-+        isOpen={showPushConfirm}
-+        busy={pushingToMain}
-+        subagentName={selectedSession?.name?.replace(/^\[Subagent\]\s*/, "")}
-+        onCancel={() => {
-+          if (!pushingToMain) setShowPushConfirm(false);
-+        }}
-+        onConfirm={() => void handlePushSubagentToMain()}
-+      />
-+    )}
-     </>
-   );
- }
 diff --git a/components/ChatInput.tsx b/components/ChatInput.tsx
 index 14215dd..a08ca68 100644
 --- a/components/ChatInput.tsx
@@ -2619,30 +2371,159 @@ index 38f2e10..a9009c4 100644
                    />
                  );
                  const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
-diff --git a/components/MessageView.tsx b/components/MessageView.tsx
-index 487b357..f386da3 100644
---- a/components/MessageView.tsx
-+++ b/components/MessageView.tsx
-@@ -377,7 +377,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
-     : "";
- 
-   const time = formatTime(message.timestamp);
--  const canFork = !!entryId && !!onFork;
-+  const canFork = false;
-   const copyTarget = commandText ?? content;
-   const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
- 
-@@ -407,8 +407,8 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
-       })}
-     </div>
-   );
--  const canEdit = !!entryId && !!onEditContent;
--  const canCancelEdit = !!isEditing && !!onCancelEdit;
-+  const canEdit = false;
-+  const canCancelEdit = false;
- 
-   const copyContent = () => {
-     copyText(copyTarget).then(() => {
+diff --git a/components/OptchatToolbar.tsx b/components/OptchatToolbar.tsx
+new file mode 100644
+index 0000000..3d1b1ca
+--- /dev/null
++++ b/components/OptchatToolbar.tsx
+@@ -0,0 +1,147 @@
++import { useCallback, useState } from "react";
++import type { SessionInfo } from "@/lib/types";
++import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
++import { sendAgentCommand } from "@/lib/agent-client";
++import { useI18n } from "@/hooks/useI18n";
++import { SubagentPushModal } from "./SubagentPushModal";
++
++interface Props {
++  selectedSession: SessionInfo | null;
++  runningSessionIds: Set<string>;
++  mobile: boolean;
++  topBarIconSize?: number;
++  onSessionUpdated?: (updated: SessionInfo) => void;
++}
++
++export function OptchatToolbarActions({
++  selectedSession,
++  runningSessionIds,
++  mobile,
++  topBarIconSize = 40,
++  onSessionUpdated,
++}: Props) {
++  const { t: translate } = useI18n();
++  const [showPushConfirm, setShowPushConfirm] = useState(false);
++  const [pushingToMain, setPushingToMain] = useState(false);
++
++  const isOptchatSubagent = isOptchatSubagentSession(selectedSession);
++  const isMainSession = !isOptchatSubagent && isOptchatMainSession(selectedSession);
++
++  const isSubagentRunning = Boolean(
++    selectedSession && (
++      runningSessionIds.has(selectedSession.id) ||
++      selectedSession.subagentStatus === "running"
++    )
++  );
++  const isSubagentCompleted = Boolean(
++    isOptchatSubagent && (
++      selectedSession?.subagentStatus === "completed" ||
++      selectedSession?.subagentStatus === "interrupted" ||
++      selectedSession?.subagentStatus === "failed" ||
++      !isSubagentRunning
++    )
++  );
++
++  const handlePushSubagentToMain = useCallback(async () => {
++    if (!selectedSession?.id) return;
++    setPushingToMain(true);
++    try {
++      await sendAgentCommand(selectedSession.id, { type: "complete" });
++      onSessionUpdated?.({ ...selectedSession, subagentStatus: "completed" });
++      setShowPushConfirm(false);
++    } catch (err) {
++      console.error("Failed to push subagent to main:", err);
++    } finally {
++      setPushingToMain(false);
++    }
++  }, [selectedSession, onSessionUpdated]);
++
++  return (
++    <>
++      {isMainSession && (
++        <div
++          key="main-chat-indicator"
++          style={{
++            display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
++            width: mobile ? topBarIconSize : undefined,
++            height: "100%", padding: mobile ? 0 : "0 10px",
++            borderRight: "1px solid var(--border)",
++            color: "var(--accent)", fontSize: 11, fontWeight: 700, letterSpacing: "0.02em", whiteSpace: "nowrap",
++          }}
++          title={translate("chat.mainBadgeTooltip")}
++        >
++          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" style={{ flexShrink: 0 }}>
++            <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
++          </svg>
++          {!mobile && <span>{translate("chat.mainTitle")}</span>}
++        </div>
++      )}
++      {isOptchatSubagent && (
++        isSubagentCompleted ? (
++          <div
++            key="pushed-to-main"
++            style={{
++              display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
++              width: mobile ? topBarIconSize : undefined,
++              height: "100%", padding: mobile ? 0 : "0 10px",
++              borderRight: "1px solid var(--border)",
++              color: "var(--text-muted)", fontSize: 11, fontWeight: 500, whiteSpace: "nowrap",
++            }}
++            title={translate("subagent.pushedToMain")}
++          >
++            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: "var(--accent)" }} aria-hidden="true">
++              <polyline points="20 6 9 17 4 12" />
++            </svg>
++            {!mobile && <span>{translate("subagent.pushedToMain")}</span>}
++          </div>
++        ) : (
++          <button
++            key="push-to-main"
++            type="button"
++            onClick={() => setShowPushConfirm(true)}
++            title={translate("subagent.pushToMainTooltip")}
++            aria-label={translate("subagent.pushToMain")}
++            style={{
++              display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
++              width: mobile ? topBarIconSize : undefined,
++              height: "100%", padding: mobile ? 0 : "0 12px",
++              background: "color-mix(in srgb, var(--accent) 12%, transparent)",
++              border: "none",
++              borderTop: "2px solid var(--accent)",
++              borderRight: "1px solid var(--border)",
++              cursor: "pointer",
++              color: "var(--accent)",
++              fontSize: 11, fontWeight: 650, whiteSpace: "nowrap",
++              transition: "background 0.12s, color 0.12s",
++            }}
++            onMouseEnter={(e) => {
++              e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 20%, transparent)";
++            }}
++            onMouseLeave={(e) => {
++              e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 12%, transparent)";
++            }}
++            data-mobile-toolbar-action={mobile ? "push-main" : undefined}
++          >
++            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
++              <path d="M4 12v7a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" />
++              <polyline points="16 6 12 2 8 6" />
++              <line x1="12" y1="2" x2="12" y2="15" />
++            </svg>
++            {!mobile && <span>{translate("subagent.pushToMain")}</span>}
++          </button>
++        )
++      )}
++      {showPushConfirm && (
++        <SubagentPushModal
++          isOpen={showPushConfirm}
++          busy={pushingToMain}
++          subagentName={selectedSession?.name?.replace(/^\[Subagent\]\s*/, "")}
++          onCancel={() => {
++            if (!pushingToMain) setShowPushConfirm(false);
++          }}
++          onConfirm={() => void handlePushSubagentToMain()}
++        />
++      )}
++    </>
++  );
++}
 diff --git a/components/SessionSidebar.test.mjs b/components/SessionSidebar.test.mjs
 index db58db2..72e843f 100644
 --- a/components/SessionSidebar.test.mjs
@@ -3996,10 +3877,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..7156733
+index 0000000..7b03d2d
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1762 @@
+@@ -0,0 +1,1952 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -5761,6 +5642,196 @@ index 0000000..7156733
 +  const subagentsWithProjects = await attachSessionProjectInfo(result);
 +  return subagentsWithProjects;
 +}
++
++export function transformOptchatRunningResponse(data: {
++  sessionListVersion: number;
++  runningSessionIds: string[];
++  awaitingInputSessionIds: string[];
++  completionNotificationSuppressedSessionIds: string[];
++  subagentsActiveSessionIds: string[];
++  sessionUiStateRevision: number | null;
++}) {
++  if (!isOptchatEnabled()) return data;
++
++  checkOptchatRunsMembership();
++  const optchatRunning = getOptchatRunningState();
++  const runningSessionIds = Array.from(new Set([...data.runningSessionIds, ...optchatRunning.runningSessionIds]));
++  const awaitingInputSessionIds = Array.from(new Set([...data.awaitingInputSessionIds, ...optchatRunning.awaitingInputSessionIds]));
++
++  return {
++    ...data,
++    runningSessionIds,
++    awaitingInputSessionIds,
++  };
++}
++
++export async function transformSessionsApiResponse(
++  sessions: SessionInfo[],
++  req: Request,
++  runningSessionIds: Set<string>,
++  awaitingInputSessionIds: Set<string>,
++): Promise<SessionInfo[]> {
++  if (!isOptchatEnabled()) return sessions;
++  const searchParams = new URL(req.url).searchParams;
++  const profileParam = searchParams.get("profile");
++  if (profileParam) {
++    setActiveOptchatProfile(profileParam);
++  }
++  return await transformSessionsForOptchat(
++    sessions,
++    runningSessionIds,
++    awaitingInputSessionIds,
++    profileParam || undefined,
++  );
++}
++
++export function enrichSessionInfoForOptchat(id: string, info: SessionInfo | null): SessionInfo | null {
++  if (!info || !isOptchatEnabled()) return info;
++
++  if (id.startsWith("optchat_main_")) {
++    const profileName = id.replace("optchat_main_", "");
++    info.id = id;
++    info.name = `OptChat (${profileName})`;
++    return info;
++  }
++
++  const runInfo = findOptchatRunInfo(id);
++  if (runInfo) {
++    const isUserSubagent = Boolean(runInfo.connected);
++    const taskTitle = runInfo.task.trim().replace(/\s+/g, " ");
++    const status =
++      runInfo.state === "completed" || Boolean(runInfo.handoff?.delivered) ? "completed"
++      : runInfo.state === "running" || runInfo.state === "waiting" ? "running"
++      : runInfo.state === "failed" ? "failed"
++      : "interrupted";
++    let resolvedParentSessionId = runInfo.parentSession;
++    if (runInfo.parentId) {
++      const parentRun = findOptchatRunInfo(runInfo.parentId);
++      if (parentRun?.sessionFile) {
++        try {
++          const smParent = SessionManager.open(parentRun.sessionFile);
++          resolvedParentSessionId = smParent.getHeader()?.id ?? resolvedParentSessionId;
++        } catch {
++          // ignore
++        }
++      }
++    }
++    info.parentSessionId = resolvedParentSessionId;
++    info.relation = isUserSubagent
++      ? { kind: "fork", ...(resolvedParentSessionId ? { originSessionId: resolvedParentSessionId } : {}) }
++      : { kind: "subagent", parentSessionId: resolvedParentSessionId || "", description: taskTitle, profile: runInfo.model || "subagent", status };
++    info.subagentStatus = status;
++  }
++  return info;
++}
++
++export async function handleOptchatContinueCommand(wrapper: any): Promise<null> {
++  const releaseAdmission = await wrapper.acquirePromptAdmission();
++  try {
++    if (wrapper.inner.isBashRunning) {
++      throw new Error("Cannot continue while a shell command is running");
++    }
++    if (wrapper.inner.isStreaming) {
++      throw new Error("Cannot continue while agent is streaming");
++    }
++    if (wrapper.inner.isCompacting) {
++      throw new Error("Cannot continue while compaction is running");
++    }
++
++    if (!wrapper.chatOnly) {
++      await wrapper.waitForExtensionsBound();
++      if (wrapper.mcpHost) {
++        const controller = new AbortController();
++        try {
++          await wrapper.mcpHost.prepareForPrompt(controller.signal);
++        } catch (error) {
++          console.error("[pi-web] MCP servers could not be prepared for continue:", error);
++        }
++      }
++    }
++
++    const innerSession = wrapper.inner;
++    const agent = innerSession.agent;
++    if (!agent?.state?.messages?.length) {
++      throw new Error("Cannot continue: no messages in context");
++    }
++
++    while (true) {
++      const currentLast = agent.state.messages[agent.state.messages.length - 1];
++      if (!currentLast || currentLast.role !== "assistant") break;
++      const isCompletedAssistant =
++        currentLast.stopReason === "stop" && Boolean(currentLast.content?.length);
++      if (!isCompletedAssistant) {
++        if (typeof innerSession._omitRecoveryAttempt === "function") {
++          try {
++            innerSession._omitRecoveryAttempt(currentLast);
++          } catch {
++            agent.state.messages.pop();
++          }
++        } else {
++          agent.state.messages.pop();
++        }
++      } else {
++        throw new Error("Cannot continue from completed assistant message");
++      }
++    }
++
++    const lastMsg = agent.state.messages[agent.state.messages.length - 1];
++    if (!lastMsg) {
++      throw new Error("Cannot continue: no valid message to continue from");
++    }
++
++    wrapper.agentRunNeedsCompletion = true;
++    wrapper.lastRunAborted = false;
++    wrapper.pendingPromptCount += 1;
++
++    let promptSettled = false;
++    const finishPrompt = () => {
++      if (promptSettled) return;
++      promptSettled = true;
++      wrapper.pendingPromptCount = Math.max(0, wrapper.pendingPromptCount - 1);
++      wrapper.resetIdleTimer();
++      wrapper.notifyAgentRunCompleteIfIdle();
++    };
++
++    const continuePromise = (async () => {
++      innerSession._isAgentRunActive = true;
++      innerSession._agentRunAbortRequested = false;
++      try {
++        await agent.continue();
++        while (!innerSession._agentRunAbortRequested) {
++          if (await innerSession._handlePostAgentRun?.()) {
++            if (innerSession._agentRunAbortRequested) break;
++            await agent.continue();
++            continue;
++          }
++          if (innerSession._agentRunAbortRequested || !(await innerSession._runBeforeSettleBoundary?.())) break;
++          if (innerSession._agentRunAbortRequested) break;
++          await agent.continue();
++        }
++      } finally {
++        innerSession._isAgentRunActive = false;
++        await innerSession._emitAgentSettled?.();
++        finishPrompt();
++        wrapper.emit(wrapper.promptDoneEvent());
++      }
++    })();
++
++    void continuePromise.catch((error: unknown) => {
++      console.error("[pi-web] continue execution failed:", error);
++      wrapper.emit({
++        type: "prompt_error",
++        errorMessage: error instanceof Error ? error.message : String(error),
++      });
++      wrapper.emit(wrapper.promptDoneEvent());
++    });
++
++    return null;
++  } finally {
++    releaseAdmission();
++  }
++}
++
 +
 diff --git a/lib/optchat-cascade-resume.test.mjs b/lib/optchat-cascade-resume.test.mjs
 new file mode 100644
@@ -8382,14 +8453,14 @@ index 0000000..528d9d2
 +}
 +
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
-index e09a474..7449bee 100644
+index e09a474..f5d75fd 100644
 --- a/lib/rpc-manager.ts
 +++ b/lib/rpc-manager.ts
 @@ -50,6 +50,7 @@ import {
  } from "./subagents";
  import { createSubagentController, getLiveSubagentStatus, hasUnsettledSubagentRun } from "./subagent-runtime";
  import { isBuiltInSubagentsEnabled } from "./subagent-settings";
-+import { isOptchatEnabled } from "./optchat-bridge";
++import { isOptchatEnabled, handleOptchatContinueCommand } from "./optchat-bridge";
  import { resolveShellTools } from "./powershell-settings";
  import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
  import { createExactSystemPromptExtension } from "./exact-system-prompt";
@@ -8401,133 +8472,18 @@ index e09a474..7449bee 100644
  }
  
  const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
-@@ -1283,6 +1285,125 @@ export class AgentSessionWrapper {
+@@ -1283,6 +1285,10 @@ export class AgentSessionWrapper {
          }
        }
  
 +      case "continue": {
-+        const releaseAdmission = await this.acquirePromptAdmission();
-+        try {
-+          if (this.inner.isBashRunning) {
-+            throw new Error("Cannot continue while a shell command is running");
-+          }
-+          if (this.inner.isStreaming) {
-+            throw new Error("Cannot continue while agent is streaming");
-+          }
-+          if (this.inner.isCompacting) {
-+            throw new Error("Cannot continue while compaction is running");
-+          }
-+
-+          if (!this.chatOnly) {
-+            await this.waitForExtensionsBound();
-+            if (this.mcpHost) {
-+              const controller = new AbortController();
-+              try {
-+                await this.mcpHost.prepareForPrompt(controller.signal);
-+              } catch (error) {
-+                console.error("[pi-web] MCP servers could not be prepared for continue:", error);
-+              }
-+            }
-+          }
-+
-+          const innerSession = this.inner as unknown as {
-+            agent: {
-+              continue: () => Promise<void>;
-+              state: { messages: Array<{ role: string; stopReason?: string; content?: unknown[] }> };
-+            };
-+            _omitRecoveryAttempt?: (msg: unknown) => void;
-+            _isAgentRunActive?: boolean;
-+            _agentRunAbortRequested?: boolean;
-+            _handlePostAgentRun?: () => Promise<boolean>;
-+            _runBeforeSettleBoundary?: () => Promise<boolean>;
-+            _emitAgentSettled?: () => Promise<void>;
-+          };
-+
-+          const agent = innerSession.agent;
-+          if (!agent?.state?.messages?.length) {
-+            throw new Error("Cannot continue: no messages in context");
-+          }
-+
-+          while (true) {
-+            const currentLast = agent.state.messages[agent.state.messages.length - 1];
-+            if (!currentLast || currentLast.role !== "assistant") break;
-+            const isCompletedAssistant =
-+              currentLast.stopReason === "stop" && Boolean(currentLast.content?.length);
-+            if (!isCompletedAssistant) {
-+              if (typeof innerSession._omitRecoveryAttempt === "function") {
-+                try {
-+                  innerSession._omitRecoveryAttempt(currentLast);
-+                } catch {
-+                  agent.state.messages.pop();
-+                }
-+              } else {
-+                agent.state.messages.pop();
-+              }
-+            } else {
-+              throw new Error("Cannot continue from completed assistant message");
-+            }
-+          }
-+
-+          const lastMsg = agent.state.messages[agent.state.messages.length - 1];
-+          if (!lastMsg) {
-+            throw new Error("Cannot continue: no valid message to continue from");
-+          }
-+
-+          this.agentRunNeedsCompletion = true;
-+          this.lastRunAborted = false;
-+          this.pendingPromptCount += 1;
-+
-+          let promptSettled = false;
-+          const finishPrompt = () => {
-+            if (promptSettled) return;
-+            promptSettled = true;
-+            this.pendingPromptCount = Math.max(0, this.pendingPromptCount - 1);
-+            this.resetIdleTimer();
-+            this.notifyAgentRunCompleteIfIdle();
-+          };
-+
-+          const continuePromise = (async () => {
-+            innerSession._isAgentRunActive = true;
-+            innerSession._agentRunAbortRequested = false;
-+            try {
-+              await agent.continue();
-+              while (!innerSession._agentRunAbortRequested) {
-+                if (await innerSession._handlePostAgentRun?.()) {
-+                  if (innerSession._agentRunAbortRequested) break;
-+                  await agent.continue();
-+                  continue;
-+                }
-+                if (innerSession._agentRunAbortRequested || !(await innerSession._runBeforeSettleBoundary?.())) break;
-+                if (innerSession._agentRunAbortRequested) break;
-+                await agent.continue();
-+              }
-+            } finally {
-+              innerSession._isAgentRunActive = false;
-+              await innerSession._emitAgentSettled?.();
-+              finishPrompt();
-+              this.emit(this.promptDoneEvent());
-+            }
-+          })();
-+
-+          void continuePromise.catch((error) => {
-+            console.error("[pi-web] continue execution failed:", error);
-+            this.emit({
-+              type: "prompt_error",
-+              errorMessage: error instanceof Error ? error.message : String(error),
-+            });
-+            this.emit(this.promptDoneEvent());
-+          });
-+
-+          return null;
-+        } finally {
-+          releaseAdmission();
-+        }
++        return await handleOptchatContinueCommand(this);
 +      }
 +
        case "abort": {
          this.forceShutdownOnIdle = true;
          // Arm the forced cleanup now: the reset above ran before this flag,
-@@ -2532,7 +2653,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
+@@ -2532,7 +2538,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
      (await startRpcSession(sessionId, sessionFile, undefined)).session,
    resolveSessionPath,
    invalidateSessionList: invalidateSessionListCache,
@@ -8536,7 +8492,7 @@ index e09a474..7449bee 100644
  });
  
  export function getSubagentRun(sessionId: string) {
-@@ -3051,6 +3172,9 @@ export async function startRpcSession(
+@@ -3051,6 +3057,9 @@ export async function startRpcSession(
    } else {
      if (!cwd) throw new Error("cwd is required for a new session");
      sessionManager = SessionManager.create(cwd, undefined);
@@ -8546,7 +8502,7 @@ index e09a474..7449bee 100644
    }
    const sessionCwd = sessionManager.getCwd();
    const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
-@@ -3177,7 +3301,7 @@ export async function startRpcSession(
+@@ -3177,7 +3186,7 @@ export async function startRpcSession(
                createSubagentExtension(
                  SUBAGENT_CONTROLLER.extensionRuntime,
                  () => listSubagentProfiles(sessionCwd),
