@@ -351,7 +351,7 @@ index 2364329..d2cf09b 100644
            run.report = CUT_OFF;
            for (const g of run.guidance) if (g.state === 'queued') g.state = 'undelivered';
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
-index 68b118f..91510a4 100644
+index 68b118f..1918e4c 100644
 --- a/src/window-bridge.ts
 +++ b/src/window-bridge.ts
 @@ -11,7 +11,7 @@ import { HANDOFF_REQUEST } from './prompts.ts';
@@ -363,15 +363,31 @@ index 68b118f..91510a4 100644
  interface Reply { kind: 'reply'; id: number; error?: string; text?: string }
  /** A tool the subagent is running right now, with its streamed output so far. */
  export interface LiveTool { id: string; name: string; args: unknown; output?: unknown; started: number }
-@@ -122,7 +122,6 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -120,24 +120,25 @@ export async function serveWindows(directory: string, children: Children, availa
+             if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready');
+             const id = frame.text?.trim();
              if (!id || !/^[a-zA-Z0-9-]+$/.test(id)) throw new Error('An exact agent ID is required');
-             const info = children.history.records.get(id);
+-            const info = children.history.records.get(id);
++            const info = children.history.records.get(id)
++              ?? [...children.history.records.values()].find(r => r.sessionFile && r.sessionFile.includes(id));
              if (!info) throw new Error(`No subagent ${id} in this profile`);
 -            if (info.connected) throw new Error(`${id} already belongs to a connected window; attach to a background subagent instead`);
-             if (frame.activeOnly && (!children.live(id) || !['running', 'waiting', 'paused'].includes(info.state)))
-               throw new Error(`Subagent ${id} is no longer available in the menu. Refresh and choose a live agent.`);
-             const live = children.live(id);
-@@ -136,8 +135,8 @@ export async function serveWindows(directory: string, children: Children, availa
+-            if (frame.activeOnly && (!children.live(id) || !['running', 'waiting', 'paused'].includes(info.state)))
+-              throw new Error(`Subagent ${id} is no longer available in the menu. Refresh and choose a live agent.`);
+-            const live = children.live(id);
+-            const messages = children.retained(id);
++            const runId = info.id;
++            if (frame.activeOnly && (!children.live(runId) || !['running', 'waiting', 'paused'].includes(info.state)))
++              throw new Error(`Subagent ${runId} is no longer available in the menu. Refresh and choose a live agent.`);
++            const live = children.live(runId);
++            const messages = children.retained(runId);
+             // This socket borrows the existing session, never its lifetime, slot or report destination.
+             // Other views (the main window's Agents page, other terminals) stay open alongside it.
+-            attached = true; child = id; finalMessages = live ? undefined : messages;
++            attached = true; child = runId; finalMessages = live ? undefined : messages;
+             send({ kind: 'event', name: 'started', text: child });
+             drainMessages(messages, info);
+           } else if (frame.action === 'start') {
              if (child) throw new Error('This window already has a conversation');
              if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready');
              if (!frame.text?.trim() || !frame.cwd) throw new Error('A request and working directory are required');
@@ -382,7 +398,7 @@ index 68b118f..91510a4 100644
              send({ kind: 'event', name: 'started', text: child });
            } else {
              if (!child) throw new Error('Send your first request to start a conversation');
-@@ -165,7 +164,7 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -165,7 +166,7 @@ export async function serveWindows(directory: string, children: Children, availa
                  : 'Conversation ended by you. The original window is stopping remaining work and preparing the handoff.' });
              } else {
                if (!frame.text?.trim()) throw new Error('Message is empty');
@@ -391,7 +407,7 @@ index 68b118f..91510a4 100644
                else await report(`[${child}] User message from connected window: ${frame.text}`);
              }
            }
-@@ -228,7 +227,7 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -228,7 +229,7 @@ export async function serveWindows(directory: string, children: Children, availa
        if (!fits(state)) state = { ...state, streaming: undefined, tools: state.tools.map(t => ({ ...t, args: {}, output: undefined })) };
        const status = JSON.stringify(state);
        if (status !== lastStatus) { lastStatus = status; send({ kind: 'event', name: 'status', text, live: state }); }
@@ -400,7 +416,7 @@ index 68b118f..91510a4 100644
          try { if (!drainMessages(finalMessages ??= children.retained(child), info)) return; }
          catch (error) { send({ kind: 'event', name: 'message', text: `Could not read the final transcript: ${errorText(error)}` }); }
          ending = true;
-@@ -239,7 +238,6 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -239,7 +240,6 @@ export async function serveWindows(directory: string, children: Children, availa
      const connection = ended.then(async () => {
        clearInterval(timer); controller.abort(); connections.delete(socket);
        await queue;
