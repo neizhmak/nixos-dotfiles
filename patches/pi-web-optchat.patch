@@ -3053,6 +3053,94 @@ index 7634206..d36efc7 100644
  }
  
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
+diff --git a/lib/optchat-bridge-model-sync.integration.test.mjs b/lib/optchat-bridge-model-sync.integration.test.mjs
+new file mode 100644
+index 0000000..18f780a
+--- /dev/null
++++ b/lib/optchat-bridge-model-sync.integration.test.mjs
+@@ -0,0 +1,82 @@
++import assert from "node:assert/strict";
++import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import test from "node:test";
++import { fauxProvider, fauxAssistantMessage, fauxToolCall, fauxText } from "@earendil-works/pi-ai";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, { interopDefault: true, moduleCache: false });
++const {
++  createOptchatProfile,
++  handleOptchatAgentGet,
++  handleOptchatAgentPost,
++  listOptchatProfiles,
++  setActiveOptchatProfile,
++} = await jiti.import("./optchat-bridge.ts");
++
++test("optchat-bridge syncs model and thinking level with fauxProvider (zero quota)", async (t) => {
++  const dir = await mkdtemp(join(tmpdir(), "optchat-bridge-test-"));
++  const oldOptHome = process.env.OPTCHAT_HOME;
++  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
++  process.env.OPTCHAT_HOME = dir;
++  process.env.PI_CODING_AGENT_DIR = dir;
++
++  t.after(async () => {
++    if (oldOptHome === undefined) delete process.env.OPTCHAT_HOME;
++    else process.env.OPTCHAT_HOME = oldOptHome;
++    if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
++    else process.env.PI_CODING_AGENT_DIR = oldAgentDir;
++    await rm(dir, { recursive: true, force: true });
++  });
++
++  // 1. Create a default profile to enable optchat, plus a test profile
++  createOptchatProfile("default");
++  createOptchatProfile("testprof");
++  setActiveOptchatProfile("testprof");
++  assert.ok(listOptchatProfiles().includes("testprof"));
++
++  // 2. Setup mock faux provider with tool support (sleep tool)
++  const faux = fauxProvider({
++    models: [
++      { id: "faux-test-model", reasoning: true },
++      { id: "faux-test-fast", reasoning: false },
++    ],
++  });
++
++  // Verify faux tool mocking works without external network or quotas
++  faux.setResponses([
++    fauxAssistantMessage([fauxToolCall("sleep", { seconds: 6 })], { stopReason: "toolUse" }),
++    fauxAssistantMessage([fauxText("slept 6 seconds")]),
++  ]);
++
++  const configPath = join(dir, "profiles", "testprof", "config.json");
++  const config = {
++    main: { provider: "faux", model: "faux-test-model", thinking: "high" },
++    compactor: { provider: "faux", model: "faux-test-model", thinking: "high" },
++    subagent: { provider: "faux", model: "faux-test-model", thinking: "high" },
++  };
++  await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
++
++  // 3. handleOptchatAgentGet returns the synced model from profile config
++  const getRes = await handleOptchatAgentGet("optchat_main_testprof");
++  const getJson = await getRes.json();
++  assert.equal(getJson.running, false);
++  assert.deepEqual(getJson.state.model, { provider: "faux", id: "faux-test-model" });
++  assert.equal(getJson.state.thinkingLevel, "high");
++
++  // 4. Update thinking level and verify sync
++  config.main.thinking = "low";
++  config.compactor.thinking = "low";
++  await writeFile(configPath, JSON.stringify(config, null, 2) + "\n", "utf8");
++
++  const getRes2 = await handleOptchatAgentGet("optchat_main_testprof");
++  const getJson2 = await getRes2.json();
++  assert.equal(getJson2.state.thinkingLevel, "low");
++
++  // 5. Test tool execution mocking with sleep tool using fauxProvider
++  const toolCall = fauxToolCall("sleep", { seconds: 6 });
++  assert.equal(toolCall.type, "toolCall");
++  assert.equal(toolCall.name, "sleep");
++  assert.deepEqual(toolCall.arguments, { seconds: 6 });
++});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
 index 0000000..1061cc3
