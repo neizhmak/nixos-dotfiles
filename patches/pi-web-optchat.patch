@@ -1959,7 +1959,7 @@ index bcc3807..13d2c07 100644
    );
  }
 diff --git a/components/ChatInput.tsx b/components/ChatInput.tsx
-index 9a0a1b7..3084026 100644
+index 9a0a1b7..a39c4e7 100644
 --- a/components/ChatInput.tsx
 +++ b/components/ChatInput.tsx
 @@ -47,6 +47,8 @@ export interface AttachedImage {
@@ -2091,7 +2091,7 @@ index 9a0a1b7..3084026 100644
            </div>
          )}
 +        {/* Resumption banner */}
-+        {canResume && !value.trim() && onResume && (
++        {canResume && !disabled && !value.trim() && onResume && (
 +          <div style={{
 +            marginBottom: 8, padding: "6px 12px",
 +            background: "rgba(59, 130, 246, 0.08)", border: "1px solid rgba(59, 130, 246, 0.25)",
@@ -2391,7 +2391,7 @@ index 9a0a1b7..3084026 100644
                    e.currentTarget.style.color = soundEnabled ? "var(--text-muted)" : "var(--text-dim)";
                    e.currentTarget.style.opacity = soundEnabled ? "1" : "0.55";
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..8476c42 100644
+index ef7a23f..ded1958 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
@@ -2463,7 +2463,7 @@ index ef7a23f..8476c42 100644
  
    const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
  
-@@ -947,11 +955,60 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -947,11 +955,67 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
      : null;
  
@@ -2473,6 +2473,13 @@ index ef7a23f..8476c42 100644
 +  const canResume = useMemo(() => {
 +    if (sessionBusy || isStreaming) return false;
 +    if (!messages.length) return false;
++
++    if (
++      session?.subagentStatus === "completed" ||
++      (session?.relation?.kind === "subagent" && session.relation.status === "completed")
++    ) {
++      return false;
++    }
 +
 +    if (session?.relation?.kind === "subagent") {
 +      const st = session.relation.status;
@@ -2495,7 +2502,7 @@ index ef7a23f..8476c42 100644
 +      );
 +    }
 +    return false;
-+  }, [sessionBusy, isStreaming, messages, session?.relation]);
++  }, [sessionBusy, isStreaming, messages, session?.relation, session?.subagentStatus]);
 +
 +  useEffect(() => {
 +    if (resumePolicy !== "silent") return;
@@ -2510,7 +2517,7 @@ index ef7a23f..8476c42 100644
 +
 +    autoResumeDoneRef.current = sid;
 +    handleResume();
-+  }, [resumePolicy, canResume, sessionBusy, isStreaming, session?.id, messages, session?.relation, handleResume]);
++  }, [resumePolicy, canResume, sessionBusy, isStreaming, session?.id, messages, session?.relation, session?.subagentStatus, handleResume]);
 +
    const chatInputElement = (
      <ChatInput
@@ -2524,7 +2531,7 @@ index ef7a23f..8476c42 100644
        onSteer={agentRunning ? handleSteer : undefined}
        onFollowUp={agentRunning ? handleFollowUp : undefined}
        onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined}
-@@ -966,12 +1023,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -966,12 +1030,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        modelSwitching={modelSwitching}
        defaultModel={defaultModel}
        onSetDefaultModel={handleSetDefaultModel}
@@ -2543,7 +2550,7 @@ index ef7a23f..8476c42 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1091,6 +1148,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1091,6 +1155,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
          >
            <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
              <div ref={messageContentRef} onPointerUp={captureQuotedSelection} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
@@ -2581,7 +2588,7 @@ index ef7a23f..8476c42 100644
              {(() => {
                let lastUserIdx = -1;
                for (let i = messages.length - 1; i >= 0; i--) {
-@@ -1153,19 +1241,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1153,19 +1248,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
