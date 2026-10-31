@@ -571,7 +571,7 @@ index bda67e9..0012153 100644
        rmSync(outputPath, { force: true });
      }
 diff --git a/app/api/sessions/[id]/route.ts b/app/api/sessions/[id]/route.ts
-index 6ec5ca7..59f1ab4 100644
+index 6ec5ca7..727ef21 100644
 --- a/app/api/sessions/[id]/route.ts
 +++ b/app/api/sessions/[id]/route.ts
 @@ -21,6 +21,18 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
@@ -665,7 +665,7 @@ index 6ec5ca7..59f1ab4 100644
            })()
          : "(no messages)",
        parentSessionId,
-@@ -135,6 +184,41 @@ export async function GET(
+@@ -135,6 +184,42 @@ export async function GET(
        transient: !filePath || !existsSync(filePath),
      }]))[0] : null;
  
@@ -679,7 +679,8 @@ index 6ec5ca7..59f1ab4 100644
 +        if (runInfo) {
 +          const isUserSubagent = Boolean(runInfo.connected);
 +          const taskTitle = runInfo.task.trim().replace(/\s+/g, " ");
-+          const status = runInfo.state === "completed" ? "completed"
++          const status =
++            runInfo.state === "completed" || Boolean(runInfo.handoff?.delivered) ? "completed"
 +            : runInfo.state === "running" || runInfo.state === "waiting" ? "running"
 +            : runInfo.state === "failed" ? "failed"
 +            : "interrupted";
@@ -707,7 +708,7 @@ index 6ec5ca7..59f1ab4 100644
      return perf?.attach(jsonResponse(
        req,
        {
-@@ -179,6 +263,9 @@ export async function PATCH(
+@@ -179,6 +264,9 @@ export async function PATCH(
    { params }: { params: Promise<{ id: string }> }
  ) {
    const { id } = await params;
@@ -717,7 +718,7 @@ index 6ec5ca7..59f1ab4 100644
    try {
      const { name } = await req.json() as { name?: string };
      if (typeof name !== "string") {
-@@ -206,6 +293,9 @@ export async function DELETE(
+@@ -206,6 +294,9 @@ export async function DELETE(
    { params }: { params: Promise<{ id: string }> }
  ) {
    const { id } = await params;
@@ -1499,7 +1500,7 @@ index 0000000..0c40c48
 +  --bg-subtle: rgba(255,255,255,0.06);
 +}
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index bcc3807..a67b6f8 100644
+index bcc3807..13d2c07 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
 @@ -15,6 +15,8 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
@@ -1511,15 +1512,31 @@ index bcc3807..a67b6f8 100644
  import { AgentSessionPanel } from "./AgentSessionPanel";
  import { SubagentViewer } from "./SubagentViewer";
  import { TerminalPanel } from "./TerminalPanel";
-@@ -172,6 +174,7 @@ export function AppShell() {
+@@ -172,8 +174,23 @@ export function AppShell() {
      () => getSessionFamily(sessionsWithSelection, selectedSession?.id),
      [selectedSession?.id, sessionsWithSelection],
    );
 +  const isOptchatSubagent = isOptchatSubagentSession(selectedSession);
    const hasSubagentSessions = Boolean(activeSessionFamily?.subagents.length);
    const [runningSessionIds, setRunningSessionIds] = useState<Set<string>>(() => new Set());
++  const isSubagentRunning = Boolean(
++    selectedSession && (
++      runningSessionIds.has(selectedSession.id) ||
++      selectedSession.subagentStatus === "running"
++    )
++  );
++  const isSubagentCompleted = Boolean(
++    isOptchatSubagent && (
++      selectedSession?.subagentStatus === "completed" ||
++      selectedSession?.subagentStatus === "interrupted" ||
++      selectedSession?.subagentStatus === "failed" ||
++      !isSubagentRunning
++    )
++  );
    const handleRunningSessionIdsChange = useCallback((ids: Set<string>) => {
-@@ -312,7 +315,24 @@ export function AppShell() {
+     setRunningSessionIds((previous) => {
+       if (previous.size === ids.size && [...ids].every((id) => previous.has(id))) return previous;
+@@ -312,7 +329,24 @@ export function AppShell() {
    const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
    const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
    const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
@@ -1545,7 +1562,7 @@ index bcc3807..a67b6f8 100644
  
    const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
      setBranchTree(tree);
-@@ -404,6 +424,7 @@ export function AppShell() {
+@@ -404,6 +438,7 @@ export function AppShell() {
      keepMobileToolbarOpen = false,
    ) => {
      if (isMobile) setSidebarOpen(false);
@@ -1553,7 +1570,7 @@ index bcc3807..a67b6f8 100644
      setActiveTopPanel((cur) => cur === panel ? null : panel);
      if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
    }, [isMobile, isNarrowMobile]);
-@@ -1543,8 +1564,27 @@ export function AppShell() {
+@@ -1543,8 +1578,27 @@ export function AppShell() {
  
    const renderChatToolbarActions = (mobile: boolean) => {
      if (!mobile && !showChat) return null;
@@ -1581,7 +1598,7 @@ index bcc3807..a67b6f8 100644
          <button
            type="button"
            onClick={() => {
-@@ -1606,84 +1646,7 @@ export function AppShell() {
+@@ -1606,84 +1660,7 @@ export function AppShell() {
            </svg>
            {!mobile && <span>{translate("history.label")}</span>}
          </button>
@@ -1667,7 +1684,7 @@ index bcc3807..a67b6f8 100644
          {hasSubagentSessions && (
            <button
              type="button"
-@@ -1762,78 +1725,137 @@ export function AppShell() {
+@@ -1762,78 +1739,137 @@ export function AppShell() {
              hasSession
            />
          ))}
@@ -1820,7 +1837,7 @@ index bcc3807..a67b6f8 100644
 +          </>
 +        )}
 +        {isOptchatSubagent && (
-+          selectedSession?.subagentStatus === "completed" ? (
++          isSubagentCompleted ? (
 +            <div
 +              key="pushed-to-main"
 +              style={{
@@ -1877,7 +1894,7 @@ index bcc3807..a67b6f8 100644
        </div>
      );
    };
-@@ -2318,14 +2340,14 @@ export function AppShell() {
+@@ -2318,14 +2354,14 @@ export function AppShell() {
                    onToggleSubagentTab={handleToggleSubagentTab}
                  />
                )}
@@ -1894,7 +1911,7 @@ index bcc3807..a67b6f8 100644
                  <ToolDefinitionsPanel
                    loading={systemInfoLoading}
                    tools={systemTools}
-@@ -2361,19 +2383,21 @@ export function AppShell() {
+@@ -2361,19 +2397,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -1923,7 +1940,7 @@ index bcc3807..a67b6f8 100644
                           : []),
                      ];
                      const section = (
-@@ -2791,6 +2815,17 @@ export function AppShell() {
+@@ -2791,6 +2829,17 @@ export function AppShell() {
          onStatus={setProjectTrust}
        />
      )}
@@ -3967,7 +3984,7 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..3537eca
+index 0000000..7156733
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
 @@ -0,0 +1,1762 @@
@@ -4502,7 +4519,7 @@ index 0000000..3537eca
 +): SessionInfo {
 +  const { run, sessionId, sessionPath } = item;
 +  const status: SubagentSessionStatus =
-+    run.state === "completed" ? "completed"
++    run.state === "completed" || Boolean(run.handoff?.delivered) ? "completed"
 +    : run.state === "running" || run.state === "waiting" ? "running"
 +    : run.state === "failed" ? "failed"
 +    : "interrupted";
@@ -6598,10 +6615,10 @@ index 0000000..cf18378
 +});
 diff --git a/lib/optchat-main-highlight-and-push.test.mjs b/lib/optchat-main-highlight-and-push.test.mjs
 new file mode 100644
-index 0000000..446f431
+index 0000000..6b8f70e
 --- /dev/null
 +++ b/lib/optchat-main-highlight-and-push.test.mjs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,170 @@
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +import { createJiti } from "jiti";
@@ -6732,6 +6749,46 @@ index 0000000..446f431
 +  assert.equal(tree.projects[0].key, "/home/nixos/main-repo", "Project with main chat must sort to the top");
 +  assert.equal(tree.projects[1].key, "/home/nixos/other-repo");
 +});
++
++test("optchatSubagentToSessionInfo marks delivered handoffs as completed", async () => {
++  const { optchatSubagentToSessionInfo } = await jiti.import("./optchat-bridge.ts");
++  const tempSessionFile = "/tmp/test-session-handoff.jsonl";
++  const fs = await import("node:fs");
++  fs.writeFileSync(tempSessionFile, JSON.stringify({ role: "system", text: "test" }) + "\n");
++
++  try {
++    const itemDelivered = {
++      sessionId: "sub-delivered",
++      sessionPath: tempSessionFile,
++      run: {
++        id: "sub-delivered",
++        task: "Delivered task",
++        started: 1000,
++        ended: 2000,
++        state: "interrupted",
++        handoff: { delivered: true, reason: "owner-stopped" },
++      },
++    };
++    const info = optchatSubagentToSessionInfo(itemDelivered, "main-parent");
++    assert.equal(info.subagentStatus, "completed", "Delivered subagent must report subagentStatus === completed");
++
++    const itemRunning = {
++      sessionId: "sub-running",
++      sessionPath: tempSessionFile,
++      run: {
++        id: "sub-running",
++        task: "Running task",
++        started: 1000,
++        state: "running",
++      },
++    };
++    const runningInfo = optchatSubagentToSessionInfo(itemRunning, "main-parent");
++    assert.equal(runningInfo.subagentStatus, "running");
++  } finally {
++    try { fs.unlinkSync(tempSessionFile); } catch {}
++  }
++});
++
 diff --git a/lib/optchat-main-prompt-persistence.test.mjs b/lib/optchat-main-prompt-persistence.test.mjs
 new file mode 100644
 index 0000000..92172d5
