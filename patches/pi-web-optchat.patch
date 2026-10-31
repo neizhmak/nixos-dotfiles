@@ -6247,6 +6247,169 @@ index 0000000..a329c3c
 +    await memory.close();
 +  }
 +});
+diff --git a/lib/optchat-continue-after-restart.test.mjs b/lib/optchat-continue-after-restart.test.mjs
+new file mode 100644
+index 0000000..2c0f0c2
+--- /dev/null
++++ b/lib/optchat-continue-after-restart.test.mjs
+@@ -0,0 +1,157 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
++import { createJiti } from 'jiti';
++
++const jiti = createJiti(import.meta.url, {
++  interopDefault: true,
++  moduleCache: false,
++  alias: {
++    '@earendil-works/pi-coding-agent': '/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-coding-agent/dist/index.js',
++    '@earendil-works/pi-ai': '/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-ai/dist/index.js',
++    '@earendil-works/pi-agent-core': '/home/nixos/workspaces/pi-web/node_modules/@earendil-works/pi-agent-core/dist/index.js',
++  },
++});
++
++const { handleOptchatAgentPost, ensureMainOptchatSession } = await jiti.import('./optchat-bridge.ts');
++const { startRpcSession, getRpcSession } = await jiti.import('./rpc-manager.ts');
++const { createProfile, loadConfig, profilePath, saveConfig } = await jiti.import('/home/nixos/workspaces/pi-optchat/src/profiles.ts');
++
++test('continue from interrupted toolUse assistant message succeeds, while completed stop assistant message is rejected', async () => {
++  const testRoot = mkdtempSync(join(tmpdir(), 'optchat-continue-tooluse-test-'));
++  const origOptchatHome = process.env.OPTCHAT_HOME;
++  const origPiDir = process.env.PI_CODING_AGENT_DIR;
++  process.env.OPTCHAT_HOME = join(testRoot, 'optchat');
++  process.env.PI_CODING_AGENT_DIR = join(testRoot, 'pi');
++
++  mkdirSync(process.env.OPTCHAT_HOME, { recursive: true });
++  mkdirSync(process.env.PI_CODING_AGENT_DIR, { recursive: true });
++
++  createProfile('default');
++  const config = loadConfig(profilePath('default'));
++  saveConfig(profilePath('default'), {
++    ...config,
++    main: { provider: 'faux', model: 'faux-model', thinking: 'off' },
++    compactor: { provider: 'faux', model: 'faux-model', thinking: 'off' },
++  });
++
++  const faux = fauxProvider({
++    models: [
++      {
++        id: 'faux-model',
++        name: 'Faux Model',
++        reasoning: false,
++        input: ['text'],
++        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++        contextWindow: 100000,
++        maxTokens: 1000,
++      },
++    ],
++  });
++
++  // Response for the continuation
++  faux.setResponses([
++    fauxAssistantMessage([{ type: 'text', text: 'Service restarted successfully, continuing work.' }]),
++  ]);
++
++  globalThis.__testFaux = faux;
++  mkdirSync(join(process.env.PI_CODING_AGENT_DIR, 'extensions'), { recursive: true });
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'extensions', 'faux.ts'), `
++export default function (pi) {
++  if (globalThis.__testFaux) {
++    pi.registerProvider(globalThis.__testFaux.provider);
++  }
++}
++`);
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'models.json'), JSON.stringify({
++    providers: {
++      faux: {
++        name: 'Faux',
++        api: faux.api,
++        baseUrl: 'http://127.0.0.1:9',
++        apiKey: 'fake-key',
++        models: [
++          {
++            id: 'faux-model',
++            name: 'Faux Model',
++            reasoning: false,
++            input: ['text'],
++            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
++            contextWindow: 100000,
++            maxTokens: 1000,
++          },
++        ],
++      },
++    },
++  }));
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'settings.json'), JSON.stringify({
++    defaultProvider: 'faux',
++    defaultModel: 'faux-model',
++    enabledModels: ['faux/*'],
++  }));
++  writeFileSync(join(process.env.PI_CODING_AGENT_DIR, 'auth.json'), JSON.stringify({
++    faux: { type: 'api_key', key: 'synthetic' },
++  }));
++
++  try {
++    const sessionsDir = join(process.env.PI_CODING_AGENT_DIR, 'sessions');
++    const main = ensureMainOptchatSession(sessionsDir, 'default');
++
++    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
++    const inner = session.inner;
++
++    // 1. Simulate an interrupted assistant message with stopReason: 'toolUse'
++    inner.agent.state.messages.push({
++      role: 'user',
++      content: [{ type: 'text', text: 'Please restart service' }],
++      timestamp: Date.now(),
++    });
++    inner.agent.state.messages.push({
++      role: 'assistant',
++      content: [
++        { type: 'text', text: 'Restarting now...' },
++        { type: 'toolCall', id: 'call_1', name: 'xonsh', arguments: { command: 'sudo systemctl restart pi-web.service' } },
++      ],
++      stopReason: 'toolUse',
++      timestamp: Date.now(),
++    });
++
++    // 2. Send continue command - should NOT throw "Cannot continue from completed assistant message"
++    console.log('Sending continue command on toolUse message...');
++    await session.send({ type: 'continue' });
++
++    // Wait for the continuation run to settle
++    for (let i = 0; i < 30; i++) {
++      if (!session.isRunning()) break;
++      await new Promise((r) => setTimeout(r, 50));
++    }
++    assert.equal(session.isRunning(), false, 'Session continuation should settle');
++
++    const lastMsg = inner.agent.state.messages[inner.agent.state.messages.length - 1];
++    console.log('After continuation, last message:', lastMsg.role, lastMsg.stopReason, lastMsg.errorMessage, lastMsg.content);
++    assert.equal(lastMsg.role, 'assistant');
++    assert.equal(lastMsg.stopReason, 'stop');
++    assert.equal(lastMsg.content[0].text, 'Service restarted successfully, continuing work.');
++
++    // 3. Now verify that attempting continue on a truly completed assistant message ('stop') is rejected
++    let completedError = null;
++    try {
++      await session.send({ type: 'continue' });
++    } catch (err) {
++      completedError = err;
++    }
++    assert.ok(completedError, 'Should reject continue when assistant message has stopReason stop');
++    assert.match(completedError.message, /Cannot continue from completed assistant message/);
++    console.log('Completed message rejection confirmed:', completedError.message);
++
++    await session.shutdown();
++  } finally {
++    delete globalThis.__testFaux;
++    process.env.OPTCHAT_HOME = origOptchatHome;
++    process.env.PI_CODING_AGENT_DIR = origPiDir;
++    rmSync(testRoot, { recursive: true, force: true });
++  }
++});
 diff --git a/lib/optchat-main-abort-continue.test.mjs b/lib/optchat-main-abort-continue.test.mjs
 new file mode 100644
 index 0000000..cf18378
@@ -7924,7 +8087,7 @@ index 0000000..528d9d2
 +}
 +
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
-index 5119d66..82e4fc8 100644
+index 5119d66..fe05851 100644
 --- a/lib/rpc-manager.ts
 +++ b/lib/rpc-manager.ts
 @@ -45,6 +45,7 @@ import {
@@ -7943,7 +8106,7 @@ index 5119d66..82e4fc8 100644
  }
  
  const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
-@@ -968,6 +970,111 @@ export class AgentSessionWrapper {
+@@ -968,6 +970,113 @@ export class AgentSessionWrapper {
          }
        }
  
@@ -7981,7 +8144,9 @@ index 5119d66..82e4fc8 100644
 +          while (true) {
 +            const currentLast = agent.state.messages[agent.state.messages.length - 1];
 +            if (!currentLast || currentLast.role !== "assistant") break;
-+            if (currentLast.stopReason === "error" || currentLast.stopReason === "aborted" || !currentLast.content?.length) {
++            const isCompletedAssistant =
++              currentLast.stopReason === "stop" && Boolean(currentLast.content?.length);
++            if (!isCompletedAssistant) {
 +              if (typeof innerSession._omitRecoveryAttempt === "function") {
 +                try {
 +                  innerSession._omitRecoveryAttempt(currentLast);
@@ -8055,7 +8220,7 @@ index 5119d66..82e4fc8 100644
        case "abort":
          this.forceShutdownOnIdle = true;
          // Arm the forced cleanup now: the reset above ran before this flag,
-@@ -2133,7 +2240,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
+@@ -2133,7 +2242,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
      (await startRpcSession(sessionId, sessionFile, undefined)).session,
    resolveSessionPath,
    invalidateSessionList: invalidateSessionListCache,
@@ -8064,7 +8229,7 @@ index 5119d66..82e4fc8 100644
  });
  
  export function getSubagentRun(sessionId: string) {
-@@ -2468,6 +2575,9 @@ export async function startRpcSession(
+@@ -2468,6 +2577,9 @@ export async function startRpcSession(
    } else {
      if (!cwd) throw new Error("cwd is required for a new session");
      sessionManager = SessionManager.create(cwd, undefined);
@@ -8074,7 +8239,7 @@ index 5119d66..82e4fc8 100644
    }
    const sessionCwd = sessionManager.getCwd();
    const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
-@@ -2594,7 +2704,7 @@ export async function startRpcSession(
+@@ -2594,7 +2706,7 @@ export async function startRpcSession(
                createSubagentExtension(
                  SUBAGENT_CONTROLLER.extensionRuntime,
                  () => listSubagentProfiles(sessionCwd),

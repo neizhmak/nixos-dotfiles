@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index d80e546..1b9f52d 100644
+index d80e546..dd4ffb0 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -13,7 +13,7 @@ import type { ModelChoice } from './compactor.ts';
@@ -43,11 +43,12 @@ index d80e546..1b9f52d 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
        this.completions.add(work);
-@@ -291,8 +295,16 @@ export class Children {
+@@ -291,8 +295,17 @@ export class Children {
          const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
          const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking,
            sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
 +        let parentSession = this.options.parentSession ?? '';
++        const parent = parentId ? this.running.get(parentId) : undefined;
 +        if (parent) {
 +          if (parent.info.connected) {
 +            parentSession = parent.session.sessionManager.getSessionId();
@@ -61,7 +62,7 @@ index d80e546..1b9f52d 100644
          const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
          launched.push(live); this.save(info); this.running.set(id, live);
          this.launching--; reserved--;
-@@ -396,14 +408,82 @@ export class Children {
+@@ -396,14 +409,86 @@ export class Children {
      try { session.dispose(); } catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
    }
    private directChildren(id: string) { return [...this.running.values()].filter(c => c.info.parentId === id); }
@@ -82,7 +83,11 @@ index d80e546..1b9f52d 100644
 +    while (true) {
 +      const messages = session.messages;
 +      const lastMsg = messages[messages.length - 1];
-+      if (lastMsg?.role === 'assistant' && (lastMsg.stopReason === 'error' || lastMsg.stopReason === 'aborted' || !lastMsg.content?.length)) {
++      const isCompletedAssistant =
++        lastMsg?.role === 'assistant' &&
++        lastMsg.stopReason === 'stop' &&
++        Boolean(lastMsg.content?.length);
++      if (lastMsg?.role === 'assistant' && !isCompletedAssistant) {
 +        if (typeof inner._omitRecoveryAttempt === 'function') {
 +          try { inner._omitRecoveryAttempt(lastMsg); } catch { session.messages.pop(); }
 +        } else {
@@ -147,7 +152,7 @@ index d80e546..1b9f52d 100644
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -434,23 +514,56 @@ export class Children {
+@@ -434,23 +519,56 @@ export class Children {
            continue;
          }
          const paused = info.state === 'paused';
@@ -208,7 +213,7 @@ index d80e546..1b9f52d 100644
            continue;
          }
          const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-@@ -466,8 +579,14 @@ export class Children {
+@@ -466,8 +584,14 @@ export class Children {
        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
          : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
      } catch (error) {
@@ -225,7 +230,7 @@ index d80e546..1b9f52d 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -476,13 +595,13 @@ export class Children {
+@@ -476,13 +600,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -242,7 +247,7 @@ index d80e546..1b9f52d 100644
            if (unread.length) info.handoff.unread = unread;
            transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
            this.save(info);
-@@ -494,10 +613,13 @@ export class Children {
+@@ -494,10 +618,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -259,7 +264,7 @@ index d80e546..1b9f52d 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -538,26 +660,26 @@ export class Children {
+@@ -538,26 +665,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
@@ -292,7 +297,7 @@ index d80e546..1b9f52d 100644
    }
    /**
     * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
-@@ -574,7 +696,8 @@ export class Children {
+@@ -574,7 +701,8 @@ export class Children {
      live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
      const texts = new Set(guidance.map(sentText));
      // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
@@ -302,7 +307,7 @@ index d80e546..1b9f52d 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -591,10 +714,17 @@ export class Children {
+@@ -591,10 +719,17 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -324,7 +329,7 @@ index d80e546..1b9f52d 100644
      }
      live.info.guidance.splice(live.info.guidance.indexOf(guidance), 1); this.save(live.info);
      return guidance.text;
-@@ -606,21 +736,28 @@ export class Children {
+@@ -606,21 +741,28 @@ export class Children {
      live.steering = sent.catch(() => undefined);
      return sent;
    }
@@ -362,7 +367,7 @@ index d80e546..1b9f52d 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -637,24 +774,24 @@ export class Children {
+@@ -637,24 +779,24 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -394,7 +399,7 @@ index d80e546..1b9f52d 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -662,35 +799,131 @@ export class Children {
+@@ -662,35 +804,131 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
@@ -543,7 +548,7 @@ index d80e546..1b9f52d 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -698,11 +931,19 @@ export class Children {
+@@ -698,11 +936,19 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -564,7 +569,7 @@ index d80e546..1b9f52d 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -751,7 +992,11 @@ export class Children {
+@@ -751,7 +997,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -577,7 +582,7 @@ index d80e546..1b9f52d 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -805,8 +1050,11 @@ export class Children {
+@@ -805,8 +1055,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -591,7 +596,7 @@ index d80e546..1b9f52d 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -845,8 +1093,12 @@ export class Children {
+@@ -845,8 +1098,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -807,10 +812,10 @@ index e11f508..9ed98f0 100644
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
 diff --git a/src/transcript.ts b/src/transcript.ts
-index eac10ad..5de18b1 100644
+index eac10ad..433050e 100644
 --- a/src/transcript.ts
 +++ b/src/transcript.ts
-@@ -221,3 +221,30 @@ export function refreshedRun(run: readonly AgentMessage[], keep: number, note: s
+@@ -221,3 +221,34 @@ export function refreshedRun(run: readonly AgentMessage[], keep: number, note: s
    const content = typeof task.content === 'string' ? [{ type: 'text' as const, text: task.content }] : task.content;
    return [{ ...task, content: [...content, { type: 'text' as const, text: `\n\n${note}` }] }, ...run.slice(keep)];
  }
@@ -821,7 +826,11 @@ index eac10ad..5de18b1 100644
 +  let end = normalized.length;
 +  while (end > 0) {
 +    const last = normalized[end - 1];
-+    if (last.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted' || !last.content?.length)) {
++    const isCompletedAssistant =
++      last.role === 'assistant' &&
++      last.stopReason === 'stop' &&
++      Boolean(last.content?.length);
++    if (last.role === 'assistant' && !isCompletedAssistant) {
 +      end--;
 +    } else {
 +      break;
