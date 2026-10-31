@@ -612,7 +612,7 @@ index d80e546..dd4ffb0 100644
      await Promise.allSettled(this.launches);
      await Promise.allSettled(this.completions);
 diff --git a/src/index.ts b/src/index.ts
-index c9caf4e..bff1bc6 100644
+index c9caf4e..db03e92 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -13,7 +13,7 @@ import { createProfile, holdProfile, instructions, isWindows, lastProfile, listP
@@ -695,7 +695,7 @@ index c9caf4e..bff1bc6 100644
        const a = required();
        if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
        if (fault) throw new Error(fault);
-+      if (!run.length) {
++      if (!run.some(m => m.role === 'user')) {
 +        run = recoverRunFromMessages(event.messages);
 +        logged = run.length;
 +      }

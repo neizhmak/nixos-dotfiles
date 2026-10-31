@@ -6256,10 +6256,10 @@ index 0000000..a329c3c
 +});
 diff --git a/lib/optchat-continue-after-restart.test.mjs b/lib/optchat-continue-after-restart.test.mjs
 new file mode 100644
-index 0000000..4f59feb
+index 0000000..4a0a736
 --- /dev/null
 +++ b/lib/optchat-continue-after-restart.test.mjs
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,440 @@
 +import test, { describe } from 'node:test';
 +import assert from 'node:assert/strict';
 +import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
@@ -6367,6 +6367,15 @@ index 0000000..4f59feb
 +  return { testRoot, faux, cleanup };
 +}
 +
++function appendTestMessages(inner, messages) {
++  for (const m of messages) {
++    if (inner.sessionManager?.appendMessage) {
++      inner.sessionManager.appendMessage(m);
++    }
++    inner.agent.state.messages.push(m);
++  }
++}
++
 +describe('OptChat Continue suite', { concurrency: false }, () => {
 +test('continue after self-restart tool execution (toolResult + system tool declarations + aborted assistant)', async () => {
 +  const { testRoot, faux, cleanup } = setupTestEnvironment();
@@ -6399,7 +6408,7 @@ index 0000000..4f59feb
 +    };
 +
 +    // Simulate history: prior turn, current turn with tool call, toolResult, system tool change, and aborted assistant
-+    inner.agent.state.messages.push(
++    appendTestMessages(inner, [
 +      {
 +        role: 'user',
 +        content: [{ type: 'text', text: 'First request' }],
@@ -6445,7 +6454,7 @@ index 0000000..4f59feb
 +        errorMessage: 'This operation was aborted',
 +        timestamp: Date.now() - 500,
 +      }
-+    );
++    ]);
 +
 +    // Send continue
 +    await session.send({ type: 'continue' });
@@ -6499,7 +6508,7 @@ index 0000000..4f59feb
 +      };
 +    };
 +
-+    inner.agent.state.messages.push(
++    appendTestMessages(inner, [
 +      {
 +        role: 'user',
 +        content: [{ type: 'text', text: 'Generate an essay' }],
@@ -6511,7 +6520,7 @@ index 0000000..4f59feb
 +        stopReason: 'aborted',
 +        timestamp: Date.now() - 1000,
 +      }
-+    );
++    ]);
 +
 +    await session.send({ type: 'continue' });
 +
@@ -6547,7 +6556,7 @@ index 0000000..4f59feb
 +    const inner = session.inner;
 +
 +    // Simulate multi-turn with tool result followed by interrupted assistant error
-+    inner.agent.state.messages.push(
++    appendTestMessages(inner, [
 +      {
 +        role: 'user',
 +        content: [{ type: 'text', text: 'Multi-step task' }],
@@ -6574,7 +6583,7 @@ index 0000000..4f59feb
 +        errorMessage: 'Connection reset',
 +        timestamp: Date.now() - 500,
 +      }
-+    );
++    ]);
 +
 +    // Continue should prune the aborted assistant and continue from toolResult
 +    await session.send({ type: 'continue' });
@@ -6604,7 +6613,7 @@ index 0000000..4f59feb
 +    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
 +    const inner = session.inner;
 +
-+    inner.agent.state.messages.push(
++    appendTestMessages(inner, [
 +      {
 +        role: 'user',
 +        content: [{ type: 'text', text: 'Hello' }],
@@ -6616,7 +6625,7 @@ index 0000000..4f59feb
 +        stopReason: 'stop',
 +        timestamp: Date.now() - 1000,
 +      }
-+    );
++    ]);
 +
 +    let caught = null;
 +    try {
@@ -6646,7 +6655,7 @@ index 0000000..4f59feb
 +    const { session } = await startRpcSession(main.sessionId, main.sessionPath, testRoot, { profile: 'default' });
 +    const inner = session.inner;
 +
-+    inner.agent.state.messages.push(
++    appendTestMessages(inner, [
 +      {
 +        role: 'user',
 +        content: [{ type: 'text', text: 'Initial user prompt' }],
@@ -6671,7 +6680,7 @@ index 0000000..4f59feb
 +        content: [{ type: 'text', text: 'Steered correction' }],
 +        timestamp: Date.now() - 1000,
 +      }
-+    );
++    ]);
 +
 +    await session.send({ type: 'continue' });
 +    for (let i = 0; i < 30; i++) {
@@ -8368,7 +8377,7 @@ index 0000000..528d9d2
 +}
 +
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
-index 5119d66..fe05851 100644
+index 5119d66..697000b 100644
 --- a/lib/rpc-manager.ts
 +++ b/lib/rpc-manager.ts
 @@ -45,6 +45,7 @@ import {
@@ -8387,7 +8396,7 @@ index 5119d66..fe05851 100644
  }
  
  const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
-@@ -968,6 +970,113 @@ export class AgentSessionWrapper {
+@@ -968,6 +970,125 @@ export class AgentSessionWrapper {
          }
        }
  
@@ -8402,6 +8411,18 @@ index 5119d66..fe05851 100644
 +          }
 +          if (this.inner.isCompacting) {
 +            throw new Error("Cannot continue while compaction is running");
++          }
++
++          if (!this.chatOnly) {
++            await this.waitForExtensionsBound();
++            if (this.mcpHost) {
++              const controller = new AbortController();
++              try {
++                await this.mcpHost.prepareForPrompt(controller.signal);
++              } catch (error) {
++                console.error("[pi-web] MCP servers could not be prepared for continue:", error);
++              }
++            }
 +          }
 +
 +          const innerSession = this.inner as unknown as {
@@ -8501,7 +8522,7 @@ index 5119d66..fe05851 100644
        case "abort":
          this.forceShutdownOnIdle = true;
          // Arm the forced cleanup now: the reset above ran before this flag,
-@@ -2133,7 +2242,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
+@@ -2133,7 +2254,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
      (await startRpcSession(sessionId, sessionFile, undefined)).session,
    resolveSessionPath,
    invalidateSessionList: invalidateSessionListCache,
@@ -8510,7 +8531,7 @@ index 5119d66..fe05851 100644
  });
  
  export function getSubagentRun(sessionId: string) {
-@@ -2468,6 +2577,9 @@ export async function startRpcSession(
+@@ -2468,6 +2589,9 @@ export async function startRpcSession(
    } else {
      if (!cwd) throw new Error("cwd is required for a new session");
      sessionManager = SessionManager.create(cwd, undefined);
@@ -8520,7 +8541,7 @@ index 5119d66..fe05851 100644
    }
    const sessionCwd = sessionManager.getCwd();
    const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
-@@ -2594,7 +2706,7 @@ export async function startRpcSession(
+@@ -2594,7 +2718,7 @@ export async function startRpcSession(
                createSubagentExtension(
                  SUBAGENT_CONTROLLER.extensionRuntime,
                  () => listSubagentProfiles(sessionCwd),
