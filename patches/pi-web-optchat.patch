@@ -1,5 +1,5 @@
 diff --git a/app/api/agent/[id]/events/route.ts b/app/api/agent/[id]/events/route.ts
-index 43d5648..6661f1b 100644
+index ebe3bd0..bed6bf7 100644
 --- a/app/api/agent/[id]/events/route.ts
 +++ b/app/api/agent/[id]/events/route.ts
 @@ -1,6 +1,7 @@
@@ -7,12 +7,12 @@ index 43d5648..6661f1b 100644
  import { resolveSessionPath } from "@/lib/session-reader";
  import { getRpcSession, startRpcSession } from "@/lib/rpc-manager";
 +import { handleOptchatEventStream } from "@/lib/optchat-bridge";
+ import { isValidLivenessHolder } from "@/lib/session-liveness";
+ import { describeStreamClient } from "@/lib/stream-client";
  
- export const dynamic = "force-dynamic";
- 
-@@ -12,6 +13,9 @@ export async function GET(
-   const { id } = await params;
-   if (req.signal.aborted) return new Response(null, { status: 204 });
+@@ -18,6 +19,9 @@ export async function GET(
+   const holderParam = new URL(req.url).searchParams.get("holder");
+   const holder = isValidLivenessHolder(holderParam) ? holderParam : null;
  
 +  const optchatStream = await handleOptchatEventStream(req, id);
 +  if (optchatStream) return optchatStream;
@@ -21,7 +21,7 @@ index 43d5648..6661f1b 100644
    const session = getRpcSession(id);
    let sessionPromise;
 diff --git a/app/api/agent/[id]/route.ts b/app/api/agent/[id]/route.ts
-index a573dfe..baafba8 100644
+index 0fd0890..76ec211 100644
 --- a/app/api/agent/[id]/route.ts
 +++ b/app/api/agent/[id]/route.ts
 @@ -1,6 +1,7 @@
@@ -29,10 +29,10 @@ index a573dfe..baafba8 100644
  import { resolveSessionPath } from "@/lib/session-reader";
  import { startRpcSession, getRpcSession, setRpcSessionTools } from "@/lib/rpc-manager";
 +import { handleOptchatAgentGet, handleOptchatAgentPost } from "@/lib/optchat-bridge";
+ import { cwdMissingBody, missingCwdFromBody } from "@/lib/missing-cwd";
  
  // POST /api/agent/[id] - Send a command to an existing session
- export async function POST(
-@@ -23,6 +24,9 @@ export async function POST(
+@@ -24,6 +25,9 @@ export async function POST(
      }
      const toolNames = requestedToolNames as string[] | undefined;
  
@@ -42,7 +42,7 @@ index a573dfe..baafba8 100644
      // Fast path: already-running session
      const existing = getRpcSession(id);
      if (body.type === "set_tools") {
-@@ -77,6 +81,9 @@ export async function GET(
+@@ -81,6 +85,9 @@ export async function GET(
    const { id } = await params;
  
    try {
@@ -53,7 +53,7 @@ index a573dfe..baafba8 100644
      if (!session || !session.isAlive()) {
        return NextResponse.json({ running: false });
 diff --git a/app/api/agent/new/route.ts b/app/api/agent/new/route.ts
-index 0a9184a..f394d33 100644
+index 0e81053..2dff4ab 100644
 --- a/app/api/agent/new/route.ts
 +++ b/app/api/agent/new/route.ts
 @@ -5,6 +5,7 @@ import { randomUUID } from "crypto";
@@ -61,10 +61,10 @@ index 0a9184a..f394d33 100644
  import { invalidateSessionListCache } from "@/lib/session-reader";
  import { startRpcSession } from "@/lib/rpc-manager";
 +import { handleOptchatAgentNew } from "@/lib/optchat-bridge";
+ import { cwdMissingBody } from "@/lib/missing-cwd";
  
  const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
- 
-@@ -44,6 +45,9 @@ export async function POST(req: Request) {
+@@ -45,6 +46,9 @@ export async function POST(req: Request) {
        }, { status: 400 });
      }
  
@@ -75,7 +75,7 @@ index 0a9184a..f394d33 100644
      const { provider, modelId, toolNames, thinkingLevel, ...promptCommand } = command as { provider?: string; modelId?: string; toolNames?: string[]; thinkingLevel?: unknown; [key: string]: unknown };
      if ((provider && !modelId) || (!provider && modelId)) {
 diff --git a/app/api/agent/running/route.ts b/app/api/agent/running/route.ts
-index 1d0ba89..7629640 100644
+index 1955b93..8812897 100644
 --- a/app/api/agent/running/route.ts
 +++ b/app/api/agent/running/route.ts
 @@ -6,6 +6,11 @@ import {
@@ -87,12 +87,12 @@ index 1d0ba89..7629640 100644
 +  getOptchatRunningState,
 +  checkOptchatRunsMembership,
 +} from "@/lib/optchat-bridge";
+ import { getSessionIdsWithUnsettledSubagentRuns } from "@/lib/subagent-runtime";
  
  export const dynamic = "force-dynamic";
- 
-@@ -13,11 +18,27 @@ export const dynamic = "force-dynamic";
- // sessionUiStateRevision (null when unreadable) tells the sidebar its pins and
- // archive changed elsewhere; it costs one stat while the file is unchanged.
+@@ -16,11 +21,27 @@ export const dynamic = "force-dynamic";
+ // subagentsActiveSessionIds: sessions whose subagents can still start a run
+ // there, so the sidebar announces their completion only after the last one.
  export async function GET() {
 +  if (isOptchatEnabled()) {
 +    checkOptchatRunsMembership();
@@ -118,8 +118,8 @@ index 1d0ba89..7629640 100644
 +      runningSessionIds,
 +      awaitingInputSessionIds,
        completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
+       subagentsActiveSessionIds: getSessionIdsWithUnsettledSubagentRuns(),
        sessionUiStateRevision: getSessionUiStateRevision(),
-     },
 diff --git a/app/api/optchat/profiles/route.ts b/app/api/optchat/profiles/route.ts
 new file mode 100644
 index 0000000..ae67329
@@ -571,7 +571,7 @@ index bda67e9..0012153 100644
        rmSync(outputPath, { force: true });
      }
 diff --git a/app/api/sessions/[id]/route.ts b/app/api/sessions/[id]/route.ts
-index 6ec5ca7..727ef21 100644
+index f259d87..0f965ff 100644
 --- a/app/api/sessions/[id]/route.ts
 +++ b/app/api/sessions/[id]/route.ts
 @@ -21,6 +21,18 @@ import { readSessionToolSelection } from "@/lib/session-tool-selection";
@@ -718,7 +718,7 @@ index 6ec5ca7..727ef21 100644
    try {
      const { name } = await req.json() as { name?: string };
      if (typeof name !== "string") {
-@@ -206,6 +294,9 @@ export async function DELETE(
+@@ -211,6 +299,9 @@ export async function DELETE(
    { params }: { params: Promise<{ id: string }> }
  ) {
    const { id } = await params;
@@ -773,7 +773,7 @@ index d279240..9adbd59 100644
      }
      return NextResponse.json({ running: false });
 diff --git a/app/api/sessions/route.ts b/app/api/sessions/route.ts
-index 909cd98..7ea6e4e 100644
+index bb76c6e..db4a05d 100644
 --- a/app/api/sessions/route.ts
 +++ b/app/api/sessions/route.ts
 @@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
@@ -784,20 +784,20 @@ index 909cd98..7ea6e4e 100644
    getSessionListVersion,
    listAllSessions,
    listSessionSummaries,
-@@ -14,6 +15,7 @@ import {
-   getRunningRpcSessionIds,
+@@ -15,6 +16,7 @@ import {
+   withSubagentDisplayStatus,
  } from "@/lib/rpc-manager";
  import { startServerPerf } from "@/lib/perf";
 +import { isOptchatEnabled, transformSessionsForOptchat, setActiveOptchatProfile } from "@/lib/optchat-bridge";
  
  export const dynamic = "force-dynamic";
  
-@@ -36,14 +38,31 @@ export async function GET(req: Request) {
+@@ -37,14 +39,30 @@ export async function GET(req: Request) {
        attachSessionProjectInfo(getRpcSessionInfos()),
      ]);
      perf?.span("scan+projects");
--    const sessions = mergeSessionLists(persistedSessions, runtimeSessions);
-+    let sessions = mergeSessionLists(persistedSessions, runtimeSessions);
+-    const sessions = withSubagentDisplayStatus(mergeSessionLists(persistedSessions, runtimeSessions));
++    let sessions = withSubagentDisplayStatus(mergeSessionLists(persistedSessions, runtimeSessions));
 +
 +    const runningSessionIds = new Set(getRunningRpcSessionIds());
 +    const awaitingInputSessionIds = new Set(getAwaitingInputRpcSessionIds());
@@ -814,7 +814,6 @@ index 909cd98..7ea6e4e 100644
 +        profileParam || undefined,
 +      );
 +    }
-+
      return perf?.attach(jsonResponse(
        req,
        {
@@ -827,7 +826,7 @@ index 909cd98..7ea6e4e 100644
          completionNotificationSuppressedSessionIds: getCompletionNotificationSuppressedRpcSessionIds(),
        },
        { headers: { "Cache-Control": "no-store" } },
-@@ -52,8 +71,8 @@ export async function GET(req: Request) {
+@@ -53,8 +71,8 @@ export async function GET(req: Request) {
        {
          sessions,
          sessionListVersion,
@@ -986,10 +985,10 @@ index 62c25e4..7bbf5be 100644
  import "./sidebar.css";
  import "./sidebar-menu.css";
 diff --git a/app/settings.css b/app/settings.css
-index f0e2e95..b3c9ee9 100644
+index 3820cf8..d7eed59 100644
 --- a/app/settings.css
 +++ b/app/settings.css
-@@ -1599,15 +1599,16 @@
+@@ -1601,15 +1601,16 @@
  }
  
  /* A note on the options above it, not an introduction to them. */
@@ -1010,7 +1009,7 @@ index f0e2e95..b3c9ee9 100644
    grid-auto-rows: 40px;
    gap: 10px;
    max-width: 428px;
-@@ -1617,7 +1618,7 @@
+@@ -1619,7 +1620,7 @@
  .settings-theme-option {
    position: relative;
    display: flex;
@@ -1019,7 +1018,7 @@ index f0e2e95..b3c9ee9 100644
    min-width: 0;
    border-radius: 9px;
    cursor: pointer;
-@@ -1628,7 +1629,7 @@
+@@ -1630,7 +1631,7 @@
  }
  
  .settings-theme-option[data-wide] {
@@ -1028,7 +1027,7 @@ index f0e2e95..b3c9ee9 100644
  }
  
  .settings-theme-swatch {
-@@ -2585,12 +2586,181 @@ select.mcp-add-input {
+@@ -2594,12 +2595,181 @@ select.mcp-add-input {
    overflow-wrap: anywhere;
  }
  
@@ -1210,7 +1209,7 @@ index f0e2e95..b3c9ee9 100644
      .config-panel-root.is-modal {
        padding-top: max(59px, env(safe-area-inset-top));
        padding-right: max(8px, env(safe-area-inset-right));
-@@ -2608,6 +2778,7 @@ select.mcp-add-input {
+@@ -2617,6 +2787,7 @@ select.mcp-add-input {
    @media (display-mode: standalone) and (orientation: landscape) {
      .settings-dialog-backdrop,
      .project-trust-backdrop,
@@ -1219,10 +1218,10 @@ index f0e2e95..b3c9ee9 100644
        padding-top: max(8px, env(safe-area-inset-top));
        padding-right: max(59px, env(safe-area-inset-right));
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 0b8f66a..1220ade 100644
+index 785aab2..eaf392d 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
-@@ -317,6 +317,102 @@ a.session-tree-main {
+@@ -321,6 +321,102 @@ a.session-tree-main {
    color: var(--text-muted);
  }
  
@@ -1325,7 +1324,7 @@ index 0b8f66a..1220ade 100644
  /* A Fork's copy: the ellipsis cuts its title before the suffix that tells it
     from its source ("… · 3f9a"), never the suffix. */
  .session-tree-title.has-fork-suffix {
-@@ -940,6 +1036,7 @@ a.session-tree-main {
+@@ -949,6 +1045,7 @@ a.session-tree-main {
  /* The chat bar's cells: a 2px line on top that takes the accent when the
     cell is the one chosen (a tab, the open search). */
  .sidebar-tab,
@@ -1333,7 +1332,7 @@ index 0b8f66a..1220ade 100644
  .sidebar-new-button,
  .sidebar-search-toggle {
    display: flex;
-@@ -960,10 +1057,52 @@ a.session-tree-main {
+@@ -969,10 +1066,52 @@ a.session-tree-main {
  }
  
  .sidebar-tab,
@@ -1386,7 +1385,7 @@ index 0b8f66a..1220ade 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1099,6 +1238,85 @@ a.session-tree-main {
+@@ -1108,6 +1247,85 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
@@ -1500,7 +1499,7 @@ index 0000000..0c40c48
 +  --bg-subtle: rgba(255,255,255,0.06);
 +}
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index bcc3807..13d2c07 100644
+index 3ef2258..9522679 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
 @@ -15,6 +15,8 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
@@ -1510,8 +1509,8 @@ index bcc3807..13d2c07 100644
 +import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
 +import { SubagentPushModal } from "./SubagentPushModal";
  import { AgentSessionPanel } from "./AgentSessionPanel";
+ import { DebugPanel, DebugPanelBoundary } from "./DebugPanel";
  import { SubagentViewer } from "./SubagentViewer";
- import { TerminalPanel } from "./TerminalPanel";
 @@ -172,8 +174,23 @@ export function AppShell() {
      () => getSessionFamily(sessionsWithSelection, selectedSession?.id),
      [selectedSession?.id, sessionsWithSelection],
@@ -1536,7 +1535,7 @@ index bcc3807..13d2c07 100644
    const handleRunningSessionIdsChange = useCallback((ids: Set<string>) => {
      setRunningSessionIds((previous) => {
        if (previous.size === ids.size && [...ids].every((id) => previous.has(id))) return previous;
-@@ -312,7 +329,24 @@ export function AppShell() {
+@@ -323,7 +340,24 @@ export function AppShell() {
    const [branchActiveLeafId, setBranchActiveLeafId] = useState<string | null>(null);
    const [branchSwitchLocked, setBranchSwitchLocked] = useState(false);
    const branchLeafChangeFnRef = useRef<((leafId: string | null) => void) | null>(null);
@@ -1562,7 +1561,7 @@ index bcc3807..13d2c07 100644
  
    const handleBranchDataChange = useCallback((tree: SessionTreeNode[], activeLeafId: string | null, onLeafChange: (leafId: string | null) => void, locked: boolean) => {
      setBranchTree(tree);
-@@ -404,6 +438,7 @@ export function AppShell() {
+@@ -426,6 +460,7 @@ export function AppShell() {
      keepMobileToolbarOpen = false,
    ) => {
      if (isMobile) setSidebarOpen(false);
@@ -1570,7 +1569,7 @@ index bcc3807..13d2c07 100644
      setActiveTopPanel((cur) => cur === panel ? null : panel);
      if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
    }, [isMobile, isNarrowMobile]);
-@@ -1543,8 +1578,27 @@ export function AppShell() {
+@@ -1621,8 +1656,27 @@ export function AppShell() {
  
    const renderChatToolbarActions = (mobile: boolean) => {
      if (!mobile && !showChat) return null;
@@ -1598,7 +1597,7 @@ index bcc3807..13d2c07 100644
          <button
            type="button"
            onClick={() => {
-@@ -1606,84 +1660,7 @@ export function AppShell() {
+@@ -1684,84 +1738,7 @@ export function AppShell() {
            </svg>
            {!mobile && <span>{translate("history.label")}</span>}
          </button>
@@ -1681,10 +1680,10 @@ index bcc3807..13d2c07 100644
 -          );
 -        })()}
 +        {/* Generate title is hidden in OptChat: titles are deterministic (OptChat profile or subagent task) */}
-         {hasSubagentSessions && (
+         {hasSubagentSessions && agentsBadge && (
            <button
              type="button"
-@@ -1762,78 +1739,137 @@ export function AppShell() {
+@@ -1830,78 +1807,137 @@ export function AppShell() {
              hasSession
            />
          ))}
@@ -1894,7 +1893,7 @@ index bcc3807..13d2c07 100644
        </div>
      );
    };
-@@ -2318,14 +2354,14 @@ export function AppShell() {
+@@ -2437,14 +2473,14 @@ export function AppShell() {
                    onToggleSubagentTab={handleToggleSubagentTab}
                  />
                )}
@@ -1911,7 +1910,7 @@ index bcc3807..13d2c07 100644
                  <ToolDefinitionsPanel
                    loading={systemInfoLoading}
                    tools={systemTools}
-@@ -2361,19 +2397,21 @@ export function AppShell() {
+@@ -2480,19 +2516,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -1940,7 +1939,7 @@ index bcc3807..13d2c07 100644
                           : []),
                      ];
                      const section = (
-@@ -2791,6 +2829,17 @@ export function AppShell() {
+@@ -2921,6 +2959,17 @@ export function AppShell() {
          onStatus={setProjectTrust}
        />
      )}
@@ -1959,7 +1958,7 @@ index bcc3807..13d2c07 100644
    );
  }
 diff --git a/components/ChatInput.tsx b/components/ChatInput.tsx
-index 9a0a1b7..a39c4e7 100644
+index 14215dd..a08ca68 100644
 --- a/components/ChatInput.tsx
 +++ b/components/ChatInput.tsx
 @@ -47,6 +47,8 @@ export interface AttachedImage {
@@ -1971,7 +1970,7 @@ index 9a0a1b7..a39c4e7 100644
    onSteer?: (message: string, images?: AttachedImage[]) => void;
    onFollowUp?: (message: string, images?: AttachedImage[]) => void;
    onPromptWithStreamingBehavior?: (message: string, behavior: "steer" | "followUp", images?: AttachedImage[]) => void;
-@@ -100,6 +102,8 @@ interface Props {
+@@ -102,6 +104,8 @@ interface Props {
    cwd?: string | null;
    /** Files picked with the attach button, handled like files dropped onto the chat. Without it the button takes images only. */
    onAttachFiles?: (files: File[]) => void;
@@ -1980,16 +1979,16 @@ index 9a0a1b7..a39c4e7 100644
  }
  
  export interface ChatInputHandle {
-@@ -649,7 +653,7 @@ export function ModelScopeWarningBanner({ warnings }: { warnings?: string[] }) {
+@@ -677,7 +681,7 @@ export function ModelScopeWarningBanner({ warnings }: { warnings?: string[] }) {
  // Memoized: its props hold still while a reply streams or a tool runs, and the
  // chat around it re-renders through both.
  export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatInput({
--  onSend, onAbort, onSteer, onFollowUp, isStreaming, model, isAutoModelSelection, modelNames, modelList, modelError, modelScopeWarnings, onModelChange, modelSwitching,
-+  onSend, onAbort, canResume = false, onResume, onSteer, onFollowUp, isStreaming, model, isAutoModelSelection, modelNames, modelList, modelError, modelScopeWarnings, onModelChange, modelSwitching,
+-  onSend, onAbort, onSteer, onFollowUp, isStreaming, model, isAutoModelSelection, modelNames, modelList, modelError, missingCwd, modelScopeWarnings, onModelChange, modelSwitching,
++  onSend, onAbort, canResume = false, onResume, onSteer, onFollowUp, isStreaming, model, isAutoModelSelection, modelNames, modelList, modelError, missingCwd, modelScopeWarnings, onModelChange, modelSwitching,
    defaultModel, onSetDefaultModel,
    onCompact, onAbortCompaction, isCompacting, compactError, onDismissCompactError, compactResult, toolPreset, onToolPresetChange,
    thinkingLevel, isAutoThinkingSelection = false, onThinkingLevelChange, availableThinkingLevels, thinkingLevelMap,
-@@ -663,6 +667,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -691,6 +695,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
    cwd,
    onAttachFiles,
    compact = false,
@@ -1998,7 +1997,7 @@ index 9a0a1b7..a39c4e7 100644
  }: Props, ref) {
    const { t } = useI18n();
    const { fontSize } = useChatAppearance();
-@@ -727,6 +733,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -755,6 +761,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
  
    useImperativeHandle(ref, () => ({
      insertIfEmpty(text: string) {
@@ -2006,7 +2005,7 @@ index 9a0a1b7..a39c4e7 100644
        const ta = textareaRef.current;
        const current = ta ? ta.value : value;
        if (current.trim()) return;
-@@ -741,6 +748,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -768,6 +775,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
        });
      },
      replaceMessage(message: UserMessage) {
@@ -2014,7 +2013,7 @@ index 9a0a1b7..a39c4e7 100644
        const ta = textareaRef.current;
        const current = ta ? ta.value : value;
        if (!canRestoreUserMessage(current, attachedImagesRef.current.length, pendingImageCountRef.current)) return;
-@@ -764,6 +772,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -790,6 +798,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
        });
      },
      prependText(text: string) {
@@ -2022,15 +2021,15 @@ index 9a0a1b7..a39c4e7 100644
        if (!text.trim()) return;
        const ta = textareaRef.current;
        const current = ta ? ta.value : value;
-@@ -878,6 +887,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
-       });
+@@ -909,6 +918,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+       ta.setSelectionRange(ta.value.length, ta.value.length);
      },
      insertText(text: string) {
 +      if (disabled) return;
        const ta = textareaRef.current;
        if (!ta) {
          setValue((v) => v + (v ? " " : "") + text);
-@@ -891,6 +901,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -922,6 +932,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
        setAtQuery(null);
      },
      addImages(files: File[]) {
@@ -2038,7 +2037,7 @@ index 9a0a1b7..a39c4e7 100644
        processImageFiles(files);
      },
    }));
-@@ -1063,6 +1074,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -1095,6 +1106,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
    }, [attachedImages.length, clearInput, onBuiltinCommand]);
  
    const handleSend = useCallback(async () => {
@@ -2046,7 +2045,7 @@ index 9a0a1b7..a39c4e7 100644
      const msg = value.trim();
      if (!msg && !attachedImages.length) return;
      onAudioUnlock?.();
-@@ -1365,6 +1377,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -1385,6 +1397,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
  
    const handleKeyDown = useCallback(
      (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2057,7 +2056,7 @@ index 9a0a1b7..a39c4e7 100644
        const nativeEvent = e.nativeEvent;
        const enterKey = e.key === "Enter" && !e.shiftKey;
        const sendShortcut = isMobile || enterSendMode === "ctrlEnter"
-@@ -1513,6 +1529,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -1532,6 +1548,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
    }, []);
  
    const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -2068,7 +2067,7 @@ index 9a0a1b7..a39c4e7 100644
      const items = Array.from(e.clipboardData?.items ?? []);
      const imageItems = items.filter((item) => item.type.startsWith("image/"));
      if (!compact && imageItems.length) {
-@@ -1705,7 +1725,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -1724,7 +1744,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
  
    return (
      <fieldset
@@ -2077,7 +2076,7 @@ index 9a0a1b7..a39c4e7 100644
        aria-busy={builtinCommandPending}
        className={compact ? undefined : "chat-input-shell"}
        style={{
-@@ -1716,7 +1736,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -1736,7 +1756,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
          background: "transparent",
          padding: compact ? 0 : "0 16px 8px",
          paddingRight: compact ? 0 : isMobile ? 16 : 52, // desktop: 16px base + 36px for ChatMinimap alignment
@@ -2086,7 +2085,7 @@ index 9a0a1b7..a39c4e7 100644
          transition: "opacity 0.15s",
        }}
      >
-@@ -1826,6 +1846,39 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -1857,6 +1877,39 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
               {t("chat.retrying", { attempt: retryInfo.attempt, max: retryInfo.maxAttempts })}{retryInfo.errorMessage && <span style={{ opacity: 0.7, marginLeft: 4 }}>— {retryInfo.errorMessage}</span>}
            </div>
          )}
@@ -2126,7 +2125,7 @@ index 9a0a1b7..a39c4e7 100644
          {compactResultText && (
            <div style={{
              marginBottom: 8, padding: "5px 10px",
-@@ -2258,6 +2311,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2289,6 +2342,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
            <textarea
              ref={textareaRef}
              className="chat-input-textarea"
@@ -2135,24 +2134,28 @@ index 9a0a1b7..a39c4e7 100644
              aria-label={compact ? t("chat.quoteQuestion") : undefined}
              value={value}
              onChange={(e) => {
-@@ -2283,10 +2338,12 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2314,12 +2369,14 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
              onInput={handleInput}
              onPaste={handlePaste}
              placeholder={
--              isStreaming && (onSteer || onFollowUp)
+-              isCompacting
+-                ? t("chat.compactingPlaceholder")
+-                : isStreaming && (onSteer || onFollowUp)
 -                ? t("chat.steerPlaceholder")
 -                : isStreaming ? t("chat.agentPlaceholder")
 -                : t("chat.messagePlaceholder")
 +              disabled
 +                ? (disabledPlaceholder ?? t("subagent.completed"))
-+                : isStreaming && (onSteer || onFollowUp)
++                : isCompacting
++                  ? t("chat.compactingPlaceholder")
++                  : isStreaming && (onSteer || onFollowUp)
 +                  ? t("chat.steerPlaceholder")
 +                  : isStreaming ? t("chat.agentPlaceholder")
 +                  : t("chat.messagePlaceholder")
              }
              rows={1}
              style={{
-@@ -2297,7 +2354,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2330,7 +2387,8 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                border: "none",
                outline: "none",
                resize: "none",
@@ -2162,7 +2165,7 @@ index 9a0a1b7..a39c4e7 100644
                fontSize: "var(--chat-content-font-size, 14px)",
                lineHeight: 1.6,
                fontFamily: "inherit",
-@@ -2359,35 +2417,63 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2392,35 +2450,63 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                )}
              </div>
            ) : (
@@ -2255,7 +2258,7 @@ index 9a0a1b7..a39c4e7 100644
            )}
            </div>
          </div>
-@@ -2411,16 +2497,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2444,16 +2530,20 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
            {/* LEFT: attach + model selector (idle) or steer/followup toggle (streaming) */}
            <div style={{ flex: isMobile ? "1 1 auto" : "0 0 auto", minWidth: 0, display: "flex", alignItems: "center", gap: 2 }}>
              <button
@@ -2280,16 +2283,16 @@ index 9a0a1b7..a39c4e7 100644
                  transition: "background 0.12s, color 0.12s",
                }}
                onMouseEnter={(e) => {
-@@ -2444,7 +2534,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
-                 options={modelOptions}
+@@ -2478,7 +2568,7 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                  value={model}
                  onChange={onModelChange}
+                 onReselect={onModelChange}
 -                disabled={isStreaming}
 +                disabled={disabled || isStreaming}
                  busy={modelSwitching}
                  isAutoSelection={isAutoModelSelection}
                  defaultValue={defaultModel}
-@@ -2532,10 +2622,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2566,10 +2656,15 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
              {onThinkingLevelChange && (
                <div ref={thinkingDropdownRef} style={{ position: "relative" }}>
                  <button
@@ -2309,7 +2312,7 @@ index 9a0a1b7..a39c4e7 100644
                    aria-label={t("chat.changeReasoningLabel")}
                    style={{
                      display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
-@@ -2546,15 +2641,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2580,15 +2675,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                      border: "none",
                      borderRadius: 9,
                      color: "var(--text-muted)",
@@ -2330,9 +2333,9 @@ index 9a0a1b7..a39c4e7 100644
                      e.currentTarget.style.background = thinkingDropdownOpen ? "var(--bg-hover)" : "none";
                      e.currentTarget.style.color = "var(--text-muted)";
                    }}
-@@ -2626,9 +2724,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
-             {!isStreaming && onToolPresetChange && (
-               <div ref={toolDropdownRef} style={{ position: "relative" }}>
+@@ -2665,9 +2763,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+                 position: isMobile ? "static" : "relative",
+               }}>
                  <button
 -                  onClick={(e) => { if (!isStreaming && !isStrayClick(e)) setToolDropdownOpen((v) => !v); }}
 -                  disabled={isStreaming}
@@ -2343,7 +2346,7 @@ index 9a0a1b7..a39c4e7 100644
                    aria-label={t("chat.changeToolPreset")}
                    style={{
                      display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
-@@ -2639,9 +2737,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2678,9 +2776,9 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                      border: "none",
                      borderRadius: 9,
                      color: "var(--text-muted)",
@@ -2355,7 +2358,7 @@ index 9a0a1b7..a39c4e7 100644
                      transition: "background 0.12s, color 0.12s",
                    }}
                    onMouseEnter={(e) => {
-@@ -2777,9 +2875,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2816,9 +2914,10 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
  
              {onSoundToggle !== undefined && (
                <button
@@ -2369,7 +2372,7 @@ index 9a0a1b7..a39c4e7 100644
                  style={{
                    display: "flex", alignItems: "center", justifyContent: "center", gap: 5,
                    width: isMobile ? 32 : 32,
-@@ -2789,16 +2888,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
+@@ -2828,16 +2927,18 @@ export const ChatInput = memo(forwardRef<ChatInputHandle, Props>(function ChatIn
                    border: "none",
                    borderRadius: 9,
                    color: soundEnabled ? "var(--text-muted)" : "var(--text-dim)",
@@ -2391,7 +2394,7 @@ index 9a0a1b7..a39c4e7 100644
                    e.currentTarget.style.color = soundEnabled ? "var(--text-muted)" : "var(--text-dim)";
                    e.currentTarget.style.opacity = soundEnabled ? "1" : "0.55";
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index ef7a23f..ded1958 100644
+index 38f2e10..a9009c4 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
@@ -2408,9 +2411,9 @@ index ef7a23f..ded1958 100644
  import { useScrollbarVisibility } from "@/hooks/useScrollbarVisibility";
 +import { useResumePolicy } from "@/hooks/useResumePolicy";
  import type { SessionStatsInfo } from "@/lib/pi-types";
+ import type { DebugClientSession } from "@/lib/debug-types";
  import type { AppUpdateResponse } from "@/lib/api-types";
- import type { ToolEntry } from "@/lib/tool-presets";
-@@ -293,7 +295,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -296,7 +298,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      showScrollToBottom,
      sessionIdRef, scrollContainerRef,
      lastUserMsgRef, promptAnchorActive,
@@ -2419,7 +2422,7 @@ index ef7a23f..ded1958 100644
      handleCompact, handleSteer, handleFollowUp, handlePromptWithStreamingBehavior, handleAbortCompaction,
      dismissCompactError,
      handleRecallQueue,
-@@ -729,11 +731,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -735,11 +737,11 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        sessionStats.toolCalls,
        sessionStats.toolResults,
        sessionStats.totalMessages,
@@ -2436,7 +2439,7 @@ index ef7a23f..ded1958 100644
        sessionStats.cost ?? 0,
        sessionStats.totalActiveMs ?? 0,
      ].join("|")
-@@ -788,18 +790,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -794,18 +796,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      }
    }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
  
@@ -2463,7 +2466,7 @@ index ef7a23f..ded1958 100644
  
    const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
  
-@@ -947,11 +955,67 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -953,11 +961,67 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
      : null;
  
@@ -2531,7 +2534,7 @@ index ef7a23f..ded1958 100644
        onSteer={agentRunning ? handleSteer : undefined}
        onFollowUp={agentRunning ? handleFollowUp : undefined}
        onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined}
-@@ -966,12 +1030,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -973,12 +1037,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        modelSwitching={modelSwitching}
        defaultModel={defaultModel}
        onSetDefaultModel={handleSetDefaultModel}
@@ -2550,7 +2553,7 @@ index ef7a23f..ded1958 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1091,6 +1155,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1098,6 +1162,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
          >
            <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
              <div ref={messageContentRef} onPointerUp={captureQuotedSelection} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
@@ -2588,7 +2591,7 @@ index ef7a23f..ded1958 100644
              {(() => {
                let lastUserIdx = -1;
                for (let i = messages.length - 1; i >= 0; i--) {
-@@ -1153,19 +1248,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1160,19 +1255,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
@@ -2617,10 +2620,10 @@ index ef7a23f..ded1958 100644
                  );
                  const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
 diff --git a/components/MessageView.tsx b/components/MessageView.tsx
-index 37ce576..736afc8 100644
+index 487b357..f386da3 100644
 --- a/components/MessageView.tsx
 +++ b/components/MessageView.tsx
-@@ -374,7 +374,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
+@@ -377,7 +377,7 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
      : "";
  
    const time = formatTime(message.timestamp);
@@ -2629,7 +2632,7 @@ index 37ce576..736afc8 100644
    const copyTarget = commandText ?? content;
    const editTarget = commandText ? replaceUserMessageText(message, commandText) : message;
  
-@@ -404,8 +404,8 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
+@@ -407,8 +407,8 @@ function UserMessageView({ message, cwd, onOpenFile, entryId, onFork, forking, o
        })}
      </div>
    );
@@ -2641,10 +2644,10 @@ index 37ce576..736afc8 100644
    const copyContent = () => {
      copyText(copyTarget).then(() => {
 diff --git a/components/SessionSidebar.test.mjs b/components/SessionSidebar.test.mjs
-index 20f5a90..fa111ce 100644
+index db58db2..72e843f 100644
 --- a/components/SessionSidebar.test.mjs
 +++ b/components/SessionSidebar.test.mjs
-@@ -125,7 +125,7 @@ test("on a desktop the files sit below the sessions by default, both in view", (
+@@ -127,7 +127,7 @@ test("on a desktop the files sit below the sessions by default, both in view", (
    assert.match(html, /^<div class="session-sidebar is-files-below" style="--sidebar-files-height:320px">/);
    // No tabs: the brand (its name says the versions a click shows), then New
    // and the sessions' search. No view options.
@@ -2654,7 +2657,7 @@ index 20f5a90..fa111ce 100644
    assert.match(html, /<span class="sidebar-new-label">New<\/span><\/button><button type="button" title="Search conversations" aria-label="Search conversations" aria-expanded="false" aria-controls="session-search-input" class="sidebar-search-toggle">/);
    // Two regions, both shown: the sessions, the separator, the files.
 diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
-index 2fec0df..4ff50a0 100644
+index fbf4fed..ffc585e 100644
 --- a/components/SessionSidebar.tsx
 +++ b/components/SessionSidebar.tsx
 @@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -2665,7 +2668,7 @@ index 2fec0df..4ff50a0 100644
  import {
    adjacentProjectMove,
    archivedFamilyIds,
-@@ -113,6 +114,7 @@ import {
+@@ -117,6 +118,7 @@ import {
    TerminalIcon,
    TrashIcon,
    UploadIcon,
@@ -2673,7 +2676,7 @@ index 2fec0df..4ff50a0 100644
  } from "./SidebarIcons";
  
  interface FileManagerAvailability {
-@@ -292,7 +294,8 @@ type SidebarMenuState =
+@@ -296,7 +298,8 @@ type SidebarMenuState =
    | { kind: "row"; row: SessionRow; anchor: SidebarMenuAnchor; opener: HTMLElement | null }
    | { kind: "group"; project: SidebarProject; olderCount: number; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
    | { kind: "archive-group"; project: SidebarProject; anchor: SidebarMenuAnchor; opener: HTMLElement; askDelete?: boolean }
@@ -2683,7 +2686,7 @@ index 2fec0df..4ff50a0 100644
  
  /** The archive bar's deletes: every archived session, or those archived over 30 days ago. */
  type ArchiveDeleteScope = "all" | "old";
-@@ -777,6 +780,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -791,6 +794,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
          return next.size === prev.size ? prev : next;
        });
        setError(null);
@@ -2691,7 +2694,7 @@ index 2fec0df..4ff50a0 100644
      } catch (e) {
        if (loadId === sessionLoadIdRef.current) setError(String(e));
      } finally {
-@@ -1139,8 +1143,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1167,8 +1171,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        // If restoring a session, set cwd to match that session
        if (initialSessionId && !restoredRef.current) {
          restoredRef.current = true;
@@ -2706,7 +2709,7 @@ index 2fec0df..4ff50a0 100644
            setSelectedCwd(target.cwd);
            onSelectSession(target, true);
            return;
-@@ -1294,6 +1303,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1327,6 +1336,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      setSelectedCwd(cwd);
    }, []);
  
@@ -2763,7 +2766,7 @@ index 2fec0df..4ff50a0 100644
    // Clicking a session moves the effective cwd to that session's worktree.
    // Done on the click path (not via the selectedCwd prop sync) so it also
    // works when the prop value won't change — e.g. re-clicking the already
-@@ -1301,6 +1360,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1334,6 +1393,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number, options?: SelectSessionOptions) => {
      setAllSessions((current) => current.some((session) => session.id === s.id) ? current : [s, ...current]);
      if (s.cwd) setSelectedCwd(s.cwd);
@@ -2780,7 +2783,7 @@ index 2fec0df..4ff50a0 100644
      onSelectSession(s, false, entryId, blockIndex, options);
    }, [onSelectSession]);
  
-@@ -1732,7 +1801,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1765,7 +1834,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    }, []);
  
    const archiveFamilies = useCallback((families: readonly SessionFamily[]) => {
@@ -2789,7 +2792,7 @@ index 2fec0df..4ff50a0 100644
      if (archivable.length === 0) return;
      const snapshot = snapshotUiState(archivable.map((family) => family.root.id));
      // Archived means dealt with: its unread markers go, and Undo brings them back.
-@@ -1780,6 +1849,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1813,6 +1882,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // The row's archive button. A running family would come straight back, so
    // it is not archived (the row offers no button for it either).
    const archiveFamily = useCallback((family: SessionFamily) => {
@@ -2797,7 +2800,7 @@ index 2fec0df..4ff50a0 100644
      if (familyIds(family).some((id) => runningSessionIds.has(id))) return;
      archiveFamilies([family]);
    }, [archiveFamilies, runningSessionIds]);
-@@ -1861,7 +1931,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1894,7 +1964,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    const performDelete = useCallback(async (family: SessionFamily) => {
      const session = family.root;
@@ -2806,7 +2809,7 @@ index 2fec0df..4ff50a0 100644
      setConfirmDeleteRootId((current) => (current === session.id ? null : current));
      try {
        // The server deletes the family's subagent sessions with it.
-@@ -1875,6 +1945,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1908,6 +1978,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
    const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
@@ -2814,7 +2817,7 @@ index 2fec0df..4ff50a0 100644
      if (shiftKey) {
        void performDelete(family);
      } else {
-@@ -1996,9 +2067,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2029,9 +2100,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        case "fork": void forkFamily(row); break;
        case "mark-read": markFamilyRead(family, true); break;
        case "mark-unread": markFamilyRead(family, false); break;
@@ -2834,7 +2837,7 @@ index 2fec0df..4ff50a0 100644
      }
    };
  
-@@ -2303,21 +2382,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2336,21 +2415,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
    }, [filesShown, filesFocusRequest]);
  
@@ -2876,7 +2879,7 @@ index 2fec0df..4ff50a0 100644
  
    const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
      const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
-@@ -2597,6 +2681,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2630,6 +2714,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      menuItems = archiveMenuItems();
      if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
      menuWidth = 280;
@@ -3035,7 +3038,7 @@ index 2fec0df..4ff50a0 100644
    }
  
    // The tree row (and the button in it) that the open menu belongs to.
-@@ -2671,8 +2907,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2704,8 +2940,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // chosen tab's label is bolder, the files tab carries the count). The
    // brand's text reports its own changes (fitHeader).
    const fitHeader = useHeaderFit(headerRef, (stacked
@@ -3046,7 +3049,7 @@ index 2fec0df..4ff50a0 100644
    ).join("\n"));
    const archivedCount = model.archivedCount;
  
-@@ -2809,44 +3045,74 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2842,44 +3078,74 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
            stands there (the panel's anchor, the versions on a click), and
            the search is the sessions'. */}
        <div ref={headerRef} className="sidebar-header">
@@ -3151,7 +3154,7 @@ index 2fec0df..4ff50a0 100644
            type="button"
            className="sidebar-new-button"
 diff --git a/components/SessionTree.tsx b/components/SessionTree.tsx
-index f96a924..85ae431 100644
+index 1780139..96f97ac 100644
 --- a/components/SessionTree.tsx
 +++ b/components/SessionTree.tsx
 @@ -29,6 +29,7 @@ import {
@@ -3180,7 +3183,7 @@ index f96a924..85ae431 100644
      context === "archive" ? "is-archived" : "",
      menuOpen ? "is-menu-open" : "",
      confirming ? "is-confirming" : "",
-@@ -609,12 +616,32 @@ const SessionRowView = memo(function SessionRowView({
+@@ -608,12 +615,32 @@ const SessionRowView = memo(function SessionRowView({
    }
  
    // Archive (or restore) one click away: desktop only, never for a running
@@ -3568,30 +3571,32 @@ index 7634206..d36efc7 100644
  
  export function isMessageGroupAnchor(message: { role?: AgentMessage["role"]; customType?: string; display?: boolean }): boolean {
 diff --git a/hooks/useAgentSession.ts b/hooks/useAgentSession.ts
-index 6764739..558af7f 100644
+index 5bc6c9f..b49f5df 100644
 --- a/hooks/useAgentSession.ts
 +++ b/hooks/useAgentSession.ts
-@@ -1801,11 +1801,16 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
+@@ -2140,12 +2140,17 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
            });
          }
          promptRequestStarted = true;
--        await sendAgentCommand(sid, {
-+        const promptResult = await sendAgentCommand<{ sessionId?: string }>(sid, {
+-        const queuedAck = await sendAgentCommand<{ queued?: boolean }>(sid, {
++        const promptResult = await sendAgentCommand<{ sessionId?: string; queued?: boolean }>(sid, {
            type: "prompt",
            message,
 +          cwd: newSessionCwd,
            ...(piImages?.length ? { images: piImages } : {}),
          });
+-        if (queuedAck?.queued) dropOptimisticUserMessage();
 +        const realSid = promptResult?.sessionId ?? sid;
 +        if (realSid !== sid) {
 +          sessionIdRef.current = realSid;
 +        }
++        if (promptResult?.queued) dropOptimisticUserMessage();
          promoteNewSession(1, message);
        } else if (session) {
          sentSessionId = session.id;
-@@ -1903,6 +1908,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
+@@ -2269,6 +2274,19 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
      }
-   }, []);
+   }, [restoreRecalledPrompts]);
  
 +  const handleResume = useCallback(async () => {
 +    const sid = sessionIdRef.current;
@@ -3609,7 +3614,7 @@ index 6764739..558af7f 100644
    const handleFork = useCallback(async (entryId: string) => {
      if (bashRunningRef.current) return;
      const sid = sessionIdRef.current;
-@@ -2163,6 +2181,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
+@@ -2547,6 +2565,13 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
  
      try {
        switch (commandName) {
@@ -3622,8 +3627,8 @@ index 6764739..558af7f 100644
 +
          case "compact": {
            if (!sid || isCompacting) return complete({ handled: true, error: "No active session to compact" });
-           setIsCompacting(true);
-@@ -2785,7 +2810,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
+           // Detached on purpose. This must resolve now: runBuiltinCommand holds
+@@ -3279,7 +3304,7 @@ export function useAgentSession(opts: UseAgentSessionOptions) {
      sessionIdRef, scrollContainerRef,
      lastUserMsgRef, pendingScrollToUserRef, initialScrollDoneRef,
      // Actions
@@ -3695,7 +3700,7 @@ index 0000000..e47455a
 +  return { resumePolicy, setResumePolicy, loading };
 +}
 diff --git a/lib/i18n/messages/en.ts b/lib/i18n/messages/en.ts
-index af91df9..d00d3fa 100644
+index 9a647f9..ad033b7 100644
 --- a/lib/i18n/messages/en.ts
 +++ b/lib/i18n/messages/en.ts
 @@ -51,6 +51,7 @@ export const enLocale: LocalePlugin = {
@@ -3720,8 +3725,8 @@ index af91df9..d00d3fa 100644
      "settings.quoteSelection": "Show actions for selected text",
      "settings.sidebar": "Sidebar",
      "settings.filesPlacement": "File browser",
-@@ -185,6 +193,21 @@ export const enLocale: LocalePlugin = {
-     "agentSwitcher.title": "Agents",
+@@ -186,6 +194,21 @@ export const enLocale: LocalePlugin = {
+     "agentSwitcher.titleRunning": "Agents: {count} running",
      "agentSwitcher.main": "Main agent",
      "agentSwitcher.subagent": "Sub-agent",
 +    "subagent.completed": "Subagent execution completed",
@@ -3742,7 +3747,7 @@ index af91df9..d00d3fa 100644
      "agentSwitcher.current": "Current",
      "agentSwitcher.count": "{count} sub-agents",
      "agentSwitcher.runningCount": "{count} running",
-@@ -568,6 +591,9 @@ export const enLocale: LocalePlugin = {
+@@ -781,6 +804,9 @@ export const enLocale: LocalePlugin = {
      "chat.modelScopeWarning": "Model scope warning",
      "chat.modelScopeWarnings": "Model scope warnings",
      "chat.send": "Send",
@@ -3753,7 +3758,7 @@ index af91df9..d00d3fa 100644
      "chat.askInCurrent": "Ask here",
      "chat.askInNewChat": "Ask in new chat",
 diff --git a/lib/i18n/messages/zh-CN.ts b/lib/i18n/messages/zh-CN.ts
-index 28d0592..527c6c7 100644
+index 6785463..7aae62f 100644
 --- a/lib/i18n/messages/zh-CN.ts
 +++ b/lib/i18n/messages/zh-CN.ts
 @@ -51,6 +51,7 @@ export const zhCNLocale: LocalePlugin = {
@@ -3778,8 +3783,8 @@ index 28d0592..527c6c7 100644
      "settings.quoteSelection": "选中文字时显示提问浮窗",
      "settings.sidebar": "侧边栏",
      "settings.filesPlacement": "文件浏览器",
-@@ -185,6 +193,21 @@ export const zhCNLocale: LocalePlugin = {
-     "agentSwitcher.title": "Agents",
+@@ -186,6 +194,21 @@ export const zhCNLocale: LocalePlugin = {
+     "agentSwitcher.titleRunning": "Agents：{count} 个运行中",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
 +    "subagent.completed": "子 Agent 运行已完成",
@@ -3800,7 +3805,7 @@ index 28d0592..527c6c7 100644
      "agentSwitcher.current": "当前",
      "agentSwitcher.count": "{count} 个子 Agent",
      "agentSwitcher.runningCount": "{count} 个运行中",
-@@ -568,6 +591,9 @@ export const zhCNLocale: LocalePlugin = {
+@@ -781,6 +804,9 @@ export const zhCNLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型范围警告",
      "chat.modelScopeWarnings": "模型范围警告",
      "chat.send": "发送",
@@ -3811,7 +3816,7 @@ index 28d0592..527c6c7 100644
      "chat.askInCurrent": "在当前对话询问",
      "chat.askInNewChat": "在新对话询问",
 diff --git a/lib/i18n/messages/zh-TW.ts b/lib/i18n/messages/zh-TW.ts
-index 2eb4400..4afa3ef 100644
+index 0ca67a6..fe4ab57 100644
 --- a/lib/i18n/messages/zh-TW.ts
 +++ b/lib/i18n/messages/zh-TW.ts
 @@ -51,6 +51,7 @@ export const zhTWLocale: LocalePlugin = {
@@ -3836,8 +3841,8 @@ index 2eb4400..4afa3ef 100644
      "settings.quoteSelection": "選取文字時顯示提問浮窗",
      "settings.sidebar": "側邊欄",
      "settings.filesPlacement": "檔案瀏覽器",
-@@ -185,6 +193,21 @@ export const zhTWLocale: LocalePlugin = {
-     "agentSwitcher.title": "Agents",
+@@ -186,6 +194,21 @@ export const zhTWLocale: LocalePlugin = {
+     "agentSwitcher.titleRunning": "Agents：{count} 個執行中",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
 +    "subagent.completed": "子 Agent 執行已完成",
@@ -3858,7 +3863,7 @@ index 2eb4400..4afa3ef 100644
      "agentSwitcher.current": "目前",
      "agentSwitcher.count": "{count} 個子 Agent",
      "agentSwitcher.runningCount": "{count} 個執行中",
-@@ -568,6 +591,9 @@ export const zhTWLocale: LocalePlugin = {
+@@ -781,6 +804,9 @@ export const zhTWLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型範圍警告",
      "chat.modelScopeWarnings": "模型範圍警告",
      "chat.send": "傳送",
@@ -8377,18 +8382,18 @@ index 0000000..528d9d2
 +}
 +
 diff --git a/lib/rpc-manager.ts b/lib/rpc-manager.ts
-index 5119d66..697000b 100644
+index e09a474..7449bee 100644
 --- a/lib/rpc-manager.ts
 +++ b/lib/rpc-manager.ts
-@@ -45,6 +45,7 @@ import {
+@@ -50,6 +50,7 @@ import {
  } from "./subagents";
- import { createSubagentController } from "./subagent-runtime";
+ import { createSubagentController, getLiveSubagentStatus, hasUnsettledSubagentRun } from "./subagent-runtime";
  import { isBuiltInSubagentsEnabled } from "./subagent-settings";
 +import { isOptchatEnabled } from "./optchat-bridge";
  import { resolveShellTools } from "./powershell-settings";
  import { CHAT_ONLY_RESOURCE_LOADER_OPTIONS, contextFilesSystemPrompt } from "./chat-only";
  import { createExactSystemPromptExtension } from "./exact-system-prompt";
-@@ -222,6 +223,7 @@ export interface RpcSessionStartOptions {
+@@ -259,6 +260,7 @@ export interface RpcSessionStartOptions {
    initialModel?: { provider: string; modelId: string };
    allowInitialModelFallback?: boolean;
    thinkingLevel?: ThinkingLevel;
@@ -8396,7 +8401,7 @@ index 5119d66..697000b 100644
  }
  
  const CODING_TOOL_NAMES = ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"];
-@@ -968,6 +970,125 @@ export class AgentSessionWrapper {
+@@ -1283,6 +1285,125 @@ export class AgentSessionWrapper {
          }
        }
  
@@ -8519,10 +8524,10 @@ index 5119d66..697000b 100644
 +        }
 +      }
 +
-       case "abort":
+       case "abort": {
          this.forceShutdownOnIdle = true;
          // Arm the forced cleanup now: the reset above ran before this flag,
-@@ -2133,7 +2254,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
+@@ -2532,7 +2653,7 @@ const SUBAGENT_CONTROLLER = createSubagentController({
      (await startRpcSession(sessionId, sessionFile, undefined)).session,
    resolveSessionPath,
    invalidateSessionList: invalidateSessionListCache,
@@ -8531,7 +8536,7 @@ index 5119d66..697000b 100644
  });
  
  export function getSubagentRun(sessionId: string) {
-@@ -2468,6 +2589,9 @@ export async function startRpcSession(
+@@ -3051,6 +3172,9 @@ export async function startRpcSession(
    } else {
      if (!cwd) throw new Error("cwd is required for a new session");
      sessionManager = SessionManager.create(cwd, undefined);
@@ -8541,7 +8546,7 @@ index 5119d66..697000b 100644
    }
    const sessionCwd = sessionManager.getCwd();
    const sessionEntries = sessionManager.getEntries() as unknown as SessionEntry[];
-@@ -2594,7 +2718,7 @@ export async function startRpcSession(
+@@ -3177,7 +3301,7 @@ export async function startRpcSession(
                createSubagentExtension(
                  SUBAGENT_CONTROLLER.extensionRuntime,
                  () => listSubagentProfiles(sessionCwd),
@@ -8571,7 +8576,7 @@ index e7736d7..470fb80 100644
      if (filePath) targets.set(id, filePath);
      else missing.push(id);
 diff --git a/lib/session-family.ts b/lib/session-family.ts
-index 9d39c43..1453a93 100644
+index f23ab06..8186233 100644
 --- a/lib/session-family.ts
 +++ b/lib/session-family.ts
 @@ -1,4 +1,5 @@
@@ -8609,7 +8614,7 @@ index 9d39c43..1453a93 100644
    )) ?? null;
  }
 diff --git a/lib/session-reader.ts b/lib/session-reader.ts
-index 6b8ee45..48499cb 100644
+index 5a444a8..81ffe52 100644
 --- a/lib/session-reader.ts
 +++ b/lib/session-reader.ts
 @@ -15,6 +15,11 @@ import { skillExpansionToCommand } from "./slash-display";
@@ -8660,10 +8665,10 @@ index 6b8ee45..48499cb 100644
    // authoritative so future layouts and malformed files use the full fallback.
    if (!SESSION_ID_PATTERN.test(sessionId)) return null;
 diff --git a/lib/session-stats.ts b/lib/session-stats.ts
-index ea96bc0..18be5e9 100644
+index 2a15728..7fd80c9 100644
 --- a/lib/session-stats.ts
 +++ b/lib/session-stats.ts
-@@ -87,22 +87,23 @@ export function mergeSessionStats(
+@@ -90,22 +90,23 @@ export function mergeSessionStats(
  
    const loaded = computeMessageStats(loadedMessages);
    const delta = (now: number, before: number) => Math.max(0, now - before);
@@ -8698,7 +8703,7 @@ index ea96bc0..18be5e9 100644
  }
  
 diff --git a/lib/session-tree.ts b/lib/session-tree.ts
-index 89560fb..de7d058 100644
+index d3a8db8..7ef22bb 100644
 --- a/lib/session-tree.ts
 +++ b/lib/session-tree.ts
 @@ -21,6 +21,7 @@ import { listSessionFamilies, type SessionFamily } from "./session-family";
@@ -8709,7 +8714,7 @@ index 89560fb..de7d058 100644
  
  export type SidebarLayout = "desktop" | "mobile";
  export type SidebarRowKind =
-@@ -149,6 +150,7 @@ function isMember(family: SessionFamily, sessionId: string | null): boolean {
+@@ -151,6 +152,7 @@ function isMember(family: SessionFamily, sessionId: string | null): boolean {
   * unparsable root.modified likewise keeps the family archived.
   */
  export function isFamilyArchived(family: SessionFamily, state: SessionUiState, runningIds: ReadonlySet<string>): boolean {
@@ -8717,7 +8722,7 @@ index 89560fb..de7d058 100644
    const archivedAt = finiteNumber(familyEntry(state, family.root.id)?.archivedAt);
    if (archivedAt === null) return false;
    if (anyMemberIn(family, runningIds)) return false;
-@@ -440,7 +442,13 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+@@ -456,7 +458,13 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
      const pinnedAt = (family: SessionFamily) => finiteNumber(familyEntry(uiState, family.root.id)?.pinnedAt) ?? 0;
      const sorted = pinnedFamilies
        .map((family, index) => ({ family, index }))
@@ -8730,9 +8735,9 @@ index 89560fb..de7d058 100644
 +        return compareDesc(pinnedAt(a.family), pinnedAt(b.family)) || a.index - b.index;
 +      })
        .map(({ family }) => family);
-     let running = 0;
-     let unread = 0;
-@@ -498,9 +506,19 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+     const { running, awaiting, unread } = activityCounts(sorted, input);
+     rows.push({ kind: "pinned-header", key: "pinned-header", count: sorted.length, collapsed: input.pinnedCollapsed, running, awaiting, unread });
+@@ -509,9 +517,19 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
      indexed.filter(({ project }) => project.pinned),
      (a, b) => compareDesc(projectPinnedAt(b.project), projectPinnedAt(a.project)) || a.index - b.index,
    );
@@ -8753,10 +8758,10 @@ index 89560fb..de7d058 100644
    );
    const orderedProjects = [...pinnedProjects, ...otherProjects];
    const unorderedKeys = (band: SidebarProject[]) => band.filter((project) => !rank.has(project.key)).map((project) => project.key);
-@@ -510,7 +528,14 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
-     .map((project) => project.key);
- 
-   for (const project of orderedProjects) {
+@@ -524,7 +542,14 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+     // A gap between two groups, open or folded (#1338): headers right on the
+     // rows above them read as one list.
+     if (index > 0) rows.push({ kind: "spacer", key: `group-spacer:${project.key}` });
 -    const groupFamilies = projectFamilies.get(project.key) ?? [];
 +    const rawGroupFamilies = projectFamilies.get(project.key) ?? [];
 +    const groupFamilies = [...rawGroupFamilies].sort((a, b) => {
@@ -8767,9 +8772,9 @@ index 89560fb..de7d058 100644
 +      return 0;
 +    });
      const expanded = isGroupExpanded(project, input.groupExpansion);
-     let running = 0;
-     let unread = 0;
-@@ -619,6 +644,7 @@ export function familiesToArchive(
+     const { running, awaiting, unread } = activityCounts(groupFamilies, input);
+     rows.push({ kind: "group", key: `group:${project.key}`, project, expanded, running, awaiting, unread });
+@@ -627,6 +652,7 @@ export function familiesToArchive(
    const ids: string[] = [];
    for (const family of listSessionFamilies(input.sessions)) {
      if (familyProjectKey(family) !== projectKey) continue;
@@ -8777,7 +8782,7 @@ index 89560fb..de7d058 100644
      if (isFamilyArchived(family, input.uiState, input.runningIds)) continue;
      if (isFamilyPinned(family, input.uiState, input.runningIds)) continue;
      const status = familyStatus(family, input);
-@@ -667,7 +693,7 @@ export function familiesToDelete(
+@@ -675,7 +701,7 @@ export function familiesToDelete(
    const ids: string[] = [];
    let running = 0;
    for (const family of listSessionFamilies(input.sessions)) {
@@ -8787,10 +8792,10 @@ index 89560fb..de7d058 100644
        running++;
        continue;
 diff --git a/lib/sidebar-actions.test.mjs b/lib/sidebar-actions.test.mjs
-index 8a086d9..3bc8cdc 100644
+index 2853895..5572e34 100644
 --- a/lib/sidebar-actions.test.mjs
 +++ b/lib/sidebar-actions.test.mjs
-@@ -22,26 +22,24 @@ function actions(entries) {
+@@ -23,26 +23,24 @@ function actions(entries) {
    return entries.map((entry) => entry.kind === "separator" ? "-" : `${entry.id}:${entry.shortcut}${entry.disabledReason ? ` (${entry.disabledReason})` : ""}`);
  }
  
@@ -8824,7 +8829,7 @@ index 8a086d9..3bc8cdc 100644
  
  test("every saved session opens in a new tab, enabled, just before Delete and never first; a transient one cannot", () => {
 diff --git a/lib/sidebar-actions.ts b/lib/sidebar-actions.ts
-index 533bc07..91aec94 100644
+index ec236f6..5224b6d 100644
 --- a/lib/sidebar-actions.ts
 +++ b/lib/sidebar-actions.ts
 @@ -47,8 +47,6 @@ export function sessionMenuEntries(
@@ -9056,170 +9061,8 @@ index 20aa3e2..40745f6 100644
    /** True when cwd is a linked git worktree (not the main checkout) */
    isWorktree?: boolean;
    /** True while the runtime session exists only in memory and its JSONL file
-diff --git a/package-lock.json b/package-lock.json
-index c0324b6..e656701 100644
---- a/package-lock.json
-+++ b/package-lock.json
-@@ -10,13 +10,13 @@
-       "hasInstallScript": true,
-       "license": "MIT",
-       "dependencies": {
--        "@earendil-works/pi-agent-core": "1.2.0",
--        "@earendil-works/pi-ai": "1.2.0",
--        "@earendil-works/pi-codemode": "1.2.0",
--        "@earendil-works/pi-coding-agent": "1.2.0",
--        "@earendil-works/pi-mcp": "1.2.0",
--        "@earendil-works/pi-telemetry": "1.2.0",
--        "@earendil-works/pi-tui": "1.2.0",
-+        "@earendil-works/pi-agent-core": "1.4.0",
-+        "@earendil-works/pi-ai": "1.4.0",
-+        "@earendil-works/pi-codemode": "1.4.0",
-+        "@earendil-works/pi-coding-agent": "1.4.0",
-+        "@earendil-works/pi-mcp": "1.4.0",
-+        "@earendil-works/pi-telemetry": "1.4.0",
-+        "@earendil-works/pi-tui": "1.4.0",
-         "@xterm/addon-fit": "0.11.0",
-         "@xterm/xterm": "6.0.0",
-         "js-yaml": "^5.2.3",
-@@ -754,12 +754,12 @@
-       "license": "Apache-2.0"
-     },
-     "node_modules/@earendil-works/pi-agent-core": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.2.0.tgz",
--      "integrity": "sha512-pUR0vYmGhHkBQGeCeWjwVIA+l1+MrDu6m6VGuysjh6KBzBpovTV/MlcVrEIOaM8jv/slpAyUmuCEQl1jOBqHJQ==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-agent-core/-/pi-agent-core-1.4.0.tgz",
-+      "integrity": "sha512-PoKY84SKUwnt7S5QBZaGUqfNO1kjP3KHpHUA9QpFTj4cOjaVWMYIcBPJ6FDRCdE8Zen9OSECQUd0uUfVgtSmgA==",
-       "license": "MIT",
-       "dependencies": {
--        "@earendil-works/pi-ai": "^1.2.0",
-+        "@earendil-works/pi-ai": "1.4.0",
-         "typebox": "1.3.27"
-       },
-       "engines": {
-@@ -767,14 +767,14 @@
-       }
-     },
-     "node_modules/@earendil-works/pi-ai": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.2.0.tgz",
--      "integrity": "sha512-U5/1zXqfV1on7/9sbez03tT4Ru49Lvfb4+zXSDK3DBKF5cRk6KxvAOTOY3HJ4jimlZth+rs7vbJqN6iBQAoNuQ==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.4.0.tgz",
-+      "integrity": "sha512-hQM/C4+1w8rHYACzDDf+0vQMnEnpzIop1tptIERVgR3ZeT/hHSzBNG8PaWPgxWQjqSeKCyBZSyp8uTT6eKK1pQ==",
-       "license": "MIT",
-       "dependencies": {
-         "@anthropic-ai/sdk": "0.129.0",
-         "@aws-sdk/client-bedrock-runtime": "3.1127.0",
--        "@earendil-works/pi-telemetry": "^1.2.0",
-+        "@earendil-works/pi-telemetry": "1.4.0",
-         "@google/genai": "2.21.0",
-         "@smithy/node-http-handler": "4.12.1",
-         "http-proxy-agent": "9.1.0",
-@@ -814,9 +814,9 @@
-       }
-     },
-     "node_modules/@earendil-works/pi-codemode": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.2.0.tgz",
--      "integrity": "sha512-UZF7IN0IIrf3bop2wTxrwoAakGctH6d3zdPwhPN+QHMECfoI5E6B6l6I17YGFZPj8cmGex6xX7mLCNJXRf7wsw==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-codemode/-/pi-codemode-1.4.0.tgz",
-+      "integrity": "sha512-23CNAXpS9DuLzPMyYuvrXVVio46x4YhffCgCqaWmF7F5H8PooqjrQvX4ucF6M0BhUd+x2tV6r1J0dv8cCME4Cg==",
-       "license": "MIT",
-       "dependencies": {
-         "quickjs-wasi": "3.6.2"
-@@ -826,16 +826,16 @@
-       }
-     },
-     "node_modules/@earendil-works/pi-coding-agent": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.2.0.tgz",
--      "integrity": "sha512-h/4WaVWv1VlCaY8x8qEN5U+7jbF/e7+Ck6moPeEOFn5juMTWwNAXjwgYM7gRgbBYh8Zppwt6qWvJDzNTf4GNEQ==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz",
-+      "integrity": "sha512-Z41LpZ3yYHSC/UUps6Mr39UMFPwH8elhJBG9DY1P7kuzsE5qSK/6eMj2EHzO5evJRQWLbKSqUMw+4nCNtIyiQg==",
-       "license": "MIT",
-       "dependencies": {
--        "@earendil-works/pi-agent-core": "^1.2.0",
--        "@earendil-works/pi-ai": "^1.2.0",
--        "@earendil-works/pi-codemode": "^1.2.0",
--        "@earendil-works/pi-mcp": "^1.2.0",
--        "@earendil-works/pi-tui": "^1.2.0",
-+        "@earendil-works/pi-agent-core": "1.4.0",
-+        "@earendil-works/pi-ai": "1.4.0",
-+        "@earendil-works/pi-codemode": "1.4.0",
-+        "@earendil-works/pi-mcp": "1.4.0",
-+        "@earendil-works/pi-tui": "1.4.0",
-         "@silvia-odwyer/photon-node": "0.3.4",
-         "brace-expansion": "5.0.12",
-         "chalk": "6.0.0",
-@@ -967,9 +967,9 @@
-       }
-     },
-     "node_modules/@earendil-works/pi-mcp": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.2.0.tgz",
--      "integrity": "sha512-ertUv40rUBgssTzw2lIPlejjIBdhvdg4uw+whWCDJYKYHU+ldp1ezhbB0BzwpBfnwef6/YN+m6eKLscj+r3p7w==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-mcp/-/pi-mcp-1.4.0.tgz",
-+      "integrity": "sha512-92aZmmGsUpHHknYuKXZHRINQfahntw5hU9If0I0ZM49GojOaFHpkl5/GF3/aatqpt7v7GjZbBfpfSygGKW+pnw==",
-       "license": "MIT",
-       "dependencies": {
-         "cross-spawn": "7.0.6"
-@@ -979,22 +979,23 @@
-       }
-     },
-     "node_modules/@earendil-works/pi-telemetry": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.2.0.tgz",
--      "integrity": "sha512-NZ3aJE6dr7aTgzzXDe53OW7BsAsF8ZUKHPJTtnjaQcxtlagkUT0Ew8Qas0EvYQsZqR/KpF1lB+z209XBzIC7xg==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-telemetry/-/pi-telemetry-1.4.0.tgz",
-+      "integrity": "sha512-MLIfowwUYIY65jSjMX82paZOrX/NTvLk6D08h+3Jq42a99RzUOewzuCR0zOlPul3D6UBfddat76VT6LvsHEs1w==",
-       "license": "MIT",
-       "engines": {
-         "node": ">=22.19.0"
-       }
-     },
-     "node_modules/@earendil-works/pi-tui": {
--      "version": "1.2.0",
--      "resolved": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.2.0.tgz",
--      "integrity": "sha512-OdJCiYklkL3TqmdmGKUflHoLy9zw18GBYO0DPASZvGlP4RkDXAZzLLDt7cidJ6wUR7DBrKb13rrekDsXgMF60g==",
-+      "version": "1.4.0",
-+      "resolved": "https://registry.npmjs.org/@earendil-works/pi-tui/-/pi-tui-1.4.0.tgz",
-+      "integrity": "sha512-4obPOjgOD7g4mGSlngIvxyujC1UPdmyI9zdVthbr8GufacFEX+Ce0+scPgHg++k2xj5+QjESM2d5TxvIuzCVmg==",
-       "license": "MIT",
-       "dependencies": {
-         "get-east-asian-width": "1.6.0",
--        "marked": "18.0.11"
-+        "marked": "18.0.11",
-+        "marked-cjk-friendly": "0.1.2"
-       },
-       "engines": {
-         "node": ">=22.19.0"
-@@ -8248,6 +8249,18 @@
-         "node": ">= 20"
-       }
-     },
-+    "node_modules/marked-cjk-friendly": {
-+      "version": "0.1.2",
-+      "resolved": "https://registry.npmjs.org/marked-cjk-friendly/-/marked-cjk-friendly-0.1.2.tgz",
-+      "integrity": "sha512-GUj8HjiEbur9yhgUo52FBgKizggF1QtT6gVdrYdWW6ZB4lVVjgS3EyyXPyfyRD0V4ghGRPlO7MO80rgSWbm0eA==",
-+      "license": "MIT",
-+      "engines": {
-+        "node": ">=18"
-+      },
-+      "peerDependencies": {
-+        "marked": ">=15.0.0"
-+      }
-+    },
-     "node_modules/math-intrinsics": {
-       "version": "1.1.0",
-       "resolved": "https://registry.npmjs.org/math-intrinsics/-/math-intrinsics-1.1.0.tgz",
 diff --git a/package.json b/package.json
-index 23f89ee..245933a 100644
+index bd230d8..a6b4cb0 100644
 --- a/package.json
 +++ b/package.json
 @@ -38,6 +38,7 @@
@@ -9230,27 +9073,6 @@ index 23f89ee..245933a 100644
      "build": "next build --webpack",
      "start": "next start -H 127.0.0.1 -p 30141",
      "start:lan": "next start -H 0.0.0.0 -p 30141",
-@@ -48,13 +49,13 @@
-     "release": "npm version patch --no-git-tag-version && npm run build && npm publish --access public"
-   },
-   "dependencies": {
--    "@earendil-works/pi-agent-core": "1.2.0",
--    "@earendil-works/pi-ai": "1.2.0",
--    "@earendil-works/pi-codemode": "1.2.0",
--    "@earendil-works/pi-coding-agent": "1.2.0",
--    "@earendil-works/pi-mcp": "1.2.0",
--    "@earendil-works/pi-telemetry": "1.2.0",
--    "@earendil-works/pi-tui": "1.2.0",
-+    "@earendil-works/pi-agent-core": "1.4.0",
-+    "@earendil-works/pi-ai": "1.4.0",
-+    "@earendil-works/pi-codemode": "1.4.0",
-+    "@earendil-works/pi-coding-agent": "1.4.0",
-+    "@earendil-works/pi-mcp": "1.4.0",
-+    "@earendil-works/pi-telemetry": "1.4.0",
-+    "@earendil-works/pi-tui": "1.4.0",
-     "@xterm/addon-fit": "0.11.0",
-     "@xterm/xterm": "6.0.0",
-     "js-yaml": "^5.2.3",
 diff --git a/scripts/merge-theme.mjs b/scripts/merge-theme.mjs
 new file mode 100755
 index 0000000..356b401

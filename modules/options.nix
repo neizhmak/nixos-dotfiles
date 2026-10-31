@@ -51,7 +51,7 @@ in {
       };
       upstreamRef = mkOption {
         type = types.str;
-        default = "upstream";
+        default = "v0.13.0";
         description = "Target upstream git ref / tag / branch to track and patch";
       };
       autoUpdate = mkOption {
