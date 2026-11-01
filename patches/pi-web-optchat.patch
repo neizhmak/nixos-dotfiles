@@ -2146,14 +2146,14 @@ index 14215dd..a08ca68 100644
                    e.currentTarget.style.color = soundEnabled ? "var(--text-muted)" : "var(--text-dim)";
                    e.currentTarget.style.opacity = soundEnabled ? "1" : "0.55";
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index 38f2e10..a615f63 100644
+index 38f2e10..eec2d1d 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
  import { getFinalAnswerViews, keepWrittenFiles, type FinalAnswerViews } from "@/lib/turn-views";
  import { formatTurnDuration, getTurnDurationMs } from "@/lib/turn-duration";
  import { buildQuotedSelection } from "@/lib/quoted-selection";
-+import { isOptchatSubagentSession } from "@/lib/optchat-shared";
++import { isOptchatSubagentSession, isOptchatUserSubagentSession } from "@/lib/optchat-shared";
  import { dropMentionText, splitDroppedItems, uploadFiles, type DroppedItem } from "@/lib/file-upload-client";
  import { MessageView } from "./MessageView";
  import { MarkdownBody } from "./MarkdownBody";
@@ -2191,11 +2191,12 @@ index 38f2e10..a615f63 100644
        sessionStats.cost ?? 0,
        sessionStats.totalActiveMs ?? 0,
      ].join("|")
-@@ -794,18 +796,24 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -794,18 +796,25 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      }
    }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
  
 +  const isSubagent = isOptchatSubagentSession(session);
++  const isUserSubagent = isOptchatUserSubagentSession(session);
 +  const isTerminalSubagent = session?.subagentStatus === "completed";
 +  const isInactiveSubagent = isSubagent && isTerminalSubagent;
 +
@@ -2218,7 +2219,7 @@ index 38f2e10..a615f63 100644
  
    const { isDragOver, handleDragEnter, handleDragOver, handleDragLeave, handleDrop } = useDragDrop(onDrop);
  
-@@ -953,11 +961,67 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -953,11 +962,67 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
      ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
      : null;
  
@@ -2286,7 +2287,7 @@ index 38f2e10..a615f63 100644
        onSteer={agentRunning ? handleSteer : undefined}
        onFollowUp={agentRunning ? handleFollowUp : undefined}
        onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined}
-@@ -973,12 +1037,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -973,12 +1038,12 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
        modelSwitching={modelSwitching}
        defaultModel={defaultModel}
        onSetDefaultModel={handleSetDefaultModel}
@@ -2305,11 +2306,11 @@ index 38f2e10..a615f63 100644
        toolPreset={toolPreset}
        onToolPresetChange={session || isNew ? handleToolPresetChange : undefined}
        thinkingLevel={thinkingLevel}
-@@ -1098,6 +1162,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1098,6 +1163,37 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
          >
            <div style={{ minWidth: 0, padding: `0 ${CHAT_COLUMN_PADDING}px` }}>
              <div ref={messageContentRef} onPointerUp={captureQuotedSelection} style={{ width: "100%", minWidth: 0, maxWidth: "var(--chat-content-max-width, 820px)", margin: "0 auto" }}>
-+            {isSubagent && (
++            {isUserSubagent && (
 +              <div
 +                style={{
 +                  margin: "0 0 14px 0",
@@ -2343,7 +2344,7 @@ index 38f2e10..a615f63 100644
              {(() => {
                let lastUserIdx = -1;
                for (let i = messages.length - 1; i >= 0; i--) {
-@@ -1160,19 +1255,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
+@@ -1160,19 +1256,19 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                      onOpenSubagent={onOpenSubagent}
                      entryId={entryIds[idx]}
                      searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined}
@@ -2373,13 +2374,13 @@ index 38f2e10..a615f63 100644
                  const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
 diff --git a/components/OptchatToolbar.tsx b/components/OptchatToolbar.tsx
 new file mode 100644
-index 0000000..ebb481d
+index 0000000..9a55947
 --- /dev/null
 +++ b/components/OptchatToolbar.tsx
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,143 @@
 +import { useCallback, useState } from "react";
 +import type { SessionInfo } from "@/lib/types";
-+import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
++import { isOptchatMainSession, isOptchatSubagentSession, isOptchatUserSubagentSession } from "@/lib/optchat-shared";
 +import { sendAgentCommand } from "@/lib/agent-client";
 +import { useI18n } from "@/hooks/useI18n";
 +import { SubagentPushModal } from "./SubagentPushModal";
@@ -2403,6 +2404,7 @@ index 0000000..ebb481d
 +  const [showPushConfirm, setShowPushConfirm] = useState(false);
 +  const [pushingToMain, setPushingToMain] = useState(false);
 +
++  const isUserSubagent = isOptchatUserSubagentSession(selectedSession);
 +  const isOptchatSubagent = isOptchatSubagentSession(selectedSession);
 +  const isMainSession = !isOptchatSubagent && isOptchatMainSession(selectedSession);
 +
@@ -2413,11 +2415,11 @@ index 0000000..ebb481d
 +    )
 +  );
 +  const isSubagentCompleted = Boolean(
-+    isOptchatSubagent && selectedSession?.subagentStatus === "completed"
++    isUserSubagent && selectedSession?.subagentStatus === "completed"
 +  );
 +
 +  const handlePushSubagentToMain = useCallback(async () => {
-+    if (!selectedSession?.id) return;
++    if (!selectedSession?.id || !isUserSubagent) return;
 +    setPushingToMain(true);
 +    try {
 +      await sendAgentCommand(selectedSession.id, { type: "complete" });
@@ -2450,7 +2452,7 @@ index 0000000..ebb481d
 +          {!mobile && <span>{translate("chat.mainTitle")}</span>}
 +        </div>
 +      )}
-+      {isOptchatSubagent && (
++      {isUserSubagent && (
 +        isSubagentCompleted ? (
 +          <div
 +            key="pushed-to-main"
@@ -2505,7 +2507,7 @@ index 0000000..ebb481d
 +          </button>
 +        )
 +      )}
-+      {showPushConfirm && (
++      {showPushConfirm && isUserSubagent && (
 +        <SubagentPushModal
 +          isOpen={showPushConfirm}
 +          busy={pushingToMain}
@@ -3872,10 +3874,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..255bbcb
+index 0000000..8af7385
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,1960 @@
+@@ -0,0 +1,1970 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -5411,6 +5413,16 @@ index 0000000..255bbcb
 +    bindProvisionalSubagent(id, subagentId, session);
 +    invalidateSessionListCache();
 +    return NextResponse.json({ success: true, data: { sessionId: subagentId } });
++  }
++
++  if (body?.type === "complete") {
++    const runInfo = findOptchatRunInfo(id);
++    if (runInfo && !runInfo.connected) {
++      return NextResponse.json(
++        { success: false, error: "Push to main is only supported for user-created subagents" },
++        { status: 400 },
++      );
++    }
 +  }
 +
 +  const subagentSession = getSubagentSession(id);
@@ -7620,10 +7632,10 @@ index 0000000..5fae3f6
 +});
 diff --git a/lib/optchat-shared.ts b/lib/optchat-shared.ts
 new file mode 100644
-index 0000000..936941c
+index 0000000..80572f2
 --- /dev/null
 +++ b/lib/optchat-shared.ts
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,45 @@
 +/**
 + * Shared OptChat helpers safe for both client and server components.
 + */
@@ -7651,6 +7663,24 @@ index 0000000..936941c
 +  if (path.includes("/runs/")) return true;
 +  return false;
 +}
++
++export function isOptchatUserSubagentSession(
++  session: {
++    id?: string;
++    name?: string;
++    path?: string;
++    relation?: { kind?: string };
++    connected?: boolean;
++  } | null | undefined,
++): boolean {
++  if (!session) return false;
++  if (!isOptchatSubagentSession(session)) return false;
++  // Non-user subagents (spawned by main chat / parent agent) have relation.kind === "subagent"
++  if (session.relation?.kind === "subagent") return false;
++  if (session.connected === false) return false;
++  return true;
++}
++
 diff --git a/lib/optchat-subagent-push-lock.test.mjs b/lib/optchat-subagent-push-lock.test.mjs
 new file mode 100644
 index 0000000..329ae1d
@@ -7811,6 +7841,222 @@ index 0000000..329ae1d
 +    assert.equal(uiCompleted.isSubagentCompleted, true, "Toolbar MUST show Pushed to main after push to main is complete");
 +  } finally {
 +    try { fs.unlinkSync(tempSessionFile); } catch {}
++  }
++});
+diff --git a/lib/optchat-subagent-push-toolbar.test.mjs b/lib/optchat-subagent-push-toolbar.test.mjs
+new file mode 100644
+index 0000000..ec90bef
+--- /dev/null
++++ b/lib/optchat-subagent-push-toolbar.test.mjs
+@@ -0,0 +1,210 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import fs from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
++const {
++  isOptchatMainSession,
++  isOptchatSubagentSession,
++  isOptchatUserSubagentSession,
++} = await jiti.import("./optchat-shared.ts");
++const {
++  optchatSubagentToSessionInfo,
++  handleOptchatAgentPost,
++} = await jiti.import("./optchat-bridge.ts");
++
++function evaluateToolbarState(session, { runningSessionIds = new Set() } = {}) {
++  const isUserSubagent = isOptchatUserSubagentSession(session);
++  const isOptchatSubagent = isOptchatSubagentSession(session);
++  const isMainSession = !isOptchatSubagent && isOptchatMainSession(session);
++
++  const isSubagentRunning = Boolean(
++    session && (
++      runningSessionIds.has(session.id) ||
++      session.subagentStatus === "running"
++    )
++  );
++  const isSubagentCompleted = Boolean(
++    isUserSubagent && session?.subagentStatus === "completed"
++  );
++
++  return {
++    isMainSession,
++    isOptchatSubagent,
++    isUserSubagent,
++    showPushToMainButton: isUserSubagent && !isSubagentCompleted,
++    showPushedToMainBadge: isUserSubagent && isSubagentCompleted,
++  };
++}
++
++test("isOptchatUserSubagentSession correctly differentiates user subagents from agent subagents", () => {
++  // Main session
++  assert.equal(isOptchatUserSubagentSession({ id: "optchat_main_default", name: "OptChat" }), false);
++  assert.equal(isOptchatUserSubagentSession({ id: "uuid-1", name: "OptChat (default)" }), false);
++
++  // Regular non-optchat session
++  assert.equal(isOptchatUserSubagentSession({ id: "reg-1", name: "My project session" }), false);
++
++  // User-created subagent (connected = true, relation kind = fork)
++  assert.equal(
++    isOptchatUserSubagentSession({
++      id: "user-sub-1",
++      name: "[Subagent] User conversation",
++      path: "/home/nixos/.optchat/profiles/default/runs/run1.jsonl",
++      relation: { kind: "fork", originSessionId: "main-uuid" },
++    }),
++    true,
++  );
++
++  // Provisional user subagent before first prompt
++  assert.equal(
++    isOptchatUserSubagentSession({
++      id: "subagent_1234abcd",
++      name: "New Subagent",
++    }),
++    true,
++  );
++
++  // Agent-created subagent (spawned by main chat, relation kind = subagent)
++  assert.equal(
++    isOptchatUserSubagentSession({
++      id: "agent-sub-1",
++      name: "[Subagent] ProgramBench: tomnomnom__gron",
++      path: "/home/nixos/.optchat/profiles/default/runs/run2.jsonl",
++      relation: {
++        kind: "subagent",
++        parentSessionId: "main-uuid",
++        description: "ProgramBench task",
++        profile: "gemini-3.8-flash-high",
++        status: "running",
++      },
++    }),
++    false,
++  );
++
++  // Explicit connected: false check
++  assert.equal(
++    isOptchatUserSubagentSession({
++      id: "agent-sub-2",
++      name: "[Subagent] Another agent task",
++      path: "/home/nixos/.optchat/profiles/default/runs/run3.jsonl",
++      connected: false,
++    }),
++    false,
++  );
++});
++
++test("OptChat toolbar only displays Push to main button or badge for user subagents", () => {
++  const userSubagentRunning = {
++    id: "user-sub-running",
++    name: "[Subagent] Explore react codebase",
++    path: "/home/nixos/.optchat/profiles/default/runs/run1.jsonl",
++    subagentStatus: "running",
++    relation: { kind: "fork", originSessionId: "main-uuid" },
++  };
++
++  const userSubagentCompleted = {
++    id: "user-sub-completed",
++    name: "[Subagent] Explore react codebase",
++    path: "/home/nixos/.optchat/profiles/default/runs/run1.jsonl",
++    subagentStatus: "completed",
++    relation: { kind: "fork", originSessionId: "main-uuid" },
++  };
++
++  const agentSubagentRunning = {
++    id: "agent-sub-running",
++    name: "[Subagent] Run background worker",
++    path: "/home/nixos/.optchat/profiles/default/runs/run2.jsonl",
++    subagentStatus: "running",
++    relation: {
++      kind: "subagent",
++      parentSessionId: "main-uuid",
++      description: "Run background worker",
++      profile: "gemini-3.8-flash-high",
++      status: "running",
++    },
++  };
++
++  const agentSubagentCompleted = {
++    id: "agent-sub-completed",
++    name: "[Subagent] Run background worker",
++    path: "/home/nixos/.optchat/profiles/default/runs/run2.jsonl",
++    subagentStatus: "completed",
++    relation: {
++      kind: "subagent",
++      parentSessionId: "main-uuid",
++      description: "Run background worker",
++      profile: "gemini-3.8-flash-high",
++      status: "completed",
++    },
++  };
++
++  // 1. User subagent while active has Push to main button
++  const userRunningState = evaluateToolbarState(userSubagentRunning);
++  assert.equal(userRunningState.isUserSubagent, true);
++  assert.equal(userRunningState.showPushToMainButton, true, "Active user subagent must have Push to main button");
++  assert.equal(userRunningState.showPushedToMainBadge, false);
++
++  // 2. User subagent once completed has Pushed to main badge
++  const userCompletedState = evaluateToolbarState(userSubagentCompleted);
++  assert.equal(userCompletedState.isUserSubagent, true);
++  assert.equal(userCompletedState.showPushToMainButton, false);
++  assert.equal(userCompletedState.showPushedToMainBadge, true, "Completed user subagent must have Pushed to main badge");
++
++  // 3. Agent-created subagent while active MUST NOT have Push to main button or badge
++  const agentRunningState = evaluateToolbarState(agentSubagentRunning);
++  assert.equal(agentRunningState.isUserSubagent, false);
++  assert.equal(agentRunningState.showPushToMainButton, false, "Agent subagent must NOT have Push to main button");
++  assert.equal(agentRunningState.showPushedToMainBadge, false, "Agent subagent must NOT have Pushed to main badge");
++
++  // 4. Agent-created subagent when completed MUST NOT have Push to main button or badge
++  const agentCompletedState = evaluateToolbarState(agentSubagentCompleted);
++  assert.equal(agentCompletedState.isUserSubagent, false);
++  assert.equal(agentCompletedState.showPushToMainButton, false, "Completed agent subagent must NOT have Push to main button");
++  assert.equal(agentCompletedState.showPushedToMainBadge, false, "Completed agent subagent must NOT have Pushed to main badge");
++});
++
++test("backend API rejects complete command on agent-spawned subagents", async () => {
++  const tmp = fs.mkdtempSync(join(tmpdir(), "optchat-complete-guard-"));
++  const runsDir = join(tmp, "profiles", "default", "runs");
++  fs.mkdirSync(runsDir, { recursive: true });
++
++  const sessionFile = join(runsDir, "test-agent.jsonl");
++  fs.writeFileSync(sessionFile, JSON.stringify({ role: "system", text: "test" }) + "\n");
++
++  const agentRunFile = join(runsDir, "agent123.optchat.json");
++  fs.writeFileSync(
++    agentRunFile,
++    JSON.stringify({
++      id: "agent123",
++      task: "Delegated subagent task",
++      cwd: tmp,
++      started: Date.now(),
++      state: "running",
++      sessionFile,
++      // connected is undefined: spawned by agent
++    }),
++  );
++
++  const prevOptchatHome = process.env.OPTCHAT_HOME;
++  process.env.OPTCHAT_HOME = tmp;
++
++  try {
++    const res = await handleOptchatAgentPost("agent123", { type: "complete" });
++    assert.ok(res, "handleOptchatAgentPost must return a response");
++    assert.equal(res.status, 400, "Must return HTTP 400 for agent-spawned subagent");
++    const data = await res.json();
++    assert.equal(data.success, false);
++    assert.match(data.error, /only supported for user-created subagents/);
++  } finally {
++    if (prevOptchatHome !== undefined) {
++      process.env.OPTCHAT_HOME = prevOptchatHome;
++    } else {
++      delete process.env.OPTCHAT_HOME;
++    }
++    fs.rmSync(tmp, { recursive: true, force: true });
 +  }
 +});
 diff --git a/lib/optchat-subagent-stream.test.mjs b/lib/optchat-subagent-stream.test.mjs
