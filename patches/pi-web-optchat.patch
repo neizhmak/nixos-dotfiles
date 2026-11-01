@@ -1156,13 +1156,20 @@ index 3820cf8..d7eed59 100644
        padding-top: max(8px, env(safe-area-inset-top));
        padding-right: max(59px, env(safe-area-inset-right));
 diff --git a/app/sidebar.css b/app/sidebar.css
-index 785aab2..327c4cf 100644
+index 785aab2..139d021 100644
 --- a/app/sidebar.css
 +++ b/app/sidebar.css
-@@ -321,6 +321,102 @@ a.session-tree-main {
+@@ -321,6 +321,109 @@ a.session-tree-main {
    color: var(--text-muted);
  }
  
++/* OptChat: remove pi-web's blue indicator bar for open/selected session to avoid visual conflict with main chat border */
++.session-tree-session.is-selected::before,
++.session-tree-session.is-selected:not(.is-confirming)::before {
++  display: none !important;
++  content: none !important;
++}
++
 +/* Main Chat in session tree */
 +.session-tree-session.is-optchat-main {
 +  font-weight: 550;
@@ -1262,7 +1269,7 @@ index 785aab2..327c4cf 100644
  /* A Fork's copy: the ellipsis cuts its title before the suffix that tells it
     from its source ("… · 3f9a"), never the suffix. */
  .session-tree-title.has-fork-suffix {
-@@ -949,6 +1045,7 @@ a.session-tree-main {
+@@ -949,6 +1052,7 @@ a.session-tree-main {
  /* The chat bar's cells: a 2px line on top that takes the accent when the
     cell is the one chosen (a tab, the open search). */
  .sidebar-tab,
@@ -1270,7 +1277,7 @@ index 785aab2..327c4cf 100644
  .sidebar-new-button,
  .sidebar-search-toggle {
    display: flex;
-@@ -969,10 +1066,52 @@ a.session-tree-main {
+@@ -969,10 +1073,52 @@ a.session-tree-main {
  }
  
  .sidebar-tab,
@@ -1323,7 +1330,7 @@ index 785aab2..327c4cf 100644
  /* New closes its own left side in both layouts, so New and the search read
     as two cells, as the chat bar's right-end cell does: the brand before it
     is no cell, and in the tabs layout the spacer leaves a gap after the last
-@@ -1108,6 +1247,85 @@ a.session-tree-main {
+@@ -1108,6 +1254,85 @@ a.session-tree-main {
    white-space: nowrap;
  }
  
@@ -1409,7 +1416,7 @@ index 785aab2..327c4cf 100644
  .sidebar-new-button:focus-visible,
  .sidebar-search-toggle:focus-visible,
  .sidebar-tab:focus-visible,
-@@ -1641,3 +1859,18 @@ a.session-tree-main {
+@@ -1641,3 +1866,18 @@ a.session-tree-main {
      animation: none;
    }
  }
@@ -7159,10 +7166,10 @@ index 0000000..cf18378
 +});
 diff --git a/lib/optchat-main-highlight-and-push.test.mjs b/lib/optchat-main-highlight-and-push.test.mjs
 new file mode 100644
-index 0000000..6b8f70e
+index 0000000..231c3e4
 --- /dev/null
 +++ b/lib/optchat-main-highlight-and-push.test.mjs
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,192 @@
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +import { createJiti } from "jiti";
@@ -7332,6 +7339,28 @@ index 0000000..6b8f70e
 +    try { fs.unlinkSync(tempSessionFile); } catch {}
 +  }
 +});
++
++test("sidebar CSS removes pi-web selected bar indicator while keeping main chat border", async () => {
++  const fs = await import("node:fs");
++  const path = await import("node:path");
++  const sidebarCssPath = path.resolve(import.meta.dirname, "../app/sidebar.css");
++  const css = fs.readFileSync(sidebarCssPath, "utf-8");
++
++  // Main chat border-left must exist
++  assert.match(
++    css,
++    /\.session-tree-session\.is-optchat-main\s*\{[^}]*border-left:\s*2px solid var\(--accent\);/,
++    "Main chat must retain its left border accent",
++  );
++
++  // Selected bar pseudo-element must be removed to avoid visual conflict
++  assert.match(
++    css,
++    /\.session-tree-session\.is-selected::before[\s\S]*?display:\s*none\s*!important;/,
++    "Selected session ::before indicator bar must be disabled",
++  );
++});
++
 +
 diff --git a/lib/optchat-main-prompt-persistence.test.mjs b/lib/optchat-main-prompt-persistence.test.mjs
 new file mode 100644
