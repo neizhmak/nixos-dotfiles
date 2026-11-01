@@ -1481,7 +1481,7 @@ index 0000000..0c40c48
 +  --bg-subtle: rgba(255,255,255,0.06);
 +}
 diff --git a/components/AppShell.tsx b/components/AppShell.tsx
-index 3ef2258..92a8c59 100644
+index 3ef2258..772873c 100644
 --- a/components/AppShell.tsx
 +++ b/components/AppShell.tsx
 @@ -15,6 +15,8 @@ import { ProjectTrustDialog, type ProjectTrustFailure } from "./ProjectTrustDial
@@ -1519,7 +1519,45 @@ index 3ef2258..92a8c59 100644
      setActiveTopPanel((cur) => cur === panel ? null : panel);
      if (isMobile && isNarrowMobile && keepMobileToolbarOpen) setMobileToolbarMoreOpen(true);
    }, [isMobile, isNarrowMobile]);
-@@ -1623,6 +1628,13 @@ export function AppShell() {
+@@ -992,20 +997,28 @@ export function AppShell() {
+   // server-computed projectKey, which the same-project check in
+   // handleCwdChange relies on. Hydrate it from the session list so switching
+   // worktrees right after creating a session doesn't close the chat.
+-  const hydrateSelectedSession = useCallback((sessionId: string) => {
++  const hydrateSelectedSession = useCallback((sessionId: string, attempts = 3) => {
+     void fetch("/api/sessions", { cache: "no-store" })
+       .then((r) => (r.ok ? (r.json() as Promise<{ sessions: SessionInfo[] }>) : null))
+       .then((d) => {
+-        const full = d?.sessions.find((s) => s.id === sessionId);
+-        if (!full) return;
+-        setSelectedSession((prev) => (
+-          prev?.id === sessionId
+-            ? { ...prev, ...full, transient: full.transient ?? false }
+-            : prev
+-        ));
++        const full = d?.sessions.find((s) => s.id === sessionId || s.runId === sessionId);
++        if (full) {
++          setSelectedSession((prev) => (
++            prev?.id === sessionId || prev?.id === full.id
++              ? { ...prev, ...full, transient: full.transient ?? false }
++              : prev
++          ));
++          if (full.id !== sessionId) {
++            router.replace(`?session=${encodeURIComponent(full.id)}`, { scroll: false });
++          }
++          return;
++        }
++        if (attempts > 1) {
++          setTimeout(() => hydrateSelectedSession(sessionId, attempts - 1), 200);
++        }
+       })
+       .catch(() => {});
+-  }, []);
++  }, [router]);
+ 
+   // Called by ChatWindow when a new session gets its real id from pi
+   const handleSessionCreated = useCallback((session: SessionInfo, sourceDraftKey: string) => {
+@@ -1623,6 +1636,13 @@ export function AppShell() {
      if (!mobile && !showChat) return null;
      return (
        <div style={{ display: "flex", alignItems: "stretch", height: "100%" }}>
@@ -1533,7 +1571,7 @@ index 3ef2258..92a8c59 100644
          <button
            type="button"
            onClick={() => {
-@@ -1830,78 +1842,82 @@ export function AppShell() {
+@@ -1830,78 +1850,82 @@ export function AppShell() {
              hasSession
            />
          ))}
@@ -1688,7 +1726,7 @@ index 3ef2258..92a8c59 100644
        </div>
      );
    };
-@@ -2437,14 +2453,14 @@ export function AppShell() {
+@@ -2437,14 +2461,14 @@ export function AppShell() {
                    onToggleSubagentTab={handleToggleSubagentTab}
                  />
                )}
@@ -1705,7 +1743,7 @@ index 3ef2258..92a8c59 100644
                  <ToolDefinitionsPanel
                    loading={systemInfoLoading}
                    tools={systemTools}
-@@ -2480,19 +2496,21 @@ export function AppShell() {
+@@ -2480,19 +2504,21 @@ export function AppShell() {
                         [translate("session.total"), sessionStats.totalMessages.toLocaleString(locale)],
                      ];
                      const tokenRows = [
@@ -2439,10 +2477,10 @@ index 487b357..1bd5efd 100644
  function safeJson(value: unknown): string {
 diff --git a/components/OptchatToolbar.tsx b/components/OptchatToolbar.tsx
 new file mode 100644
-index 0000000..9a55947
+index 0000000..f0d5bae
 --- /dev/null
 +++ b/components/OptchatToolbar.tsx
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,159 @@
 +import { useCallback, useState } from "react";
 +import type { SessionInfo } from "@/lib/types";
 +import { isOptchatMainSession, isOptchatSubagentSession, isOptchatUserSubagentSession } from "@/lib/optchat-shared";
@@ -2476,15 +2514,16 @@ index 0000000..9a55947
 +  const isSubagentRunning = Boolean(
 +    selectedSession && (
 +      runningSessionIds.has(selectedSession.id) ||
-+      selectedSession.subagentStatus === "running"
++      Boolean(selectedSession.runId && runningSessionIds.has(selectedSession.runId))
 +    )
 +  );
 +  const isSubagentCompleted = Boolean(
 +    isUserSubagent && selectedSession?.subagentStatus === "completed"
 +  );
++  const isPushDisabled = isSubagentRunning || pushingToMain;
 +
 +  const handlePushSubagentToMain = useCallback(async () => {
-+    if (!selectedSession?.id || !isUserSubagent) return;
++    if (!selectedSession?.id || !isUserSubagent || isSubagentRunning) return;
 +    setPushingToMain(true);
 +    try {
 +      await sendAgentCommand(selectedSession.id, { type: "complete" });
@@ -2495,7 +2534,7 @@ index 0000000..9a55947
 +    } finally {
 +      setPushingToMain(false);
 +    }
-+  }, [selectedSession, onSessionUpdated]);
++  }, [selectedSession, isUserSubagent, isSubagentRunning, onSessionUpdated]);
 +
 +  return (
 +    <>
@@ -2539,27 +2578,42 @@ index 0000000..9a55947
 +          <button
 +            key="push-to-main"
 +            type="button"
-+            onClick={() => setShowPushConfirm(true)}
-+            title={translate("subagent.pushToMainTooltip")}
++            disabled={isPushDisabled}
++            aria-disabled={isPushDisabled}
++            onClick={() => {
++              if (!isPushDisabled) {
++                setShowPushConfirm(true);
++              }
++            }}
++            title={
++              isSubagentRunning
++                ? translate("subagent.pushToMainRunningTooltip")
++                : translate("subagent.pushToMainTooltip")
++            }
 +            aria-label={translate("subagent.pushToMain")}
 +            style={{
 +              display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
 +              width: mobile ? topBarIconSize : undefined,
 +              height: "100%", padding: mobile ? 0 : "0 12px",
-+              background: "color-mix(in srgb, var(--accent) 12%, transparent)",
++              background: isPushDisabled ? "none" : "color-mix(in srgb, var(--accent) 12%, transparent)",
 +              border: "none",
-+              borderTop: "2px solid var(--accent)",
++              borderTop: isPushDisabled ? "2px solid transparent" : "2px solid var(--accent)",
 +              borderRight: "1px solid var(--border)",
-+              cursor: "pointer",
-+              color: "var(--accent)",
++              cursor: isPushDisabled ? "not-allowed" : "pointer",
++              color: isPushDisabled ? "var(--text-dim)" : "var(--accent)",
++              opacity: isPushDisabled ? 0.6 : 1,
 +              fontSize: 11, fontWeight: 650, whiteSpace: "nowrap",
-+              transition: "background 0.12s, color 0.12s",
++              transition: "background 0.12s, color 0.12s, opacity 0.12s",
 +            }}
 +            onMouseEnter={(e) => {
-+              e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 20%, transparent)";
++              if (!isPushDisabled) {
++                e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 20%, transparent)";
++              }
 +            }}
 +            onMouseLeave={(e) => {
-+              e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 12%, transparent)";
++              if (!isPushDisabled) {
++                e.currentTarget.style.background = "color-mix(in srgb, var(--accent) 12%, transparent)";
++              }
 +            }}
 +            data-mobile-toolbar-action={mobile ? "push-main" : undefined}
 +          >
@@ -2572,7 +2626,7 @@ index 0000000..9a55947
 +          </button>
 +        )
 +      )}
-+      {showPushConfirm && isUserSubagent && (
++      {showPushConfirm && isUserSubagent && !isSubagentRunning && (
 +        <SubagentPushModal
 +          isOpen={showPushConfirm}
 +          busy={pushingToMain}
@@ -2600,7 +2654,7 @@ index db58db2..72e843f 100644
    assert.match(html, /<span class="sidebar-new-label">New<\/span><\/button><button type="button" title="Search conversations" aria-label="Search conversations" aria-expanded="false" aria-controls="session-search-input" class="sidebar-search-toggle">/);
    // Two regions, both shown: the sessions, the separator, the files.
 diff --git a/components/SessionSidebar.tsx b/components/SessionSidebar.tsx
-index fbf4fed..ffc585e 100644
+index fbf4fed..f242e96 100644
 --- a/components/SessionSidebar.tsx
 +++ b/components/SessionSidebar.tsx
 @@ -7,6 +7,7 @@ import { dispatchSessionRowContextMenu } from "@/lib/session-row-context-menu";
@@ -2629,7 +2683,29 @@ index fbf4fed..ffc585e 100644
  
  /** The archive bar's deletes: every archived session, or those archived over 30 days ago. */
  type ArchiveDeleteScope = "all" | "old";
-@@ -791,6 +794,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -627,6 +630,21 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+   }, []);
+   const selectedSessionIdRef = useRef(selectedSessionId);
+   selectedSessionIdRef.current = selectedSessionId;
++  const prevSelectedSessionIdRef = useRef<string | null>(selectedSessionId);
++  useEffect(() => {
++    const prev = prevSelectedSessionIdRef.current;
++    prevSelectedSessionIdRef.current = selectedSessionId;
++    if (selectedSessionId && prev !== selectedSessionId) {
++      const matchingSession = allSessions.find((s) => s.id === selectedSessionId || s.runId === selectedSessionId);
++      const targetId = matchingSession?.id ?? selectedSessionId;
++      treeRevealIdRef.current += 1;
++      setTreeReveal({
++        id: treeRevealIdRef.current,
++        at: Date.now(),
++        rowKey: `session:group:${targetId}`,
++      });
++    }
++  }, [selectedSessionId, allSessions]);
+   const [toast, setToast] = useState<SidebarToastData | null>(null);
+   const toastIdRef = useRef(0);
+   const showToast = useCallback((message: string, actions: SidebarToastAction[] = [], tail?: string) => {
+@@ -791,6 +809,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
          return next.size === prev.size ? prev : next;
        });
        setError(null);
@@ -2637,12 +2713,13 @@ index fbf4fed..ffc585e 100644
      } catch (e) {
        if (loadId === sessionLoadIdRef.current) setError(String(e));
      } finally {
-@@ -1167,8 +1171,13 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1167,8 +1186,14 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        // If restoring a session, set cwd to match that session
        if (initialSessionId && !restoredRef.current) {
          restoredRef.current = true;
 -        const target = allSessions.find((s) => s.id === initialSessionId);
 +        const target = allSessions.find((s) => s.id === initialSessionId
++          || s.runId === initialSessionId
 +          || (initialSessionId.startsWith("optchat_main_") && s.name === `OptChat (${initialSessionId.replace("optchat_main_", "")})`));
          if (target) {
 +          const profileMatch = target.name?.match(/^OptChat\s*\(([^)]+)\)$/);
@@ -2652,7 +2729,7 @@ index fbf4fed..ffc585e 100644
            setSelectedCwd(target.cwd);
            onSelectSession(target, true);
            return;
-@@ -1327,6 +1336,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1327,6 +1352,56 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      setSelectedCwd(cwd);
    }, []);
  
@@ -2709,7 +2786,7 @@ index fbf4fed..ffc585e 100644
    // Clicking a session moves the effective cwd to that session's worktree.
    // Done on the click path (not via the selectedCwd prop sync) so it also
    // works when the prop value won't change — e.g. re-clicking the already
-@@ -1334,6 +1393,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1334,6 +1409,16 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    const handleSelectSessionFromList = useCallback((s: SessionInfo, entryId?: string, blockIndex?: number, options?: SelectSessionOptions) => {
      setAllSessions((current) => current.some((session) => session.id === s.id) ? current : [s, ...current]);
      if (s.cwd) setSelectedCwd(s.cwd);
@@ -2726,7 +2803,7 @@ index fbf4fed..ffc585e 100644
      onSelectSession(s, false, entryId, blockIndex, options);
    }, [onSelectSession]);
  
-@@ -1765,7 +1834,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1765,7 +1850,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    }, []);
  
    const archiveFamilies = useCallback((families: readonly SessionFamily[]) => {
@@ -2735,7 +2812,7 @@ index fbf4fed..ffc585e 100644
      if (archivable.length === 0) return;
      const snapshot = snapshotUiState(archivable.map((family) => family.root.id));
      // Archived means dealt with: its unread markers go, and Undo brings them back.
-@@ -1813,6 +1882,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1813,6 +1898,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // The row's archive button. A running family would come straight back, so
    // it is not archived (the row offers no button for it either).
    const archiveFamily = useCallback((family: SessionFamily) => {
@@ -2743,7 +2820,7 @@ index fbf4fed..ffc585e 100644
      if (familyIds(family).some((id) => runningSessionIds.has(id))) return;
      archiveFamilies([family]);
    }, [archiveFamilies, runningSessionIds]);
-@@ -1894,7 +1964,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1894,7 +1980,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    const performDelete = useCallback(async (family: SessionFamily) => {
      const session = family.root;
@@ -2752,7 +2829,7 @@ index fbf4fed..ffc585e 100644
      setConfirmDeleteRootId((current) => (current === session.id ? null : current));
      try {
        // The server deletes the family's subagent sessions with it.
-@@ -1908,6 +1978,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -1908,6 +1994,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
  
    // Only Shift skips the confirmation (Shift+click, Shift+Enter or Shift+D in the menu).
    const requestDelete = useCallback((family: SessionFamily, shiftKey: boolean) => {
@@ -2760,7 +2837,7 @@ index fbf4fed..ffc585e 100644
      if (shiftKey) {
        void performDelete(family);
      } else {
-@@ -2029,9 +2100,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2029,9 +2116,17 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
        case "fork": void forkFamily(row); break;
        case "mark-read": markFamilyRead(family, true); break;
        case "mark-unread": markFamilyRead(family, false); break;
@@ -2780,7 +2857,7 @@ index fbf4fed..ffc585e 100644
      }
    };
  
-@@ -2336,21 +2415,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2336,21 +2431,26 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      else filesPickerRef.current?.button("project")?.focus({ preventScroll: true });
    }, [filesShown, filesFocusRequest]);
  
@@ -2822,7 +2899,7 @@ index fbf4fed..ffc585e 100644
  
    const groupMenuItems = (project: SidebarProject, olderCount: number): SidebarMenuItem[] => {
      const archivedCount = archiveIndex.countByProject.get(project.key) ?? 0;
-@@ -2630,6 +2714,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2630,6 +2730,158 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
      menuItems = archiveMenuItems();
      if (menu.askDelete) menuBody = archiveDeleteBody(menu.askDelete, null);
      menuWidth = 280;
@@ -2981,7 +3058,7 @@ index fbf4fed..ffc585e 100644
    }
  
    // The tree row (and the button in it) that the open menu belongs to.
-@@ -2704,8 +2940,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2704,8 +2956,8 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
    // chosen tab's label is bolder, the files tab carries the count). The
    // brand's text reports its own changes (fitHeader).
    const fitHeader = useHeaderFit(headerRef, (stacked
@@ -2992,7 +3069,7 @@ index fbf4fed..ffc585e 100644
    ).join("\n"));
    const archivedCount = model.archivedCount;
  
-@@ -2842,44 +3078,74 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
+@@ -2842,44 +3094,74 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onNewSessio
            stands there (the panel's anchor, the versions on a click), and
            the search is the sessions'. */}
        <div ref={headerRef} className="sidebar-header">
@@ -3744,7 +3821,7 @@ index 0000000..e47455a
 +  return { resumePolicy, setResumePolicy, loading };
 +}
 diff --git a/lib/i18n/messages/en.ts b/lib/i18n/messages/en.ts
-index 9a647f9..ad033b7 100644
+index 9a647f9..43218c4 100644
 --- a/lib/i18n/messages/en.ts
 +++ b/lib/i18n/messages/en.ts
 @@ -51,6 +51,7 @@ export const enLocale: LocalePlugin = {
@@ -3769,7 +3846,7 @@ index 9a647f9..ad033b7 100644
      "settings.quoteSelection": "Show actions for selected text",
      "settings.sidebar": "Sidebar",
      "settings.filesPlacement": "File browser",
-@@ -186,6 +194,21 @@ export const enLocale: LocalePlugin = {
+@@ -186,6 +194,22 @@ export const enLocale: LocalePlugin = {
      "agentSwitcher.titleRunning": "Agents: {count} running",
      "agentSwitcher.main": "Main agent",
      "agentSwitcher.subagent": "Sub-agent",
@@ -3780,6 +3857,7 @@ index 9a647f9..ad033b7 100644
 +    "subagent.pushToMain": "Push to main",
 +    "subagent.pushedToMain": "Pushed to main",
 +    "subagent.pushing": "Pushing…",
++    "subagent.pushToMainRunningTooltip": "Cannot push to main while subagent is running",
 +    "subagent.pushToMainTooltip": "Push to main: completes this subagent and delivers handoff to main chat. Without pushing, the main chat will never receive results from this subagent.",
 +    "subagent.pushConfirmTitle": "Push to main chat?",
 +    "subagent.pushConfirmDescription": "Complete this subagent conversation and hand off results to the main chat.",
@@ -3791,7 +3869,7 @@ index 9a647f9..ad033b7 100644
      "agentSwitcher.current": "Current",
      "agentSwitcher.count": "{count} sub-agents",
      "agentSwitcher.runningCount": "{count} running",
-@@ -781,6 +804,9 @@ export const enLocale: LocalePlugin = {
+@@ -781,6 +805,9 @@ export const enLocale: LocalePlugin = {
      "chat.modelScopeWarning": "Model scope warning",
      "chat.modelScopeWarnings": "Model scope warnings",
      "chat.send": "Send",
@@ -3802,7 +3880,7 @@ index 9a647f9..ad033b7 100644
      "chat.askInCurrent": "Ask here",
      "chat.askInNewChat": "Ask in new chat",
 diff --git a/lib/i18n/messages/zh-CN.ts b/lib/i18n/messages/zh-CN.ts
-index 6785463..7aae62f 100644
+index 6785463..86a77a5 100644
 --- a/lib/i18n/messages/zh-CN.ts
 +++ b/lib/i18n/messages/zh-CN.ts
 @@ -51,6 +51,7 @@ export const zhCNLocale: LocalePlugin = {
@@ -3827,7 +3905,7 @@ index 6785463..7aae62f 100644
      "settings.quoteSelection": "选中文字时显示提问浮窗",
      "settings.sidebar": "侧边栏",
      "settings.filesPlacement": "文件浏览器",
-@@ -186,6 +194,21 @@ export const zhCNLocale: LocalePlugin = {
+@@ -186,6 +194,22 @@ export const zhCNLocale: LocalePlugin = {
      "agentSwitcher.titleRunning": "Agents：{count} 个运行中",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
@@ -3838,6 +3916,7 @@ index 6785463..7aae62f 100644
 +    "subagent.pushToMain": "Push to main",
 +    "subagent.pushedToMain": "已同步到主对话",
 +    "subagent.pushing": "正在同步…",
++    "subagent.pushToMainRunningTooltip": "子 Agent 正在运行中，无法推送到主对话",
 +    "subagent.pushToMainTooltip": "Push to main: 结束此子会话并将结果交接给主对话。若未推送，主对话将永远无法获取此子会话的信息。",
 +    "subagent.pushConfirmTitle": "同步并结束子对话？",
 +    "subagent.pushConfirmDescription": "结束此子对话并将交接报告发送给主对话。",
@@ -3849,7 +3928,7 @@ index 6785463..7aae62f 100644
      "agentSwitcher.current": "当前",
      "agentSwitcher.count": "{count} 个子 Agent",
      "agentSwitcher.runningCount": "{count} 个运行中",
-@@ -781,6 +804,9 @@ export const zhCNLocale: LocalePlugin = {
+@@ -781,6 +805,9 @@ export const zhCNLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型范围警告",
      "chat.modelScopeWarnings": "模型范围警告",
      "chat.send": "发送",
@@ -3860,7 +3939,7 @@ index 6785463..7aae62f 100644
      "chat.askInCurrent": "在当前对话询问",
      "chat.askInNewChat": "在新对话询问",
 diff --git a/lib/i18n/messages/zh-TW.ts b/lib/i18n/messages/zh-TW.ts
-index 0ca67a6..fe4ab57 100644
+index 0ca67a6..b46dc2d 100644
 --- a/lib/i18n/messages/zh-TW.ts
 +++ b/lib/i18n/messages/zh-TW.ts
 @@ -51,6 +51,7 @@ export const zhTWLocale: LocalePlugin = {
@@ -3885,7 +3964,7 @@ index 0ca67a6..fe4ab57 100644
      "settings.quoteSelection": "選取文字時顯示提問浮窗",
      "settings.sidebar": "側邊欄",
      "settings.filesPlacement": "檔案瀏覽器",
-@@ -186,6 +194,21 @@ export const zhTWLocale: LocalePlugin = {
+@@ -186,6 +194,22 @@ export const zhTWLocale: LocalePlugin = {
      "agentSwitcher.titleRunning": "Agents：{count} 個執行中",
      "agentSwitcher.main": "主 Agent",
      "agentSwitcher.subagent": "子 Agent",
@@ -3896,6 +3975,7 @@ index 0ca67a6..fe4ab57 100644
 +    "subagent.pushToMain": "Push to main",
 +    "subagent.pushedToMain": "已同步到主對話",
 +    "subagent.pushing": "正在同步…",
++    "subagent.pushToMainRunningTooltip": "子 Agent 正在執行中，無法推送至主對話",
 +    "subagent.pushToMainTooltip": "Push to main: 結束此子會話並將結果交接給主對話。若未推送，主對話將永遠無法獲取此子會話的資訊。",
 +    "subagent.pushConfirmTitle": "同步並結束子對話？",
 +    "subagent.pushConfirmDescription": "結束此子對話並將交接報告發送給主對話。",
@@ -3907,7 +3987,7 @@ index 0ca67a6..fe4ab57 100644
      "agentSwitcher.current": "目前",
      "agentSwitcher.count": "{count} 個子 Agent",
      "agentSwitcher.runningCount": "{count} 個執行中",
-@@ -781,6 +804,9 @@ export const zhTWLocale: LocalePlugin = {
+@@ -781,6 +805,9 @@ export const zhTWLocale: LocalePlugin = {
      "chat.modelScopeWarning": "模型範圍警告",
      "chat.modelScopeWarnings": "模型範圍警告",
      "chat.send": "傳送",
@@ -4040,10 +4120,10 @@ index 0000000..18f780a
 +});
 diff --git a/lib/optchat-bridge.ts b/lib/optchat-bridge.ts
 new file mode 100644
-index 0000000..de60e2b
+index 0000000..1435afe
 --- /dev/null
 +++ b/lib/optchat-bridge.ts
-@@ -0,0 +1,2070 @@
+@@ -0,0 +1,2076 @@
 +import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 +import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 +import { homedir } from "node:os";
@@ -5685,6 +5765,12 @@ index 0000000..de60e2b
 +    if (runInfo && !runInfo.connected) {
 +      return NextResponse.json(
 +        { success: false, error: "Push to main is only supported for user-created subagents" },
++        { status: 400 },
++      );
++    }
++    if (runInfo && runInfo.state === "running") {
++      return NextResponse.json(
++        { success: false, error: "Cannot push to main while subagent is running" },
 +        { status: 400 },
 +      );
 +    }
@@ -8670,10 +8756,10 @@ index 0000000..329ae1d
 +});
 diff --git a/lib/optchat-subagent-push-toolbar.test.mjs b/lib/optchat-subagent-push-toolbar.test.mjs
 new file mode 100644
-index 0000000..ec90bef
+index 0000000..da2c1e9
 --- /dev/null
 +++ b/lib/optchat-subagent-push-toolbar.test.mjs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,275 @@
 +import assert from "node:assert/strict";
 +import test from "node:test";
 +import fs from "node:fs";
@@ -8692,7 +8778,7 @@ index 0000000..ec90bef
 +  handleOptchatAgentPost,
 +} = await jiti.import("./optchat-bridge.ts");
 +
-+function evaluateToolbarState(session, { runningSessionIds = new Set() } = {}) {
++function evaluateToolbarState(session, { runningSessionIds = new Set(), pushingToMain = false } = {}) {
 +  const isUserSubagent = isOptchatUserSubagentSession(session);
 +  const isOptchatSubagent = isOptchatSubagentSession(session);
 +  const isMainSession = !isOptchatSubagent && isOptchatMainSession(session);
@@ -8700,19 +8786,22 @@ index 0000000..ec90bef
 +  const isSubagentRunning = Boolean(
 +    session && (
 +      runningSessionIds.has(session.id) ||
-+      session.subagentStatus === "running"
++      Boolean(session.runId && runningSessionIds.has(session.runId))
 +    )
 +  );
 +  const isSubagentCompleted = Boolean(
 +    isUserSubagent && session?.subagentStatus === "completed"
 +  );
++  const isPushDisabled = isSubagentRunning || pushingToMain;
 +
 +  return {
 +    isMainSession,
 +    isOptchatSubagent,
 +    isUserSubagent,
++    isSubagentRunning,
 +    showPushToMainButton: isUserSubagent && !isSubagentCompleted,
 +    showPushedToMainBadge: isUserSubagent && isSubagentCompleted,
++    isPushToMainDisabled: isPushDisabled,
 +  };
 +}
 +
@@ -8818,11 +8907,31 @@ index 0000000..ec90bef
 +    },
 +  };
 +
-+  // 1. User subagent while active has Push to main button
-+  const userRunningState = evaluateToolbarState(userSubagentRunning);
++  // 1. User subagent while active has Push to main button; disabled when running, enabled when waiting/idle
++  const userRunningState = evaluateToolbarState(userSubagentRunning, {
++    runningSessionIds: new Set(["user-sub-running"]),
++  });
 +  assert.equal(userRunningState.isUserSubagent, true);
 +  assert.equal(userRunningState.showPushToMainButton, true, "Active user subagent must have Push to main button");
++  assert.equal(userRunningState.isPushToMainDisabled, true, "Push to main button must NOT be active while subagent is running");
 +  assert.equal(userRunningState.showPushedToMainBadge, false);
++
++  const userWaitingState = evaluateToolbarState(userSubagentRunning, {
++    runningSessionIds: new Set(),
++  });
++  assert.equal(userWaitingState.showPushToMainButton, true);
++  assert.equal(userWaitingState.isPushToMainDisabled, false, "Push to main button must be active when subagent is idle/waiting");
++
++  // User subagent identified by runId when running
++  const userWithRunId = {
++    ...userSubagentRunning,
++    id: "session-uuid-1234",
++    runId: "run-alias-5678",
++  };
++  const userRunIdRunningState = evaluateToolbarState(userWithRunId, {
++    runningSessionIds: new Set(["run-alias-5678"]),
++  });
++  assert.equal(userRunIdRunningState.isPushToMainDisabled, true, "Must detect running state via runId");
 +
 +  // 2. User subagent once completed has Pushed to main badge
 +  const userCompletedState = evaluateToolbarState(userSubagentCompleted);
@@ -8884,15 +8993,57 @@ index 0000000..ec90bef
 +    fs.rmSync(tmp, { recursive: true, force: true });
 +  }
 +});
++
++test("backend API rejects complete command while subagent is running", async () => {
++  const tmp = fs.mkdtempSync(join(tmpdir(), "optchat-complete-running-"));
++  const runsDir = join(tmp, "profiles", "default", "runs");
++  fs.mkdirSync(runsDir, { recursive: true });
++
++  const sessionFile = join(runsDir, "test-user-running.jsonl");
++  fs.writeFileSync(sessionFile, JSON.stringify({ role: "system", text: "test" }) + "\n");
++
++  const userRunFile = join(runsDir, "user_running_1.optchat.json");
++  fs.writeFileSync(
++    userRunFile,
++    JSON.stringify({
++      id: "user_running_1",
++      task: "Active user subagent dialogue",
++      cwd: tmp,
++      started: Date.now(),
++      state: "running",
++      sessionFile,
++      connected: true,
++    }),
++  );
++
++  const prevOptchatHome = process.env.OPTCHAT_HOME;
++  process.env.OPTCHAT_HOME = tmp;
++
++  try {
++    const res = await handleOptchatAgentPost("user_running_1", { type: "complete" });
++    assert.ok(res, "handleOptchatAgentPost must return a response");
++    assert.equal(res.status, 400, "Must return HTTP 400 when subagent is currently running");
++    const data = await res.json();
++    assert.equal(data.success, false);
++    assert.match(data.error, /Cannot push to main while subagent is running/);
++  } finally {
++    if (prevOptchatHome !== undefined) {
++      process.env.OPTCHAT_HOME = prevOptchatHome;
++    } else {
++      delete process.env.OPTCHAT_HOME;
++    }
++    fs.rmSync(tmp, { recursive: true, force: true });
++  }
++});
 diff --git a/lib/optchat-subagent-selection.test.mjs b/lib/optchat-subagent-selection.test.mjs
 new file mode 100644
-index 0000000..6862a89
+index 0000000..7551ad1
 --- /dev/null
 +++ b/lib/optchat-subagent-selection.test.mjs
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,122 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
-+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 +import { join } from "node:path";
 +import { tmpdir } from "node:os";
 +import { createJiti } from "jiti";
@@ -8902,10 +9053,14 @@ index 0000000..6862a89
 +  moduleCache: false,
 +});
 +
-+const { optchatSubagentToSessionInfo } = await jiti.import("./optchat-bridge.ts");
++const {
++  optchatSubagentToSessionInfo,
++  readHeaderId,
++  subagentIdAliases,
++} = await jiti.import("./optchat-bridge.ts");
 +const { buildSessionTree } = await jiti.import("./session-tree.ts");
 +
-+test("reproduce: subagent row is NOT selected in sidebar when selectedSessionId is runId instead of headerId", () => {
++test("subagent selection: subagent row is selected when selectedSessionId matches headerId or runId", () => {
 +  const tmp = mkdtempSync(join(tmpdir(), "subagent-selection-test-"));
 +  try {
 +    const parentSessionId = "01a18777-3808-7690-af6f-a0e2fd9ffed4";
@@ -8945,26 +9100,63 @@ index 0000000..6862a89
 +
 +    const userInfo = optchatSubagentToSessionInfo(userSubagentItem, parentSessionId);
 +    assert.equal(userInfo.id, headerId, "SessionInfo id must be the headerId");
++    assert.equal(userInfo.runId, runId, "SessionInfo runId must be populated with run.id");
 +
 +    const allSessions = [mainSession, userInfo];
 +
-+    // IN BUGGY BEHAVIOR:
-+    // startOptchatSubagent returned runId ("68021ff8"), so selectedSessionId was runId:
-+    const buggyTree = buildSessionTree({
++    // Case 1: frontend has canonical headerId as selectedSessionId
++    const treeCanonical = buildSessionTree({
 +      sessions: allSessions,
 +      uiState: { sessions: {}, projects: {}, projectOrder: [] },
-+      runningIds: new Set([runId, headerId]),
++      runningIds: new Set([headerId]),
 +      unreadIds: new Set(),
-+      selectedSessionId: runId, // Buggy: frontend has runId
++      selectedSessionId: headerId,
 +      currentProject: { key: tmp, root: tmp },
 +      groupExpansion: {},
 +      moreShown: {},
 +    });
 +
-+    const buggySubagentRow = buggyTree.rows.find((r) => r.kind === "session" && r.family.root.id === headerId);
-+    assert.ok(buggySubagentRow, "Subagent row must exist in the sidebar tree");
-+    // CONFIRM REPRODUCTION OF BUG:
-+    assert.equal(buggySubagentRow.status.selected, false, "Bug: subagent row is NOT selected because selectedSessionId does not match headerId");
++    const canonicalRow = treeCanonical.rows.find((r) => r.kind === "session" && r.family.root.id === headerId);
++    assert.ok(canonicalRow, "Subagent row must exist in the sidebar tree");
++    assert.equal(canonicalRow.status.selected, true, "Subagent row must be selected when selectedSessionId matches headerId");
++
++    // Case 2: frontend has runId as selectedSessionId
++    const treeRunId = buildSessionTree({
++      sessions: allSessions,
++      uiState: { sessions: {}, projects: {}, projectOrder: [] },
++      runningIds: new Set([runId]),
++      unreadIds: new Set(),
++      selectedSessionId: runId,
++      currentProject: { key: tmp, root: tmp },
++      groupExpansion: {},
++      moreShown: {},
++    });
++
++    const runIdRow = treeRunId.rows.find((r) => r.kind === "session" && r.family.root.id === headerId);
++    assert.ok(runIdRow, "Subagent row must exist in the sidebar tree");
++    assert.equal(runIdRow.status.selected, true, "Subagent row must be selected when selectedSessionId matches runId");
++  } finally {
++    try {
++      rmSync(tmp, { recursive: true, force: true });
++    } catch {}
++  }
++});
++
++test("subagent id aliases: readHeaderId parses jsonl header and aliases map correctly", () => {
++  const tmp = mkdtempSync(join(tmpdir(), "subagent-aliases-test-"));
++  try {
++    const headerId = "01a196ca-bd61-779b-9ab2-5f6ac4b00143";
++    const runId = "68021ff8";
++    const filePath = join(tmp, "session.jsonl");
++
++    writeFileSync(filePath, JSON.stringify({ type: "session", version: 3, id: headerId, cwd: "/home/nixos" }) + "\n");
++    const parsedId = readHeaderId(filePath);
++    assert.equal(parsedId, headerId, "readHeaderId must correctly extract the header id");
++
++    subagentIdAliases.set(headerId, runId);
++    subagentIdAliases.set(runId, headerId);
++    assert.equal(subagentIdAliases.get(headerId), runId);
++    assert.equal(subagentIdAliases.get(runId), headerId);
 +  } finally {
 +    try {
 +      rmSync(tmp, { recursive: true, force: true });
@@ -10134,7 +10326,7 @@ index 2a15728..7fd80c9 100644
  }
  
 diff --git a/lib/session-tree.ts b/lib/session-tree.ts
-index d3a8db8..7ef22bb 100644
+index d3a8db8..1262ccb 100644
 --- a/lib/session-tree.ts
 +++ b/lib/session-tree.ts
 @@ -21,6 +21,7 @@ import { listSessionFamilies, type SessionFamily } from "./session-family";
@@ -10145,7 +10337,20 @@ index d3a8db8..7ef22bb 100644
  
  export type SidebarLayout = "desktop" | "mobile";
  export type SidebarRowKind =
-@@ -151,6 +152,7 @@ function isMember(family: SessionFamily, sessionId: string | null): boolean {
+@@ -141,7 +142,11 @@ function anyMemberIn(family: SessionFamily, ids: ReadonlySet<string>): boolean {
+ 
+ function isMember(family: SessionFamily, sessionId: string | null): boolean {
+   if (!sessionId) return false;
+-  return family.root.id === sessionId || family.subagents.some((session) => session.id === sessionId);
++  return (
++    family.root.id === sessionId ||
++    family.root.runId === sessionId ||
++    family.subagents.some((session) => session.id === sessionId || session.runId === sessionId)
++  );
+ }
+ 
+ /**
+@@ -151,6 +156,7 @@ function isMember(family: SessionFamily, sessionId: string | null): boolean {
   * unparsable root.modified likewise keeps the family archived.
   */
  export function isFamilyArchived(family: SessionFamily, state: SessionUiState, runningIds: ReadonlySet<string>): boolean {
@@ -10153,7 +10358,7 @@ index d3a8db8..7ef22bb 100644
    const archivedAt = finiteNumber(familyEntry(state, family.root.id)?.archivedAt);
    if (archivedAt === null) return false;
    if (anyMemberIn(family, runningIds)) return false;
-@@ -456,7 +458,13 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+@@ -456,7 +462,13 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
      const pinnedAt = (family: SessionFamily) => finiteNumber(familyEntry(uiState, family.root.id)?.pinnedAt) ?? 0;
      const sorted = pinnedFamilies
        .map((family, index) => ({ family, index }))
@@ -10168,7 +10373,7 @@ index d3a8db8..7ef22bb 100644
        .map(({ family }) => family);
      const { running, awaiting, unread } = activityCounts(sorted, input);
      rows.push({ kind: "pinned-header", key: "pinned-header", count: sorted.length, collapsed: input.pinnedCollapsed, running, awaiting, unread });
-@@ -509,9 +517,19 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+@@ -509,9 +521,19 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
      indexed.filter(({ project }) => project.pinned),
      (a, b) => compareDesc(projectPinnedAt(b.project), projectPinnedAt(a.project)) || a.index - b.index,
    );
@@ -10189,7 +10394,7 @@ index d3a8db8..7ef22bb 100644
    );
    const orderedProjects = [...pinnedProjects, ...otherProjects];
    const unorderedKeys = (band: SidebarProject[]) => band.filter((project) => !rank.has(project.key)).map((project) => project.key);
-@@ -524,7 +542,14 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
+@@ -524,7 +546,14 @@ export function buildSessionTree(input: SessionTreeInput): SessionTreeModel {
      // A gap between two groups, open or folded (#1338): headers right on the
      // rows above them read as one list.
      if (index > 0) rows.push({ kind: "spacer", key: `group-spacer:${project.key}` });
@@ -10205,7 +10410,7 @@ index d3a8db8..7ef22bb 100644
      const expanded = isGroupExpanded(project, input.groupExpansion);
      const { running, awaiting, unread } = activityCounts(groupFamilies, input);
      rows.push({ kind: "group", key: `group:${project.key}`, project, expanded, running, awaiting, unread });
-@@ -627,6 +652,7 @@ export function familiesToArchive(
+@@ -627,6 +656,7 @@ export function familiesToArchive(
    const ids: string[] = [];
    for (const family of listSessionFamilies(input.sessions)) {
      if (familyProjectKey(family) !== projectKey) continue;
@@ -10213,7 +10418,7 @@ index d3a8db8..7ef22bb 100644
      if (isFamilyArchived(family, input.uiState, input.runningIds)) continue;
      if (isFamilyPinned(family, input.uiState, input.runningIds)) continue;
      const status = familyStatus(family, input);
-@@ -675,7 +701,7 @@ export function familiesToDelete(
+@@ -675,7 +705,7 @@ export function familiesToDelete(
    const ids: string[] = [];
    let running = 0;
    for (const family of listSessionFamilies(input.sessions)) {
