@@ -2146,7 +2146,7 @@ index 14215dd..a08ca68 100644
                    e.currentTarget.style.color = soundEnabled ? "var(--text-muted)" : "var(--text-dim)";
                    e.currentTarget.style.opacity = soundEnabled ? "1" : "0.55";
 diff --git a/components/ChatWindow.tsx b/components/ChatWindow.tsx
-index 38f2e10..a9009c4 100644
+index 38f2e10..a615f63 100644
 --- a/components/ChatWindow.tsx
 +++ b/components/ChatWindow.tsx
 @@ -13,6 +13,7 @@ import { extractTurnWrittenFiles, type WrittenFile } from "@/lib/turn-written-fi
@@ -2196,8 +2196,8 @@ index 38f2e10..a9009c4 100644
    }, [addNotice, chatInputRef, newSessionCwd, onFilesUploaded, session?.cwd, t]);
  
 +  const isSubagent = isOptchatSubagentSession(session);
-+  const isTerminalSubagent = session?.subagentStatus === "completed" || session?.subagentStatus === "interrupted" || session?.subagentStatus === "failed";
-+  const isInactiveSubagent = isSubagent && (isTerminalSubagent || (!sessionRunning && !agentRunning));
++  const isTerminalSubagent = session?.subagentStatus === "completed";
++  const isInactiveSubagent = isSubagent && isTerminalSubagent;
 +
    const onDrop = useCallback((items: DroppedItem[]) => {
 +    if (typeof isInactiveSubagent !== "undefined" && isInactiveSubagent) return;
@@ -2373,10 +2373,10 @@ index 38f2e10..a9009c4 100644
                  const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices} /> : null;
 diff --git a/components/OptchatToolbar.tsx b/components/OptchatToolbar.tsx
 new file mode 100644
-index 0000000..3d1b1ca
+index 0000000..ebb481d
 --- /dev/null
 +++ b/components/OptchatToolbar.tsx
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,142 @@
 +import { useCallback, useState } from "react";
 +import type { SessionInfo } from "@/lib/types";
 +import { isOptchatMainSession, isOptchatSubagentSession } from "@/lib/optchat-shared";
@@ -2413,12 +2413,7 @@ index 0000000..3d1b1ca
 +    )
 +  );
 +  const isSubagentCompleted = Boolean(
-+    isOptchatSubagent && (
-+      selectedSession?.subagentStatus === "completed" ||
-+      selectedSession?.subagentStatus === "interrupted" ||
-+      selectedSession?.subagentStatus === "failed" ||
-+      !isSubagentRunning
-+    )
++    isOptchatSubagent && selectedSession?.subagentStatus === "completed"
 +  );
 +
 +  const handlePushSubagentToMain = useCallback(async () => {
@@ -3035,7 +3030,7 @@ index fbf4fed..ffc585e 100644
            type="button"
            className="sidebar-new-button"
 diff --git a/components/SessionTree.tsx b/components/SessionTree.tsx
-index 1780139..96f97ac 100644
+index 1780139..5b8b57f 100644
 --- a/components/SessionTree.tsx
 +++ b/components/SessionTree.tsx
 @@ -29,6 +29,7 @@ import {
@@ -3051,9 +3046,9 @@ index 1780139..96f97ac 100644
    const title = sessionRowTitle(root);
    const nowDate = new Date(now);
 +  const isSubagent = isOptchatSubagentSession(root);
-+  const isTerminalSubagent = root.subagentStatus === "completed" || root.subagentStatus === "interrupted" || root.subagentStatus === "failed";
++  const isTerminalSubagent = root.subagentStatus === "completed";
 +  const isSubagentRunning = isSubagent && !isTerminalSubagent && status.running;
-+  const isInactiveSubagent = isSubagent && !isSubagentRunning;
++  const isInactiveSubagent = isSubagent && isTerminalSubagent;
 +  const isMain = isOptchatMainSession(root);
    const className = [
      "session-tree-row session-tree-session",
@@ -7656,6 +7651,168 @@ index 0000000..936941c
 +  if (path.includes("/runs/")) return true;
 +  return false;
 +}
+diff --git a/lib/optchat-subagent-push-lock.test.mjs b/lib/optchat-subagent-push-lock.test.mjs
+new file mode 100644
+index 0000000..329ae1d
+--- /dev/null
++++ b/lib/optchat-subagent-push-lock.test.mjs
+@@ -0,0 +1,156 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import fs from "node:fs";
++import { createJiti } from "jiti";
++
++const jiti = createJiti(import.meta.url, { tsconfigPaths: true });
++const { isOptchatSubagentSession } = await jiti.import("./optchat-shared.ts");
++const { optchatSubagentToSessionInfo } = await jiti.import("./optchat-bridge.ts");
++
++// Buggy logic (before fix)
++function evaluateOldSubagentUiState(session, { sessionRunning = false, agentRunning = false, runningSessionIds = new Set() } = {}) {
++  const isSubagent = isOptchatSubagentSession(session);
++  const isTerminalSubagent = session?.subagentStatus === "completed" || session?.subagentStatus === "interrupted" || session?.subagentStatus === "failed";
++  const isInactiveSubagent = isSubagent && (isTerminalSubagent || (!sessionRunning && !agentRunning));
++
++  const isSubagentRunning = Boolean(
++    session && (
++      runningSessionIds.has(session.id) ||
++      session.subagentStatus === "running"
++    )
++  );
++  const isSubagentCompleted = Boolean(
++    isSubagent && (
++      session?.subagentStatus === "completed" ||
++      session?.subagentStatus === "interrupted" ||
++      session?.subagentStatus === "failed" ||
++      !isSubagentRunning
++    )
++  );
++
++  return {
++    isInactiveSubagent,
++    isSubagentCompleted,
++  };
++}
++
++// Fixed logic
++export function evaluateFixedSubagentUiState(session, { sessionRunning = false, agentRunning = false, runningSessionIds = new Set() } = {}) {
++  const isSubagent = isOptchatSubagentSession(session);
++  const isTerminalSubagent = session?.subagentStatus === "completed";
++  const isInactiveSubagent = isSubagent && isTerminalSubagent;
++
++  const isSubagentCompleted = Boolean(
++    isSubagent && session?.subagentStatus === "completed"
++  );
++
++  return {
++    isInactiveSubagent,
++    isSubagentCompleted,
++  };
++}
++
++test("reproduce: subagent input and push-to-main lock when agent is idle without push-to-main", () => {
++  const activeUserSubagent = {
++    id: "subagent_7c20b77e",
++    name: "[Subagent] Discuss Frontier Harness",
++    path: "/home/nixos/.optchat/profiles/default/runs/2026-11-01T10-39-15-138Z_01a196b1.jsonl",
++    subagentStatus: "running",
++  };
++
++  const oldState = evaluateOldSubagentUiState(activeUserSubagent, {
++    sessionRunning: false,
++    agentRunning: false,
++    runningSessionIds: new Set(),
++  });
++
++  // CONFIRM REPRODUCTION OF BUG:
++  assert.equal(oldState.isInactiveSubagent, true, "Old logic mistakenly locks input when idle");
++
++  const fixedState = evaluateFixedSubagentUiState(activeUserSubagent, {
++    sessionRunning: false,
++    agentRunning: false,
++    runningSessionIds: new Set(),
++  });
++
++  // CONFIRM FIX:
++  assert.equal(fixedState.isInactiveSubagent, false, "Fixed logic keeps input unlocked for ongoing dialogue");
++  assert.equal(fixedState.isSubagentCompleted, false, "Fixed logic keeps Push to main button available");
++});
++
++test("user subagent remains unlocked and active until push-to-main is performed", () => {
++  const tempSessionFile = "/tmp/test-session-user-subagent.jsonl";
++  fs.writeFileSync(tempSessionFile, JSON.stringify({ role: "system", text: "test" }) + "\n");
++
++  try {
++    // 1. User subagent created and waiting for user input (state: waiting, handoff not delivered)
++    const runWaiting = {
++      sessionId: "sub-waiting-1",
++      sessionPath: tempSessionFile,
++      run: {
++        id: "sub-waiting-1",
++        task: "User dialogue task",
++        started: 1000,
++        state: "waiting",
++        connected: true,
++      },
++    };
++    const infoWaiting = optchatSubagentToSessionInfo(runWaiting, "main-parent");
++    assert.equal(infoWaiting.subagentStatus, "running");
++
++    const uiWaiting = evaluateFixedSubagentUiState(infoWaiting, {
++      sessionRunning: false,
++      agentRunning: false,
++    });
++    assert.equal(uiWaiting.isInactiveSubagent, false, "Input must NOT be disabled while dialogue is ongoing");
++    assert.equal(uiWaiting.isSubagentCompleted, false, "Push to main button must NOT be replaced by Pushed to main");
++
++    // 2. User subagent aborted/interrupted but NOT pushed to main (handoff not delivered)
++    const runInterrupted = {
++      sessionId: "sub-interrupted-1",
++      sessionPath: tempSessionFile,
++      run: {
++        id: "sub-interrupted-1",
++        task: "User dialogue task interrupted",
++        started: 1000,
++        state: "interrupted",
++        connected: true,
++      },
++    };
++    const infoInterrupted = optchatSubagentToSessionInfo(runInterrupted, "main-parent");
++    assert.equal(infoInterrupted.subagentStatus, "interrupted");
++
++    const uiInterrupted = evaluateFixedSubagentUiState(infoInterrupted, {
++      sessionRunning: false,
++      agentRunning: false,
++    });
++    assert.equal(uiInterrupted.isInactiveSubagent, false, "Input must remain unlocked to allow user to continue dialogue");
++    assert.equal(uiInterrupted.isSubagentCompleted, false, "Push to main must remain available");
++
++    // 3. User subagent where user pushed to main (handoff delivered)
++    const runCompleted = {
++      sessionId: "sub-completed-1",
++      sessionPath: tempSessionFile,
++      run: {
++        id: "sub-completed-1",
++        task: "User dialogue task completed",
++        started: 1000,
++        ended: 2000,
++        state: "completed",
++        connected: true,
++        handoff: { reason: "complete", delivered: true },
++      },
++    };
++    const infoCompleted = optchatSubagentToSessionInfo(runCompleted, "main-parent");
++    assert.equal(infoCompleted.subagentStatus, "completed");
++
++    const uiCompleted = evaluateFixedSubagentUiState(infoCompleted, {
++      sessionRunning: false,
++      agentRunning: false,
++    });
++    assert.equal(uiCompleted.isInactiveSubagent, true, "Input MUST be locked after push to main is complete");
++    assert.equal(uiCompleted.isSubagentCompleted, true, "Toolbar MUST show Pushed to main after push to main is complete");
++  } finally {
++    try { fs.unlinkSync(tempSessionFile); } catch {}
++  }
++});
 diff --git a/lib/optchat-subagent-stream.test.mjs b/lib/optchat-subagent-stream.test.mjs
 new file mode 100644
 index 0000000..6a8d3f0
