@@ -1,5 +1,5 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index 4d2fc09..8899725 100644
+index 4d2fc09..e48b912 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
 @@ -16,18 +16,27 @@ import type { ModelChoice } from './compactor.ts';
@@ -233,10 +233,9 @@ index 4d2fc09..8899725 100644
      live.info.guidance.push(guidance); this.save(live.info);
      try {
        await live.requeueing; // Keeps the queue in the order messages were sent.
--      if (live.info.state === 'running' && !live.interruption) {
+       if (live.info.state === 'running' && !live.interruption) {
 -        const sent = await this.steer(live, text);
-+      if (live.info.state === 'running' && !live.interruption && !images?.length) {
-+        const sent = behavior === 'followUp' ? await this.followUp(live, text) : await this.steer(live, text);
++        const sent = behavior === 'followUp' ? await this.followUp(live, text, images) : await this.steer(live, text, images);
          if (sent !== undefined && sent !== text) guidance.sent = sent;
        } else { live.pendingGuidance.push(guidance); live.wake?.(); } // Waiting, paused or being interrupted: this message starts its next turn.
      }
@@ -257,7 +256,7 @@ index 4d2fc09..8899725 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -598,10 +672,17 @@ export class Children {
+@@ -598,36 +672,50 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -279,14 +278,20 @@ index 4d2fc09..8899725 100644
      }
      live.info.guidance.splice(live.info.guidance.indexOf(guidance), 1); this.save(live.info);
      return guidance.text;
-@@ -613,21 +694,28 @@ export class Children {
+   }
+   /** Pi's steer(), returning what Pi queued, which may differ from `text` (a /skill: line becomes the skill): that is what the agent receives. */
+-  private steer(live: LiveRun, text: string) {
++  private steer(live: LiveRun, text: string, images?: any[]) {
+     // One at a time, so the newest entry in Pi's queue is this one's.
+-    const sent = live.steering.then(async () => await live.session.steer(text) === 'queued' ? live.session.getSteeringMessages().at(-1) : undefined);
++    const sent = live.steering.then(async () => await live.session.steer(text, images) === 'queued' ? live.session.getSteeringMessages().at(-1) : undefined);
      live.steering = sent.catch(() => undefined);
      return sent;
    }
 -  private requeue(live: LiveRun, texts: string[]) {
 +  /** Pi's followUp(), returning what Pi queued, which may differ from `text` (a /skill: line becomes the skill): that is what the agent receives. */
-+  private followUp(live: LiveRun, text: string) {
-+    const sent = live.steering.then(async () => await live.session.followUp(text) === 'queued' ? live.session.getFollowUpMessages().at(-1) : undefined);
++  private followUp(live: LiveRun, text: string, images?: any[]) {
++    const sent = live.steering.then(async () => await live.session.followUp(text, images) === 'queued' ? live.session.getFollowUpMessages().at(-1) : undefined);
 +    live.steering = sent.catch(() => undefined);
 +    return sent;
 +  }
@@ -1015,7 +1020,7 @@ index 09c3d88..4f5e8c3 100644
  }
 +export { recoverRunFromMessages } from './resilience.ts';
 diff --git a/src/window-bridge.ts b/src/window-bridge.ts
-index bfecfbc..14df9e5 100644
+index bfecfbc..b14c4cd 100644
 --- a/src/window-bridge.ts
 +++ b/src/window-bridge.ts
 @@ -8,15 +8,15 @@ import { textContent } from './transcript.ts';
@@ -1048,7 +1053,7 @@ index bfecfbc..14df9e5 100644
  function parse(value: unknown): Frame {
    if (!record(value)) throw new Error('Invalid window message');
    const name = value.name, action = value.action, from = value.from;
-@@ -47,8 +49,15 @@ function parse(value: unknown): Frame {
+@@ -47,8 +49,17 @@ function parse(value: unknown): Frame {
      return { kind: 'reply', id: value.id, error: value.error, text: value.text };
    if (value.kind === 'request' && isAction(action)
      && (value.text === undefined || typeof value.text === 'string') && (value.cwd === undefined || typeof value.cwd === 'string')
@@ -1056,9 +1061,11 @@ index bfecfbc..14df9e5 100644
 -    return { kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd, activeOnly: value.activeOnly as boolean | undefined };
 +    && (value.activeOnly === undefined || typeof value.activeOnly === 'boolean')
 +    && (value.streamingBehavior === undefined || value.streamingBehavior === 'steer' || value.streamingBehavior === 'followUp')
-+    && (value.parentSession === undefined || typeof value.parentSession === 'string'))
++    && (value.parentSession === undefined || typeof value.parentSession === 'string')
++    && (value.images === undefined || Array.isArray(value.images)))
 +    return {
 +      kind: 'request', id: value.id, action, text: value.text, cwd: value.cwd,
++      images: Array.isArray(value.images) ? value.images : undefined,
 +      activeOnly: value.activeOnly as boolean | undefined,
 +      streamingBehavior: value.streamingBehavior as 'steer' | 'followUp' | undefined,
 +      parentSession: value.parentSession as string | undefined,
@@ -1066,7 +1073,7 @@ index bfecfbc..14df9e5 100644
    throw new Error('Invalid window message');
  }
  const SHORTENED = '\n[Display shortened; full text is saved in the transcript.]';
-@@ -118,29 +127,34 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -118,29 +129,34 @@ export async function serveWindows(directory: string, children: Children, availa
                  && (info.state === 'running' || info.state === 'waiting' || info.state === 'paused'))
                .map(info => ({ id: info.id, task: info.task.slice(0, 200), title: info.title, state: info.state })) : [];
              send({ kind: 'reply', id: frame.id, text: JSON.stringify(agents) }); return;
@@ -1110,7 +1117,7 @@ index bfecfbc..14df9e5 100644
              send({ kind: 'event', name: 'started', text: child });
            } else {
              if (!child) throw new Error('Send your first request to start a conversation');
-@@ -159,16 +173,20 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -159,16 +175,20 @@ export async function serveWindows(directory: string, children: Children, availa
                send({ kind: 'reply', id: frame.id, text: await Promise.race([interrupting, undefined]) }); return;
              }
              if (frame.action === 'withdraw') { send({ kind: 'reply', id: frame.id, text: children.withdraw(child) }); return; }
@@ -1135,7 +1142,7 @@ index bfecfbc..14df9e5 100644
                else await report(`[${child}] User message from connected window: ${frame.text}`);
              }
            }
-@@ -227,11 +245,13 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -227,11 +247,13 @@ export async function serveWindows(directory: string, children: Children, availa
          tools: working ? [...working.tools].map(([id, t]) => ({ id, name: t.name, args: t.args, output: clipOutput(t.output), started: t.started })) : [],
          // A finished child counts until its report has reached this agent, so the agent never looks idle in between.
          agents: [...children.history.records.values()].filter(run => run.parentId === child && (isActiveRun(run) || children.live(run.id))).length,
@@ -1151,7 +1158,7 @@ index bfecfbc..14df9e5 100644
          try { if (!drainMessages(finalMessages ??= children.retained(child), info)) return; }
          catch (error) { send({ kind: 'event', name: 'message', text: `Could not read the final transcript: ${errorText(error)}` }); }
          ending = true;
-@@ -242,7 +262,6 @@ export async function serveWindows(directory: string, children: Children, availa
+@@ -242,7 +264,6 @@ export async function serveWindows(directory: string, children: Children, availa
      const connection = ended.then(async () => {
        clearInterval(timer); controller.abort(); connections.delete(socket);
        await queue;
@@ -1159,19 +1166,19 @@ index bfecfbc..14df9e5 100644
      });
      track(connection);
      socket.once('close', resolve);
-@@ -285,13 +304,13 @@ export async function connectWindow(directory: string, event: (event: WindowEven
+@@ -285,13 +306,13 @@ export async function connectWindow(directory: string, event: (event: WindowEven
    });
    socket.setTimeout(0);
    return {
 -    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean } = {}) {
-+    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean; parentSession?: string } = {}) {
++    async request(action: Action, text?: string, cwd?: string, options: { timeout?: number; activeOnly?: boolean; parentSession?: string; images?: any[]; streamingBehavior?: 'steer' | 'followUp' } = {}) {
        if (socket.destroyed) throw new Error('The original Pi window is disconnected');
        if (text && text.length > 256_000) throw new Error('Connected-window messages are limited to 256,000 characters');
        const id = next++;
        return await new Promise<string | undefined>((resolve, reject) => {
          const timer = setTimeout(() => { pending.delete(id); reject(new Error('Owner response timed out; closing this connection')); socket.destroy(); }, options.timeout ?? 120_000);
 -        pending.set(id, { resolve, reject, timer }); send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly });
-+        pending.set(id, { resolve, reject, timer }); send({ kind: 'request', id, action, text, cwd, activeOnly: options.activeOnly, parentSession: options.parentSession });
++        pending.set(id, { resolve, reject, timer }); send({ kind: 'request', id, action, text, cwd, images: options.images, activeOnly: options.activeOnly, parentSession: options.parentSession, streamingBehavior: options.streamingBehavior });
        });
      },
      close() { socket.destroy(); },
