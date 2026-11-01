@@ -54,11 +54,15 @@ in {
 
   users.users.${cfg.user} = {
     isNormalUser = true;
-    extraGroups = [ "wheel" ];
+    extraGroups = [ "wheel" "docker" ];
     openssh.authorizedKeys.keys = cfg.sshAuthorizedKeys;
   };
   programs.tmux.enable = true;
   programs.nix-ld.enable = true;
+  virtualisation.docker = {
+    enable = true;
+    autoPrune.enable = true;
+  };
 
   # WSL is a distinct deployment profile. Do not change global .wslconfig.
   wsl = lib.mkIf (cfg.platform == "wsl") {
