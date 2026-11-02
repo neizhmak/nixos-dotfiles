@@ -1,7 +1,16 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index 4d2fc09..e48b912 100644
+index 4d2fc09..6e1fe7a 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
+@@ -7,7 +7,7 @@ import * as sdk from '@earendil-works/pi-coding-agent';
+ import type { AgentMessage } from '@earendil-works/pi-agent-core';
+ import { StringEnum, type Api, type Model } from '@earendil-works/pi-ai';
+ import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
+-import { windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
++import { windowHandoff, CONNECTED, CONNECTED_SUBAGENT, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
+ import { memoryTools } from './tools.ts';
+ import { searchTool } from './core/tools.ts';
+ import { VIEW } from './core/memory.ts';
 @@ -16,18 +16,27 @@ import type { ModelChoice } from './compactor.ts';
  import { cachePayload } from './core/cache.ts';
  import { CUT_OFF, reportHead, RunHistory, isRunning, transition, sessionMessages, savedSession, undelivered, sentText, type Guidance, type RunInfo, type RunState, type FinishReason } from './runs.ts';
@@ -66,7 +75,58 @@ index 4d2fc09..e48b912 100644
          const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
          launched.push(live); this.save(info); this.running.set(id, live);
          this.launching--; reserved--;
-@@ -403,14 +416,32 @@ export class Children {
+@@ -337,7 +350,7 @@ export class Children {
+         // Same prompt as the main agent (AGENTS.md files, skills, cwd); only the OptChat preamble differs.
+         // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
+         pi.on('before_agent_start', event => {
+-          event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
++          event.systemPromptOptions.customPrompt = allowSearch(`${connected ? CONNECTED_SUBAGENT : SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
+           event.systemPromptOptions.sections.instructions = [this.instructions(), delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
+           refreshContextFiles(event.systemPromptOptions);
+         });
+@@ -350,9 +363,16 @@ export class Children {
+       }],
+     });
+     await loader.reload();
++    const hasParent = parentId !== undefined;
++    const allowParentTool = !connected || hasParent;
+     const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
+       model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
+-      customTools: [...memoryTools(() => this.memory, run => this.transcript(run, id)), ...(memorySearch ? [searchTool(() => this.memory)] : []), ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []), this.parentTool(id, parentId, connected)],
++      customTools: [
++        ...memoryTools(() => this.memory, run => this.transcript(run, id)),
++        ...(memorySearch ? [searchTool(() => this.memory)] : []),
++        ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []),
++        ...(allowParentTool ? [this.parentTool(id, parentId, connected)] : []),
++      ],
+       excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
+     });
+     // Callers track the session only after this returns: clean up here if its extensions fail to start.
+@@ -379,6 +399,7 @@ export class Children {
+       parameters: Type.Object({ message: Type.String() }), execute: async (_id: string, args: { message: string }) => {
+         const message = args.message.trim();
+         if (!message) throw new Error('Message is empty.');
++        if (connected && !parentId) throw new Error('Connected user subagents cannot message the main agent.');
+         const text = `${reportHead(this.history.records.get(id) ?? { id })} ${connected ? 'Connected agent message' : 'Message from subagent (still running)'}: ${message}`;
+         if (!await this.toParent(parentId, text)) throw new Error('Your parent is no longer running.');
+         return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
+@@ -387,7 +408,14 @@ export class Children {
+   }
+   /** A mid-run message to a child's parent: false if that parent is no longer running. */
+   private async toParent(parentId: string | undefined, text: string) {
+-    if (!parentId) { await this.report(text); return true; }
++    if (!parentId) {
++      if (this.settings.silentUserSubagents) {
++        this.memory.append('work', text);
++        return true;
++      }
++      await this.report(text);
++      return true;
++    }
+     const parent = this.running.get(parentId);
+     if (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state)) return false;
+     if (parent.info.state === 'running') await this.steer(parent, text);
+@@ -403,14 +431,32 @@ export class Children {
      try { session.dispose(); } catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
    }
    private directChildren(id: string) { return [...this.running.values()].filter(c => c.info.parentId === id); }
@@ -102,7 +162,7 @@ index 4d2fc09..e48b912 100644
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -441,23 +472,56 @@ export class Children {
+@@ -441,23 +487,56 @@ export class Children {
            continue;
          }
          const paused = info.state === 'paused';
@@ -163,7 +223,7 @@ index 4d2fc09..e48b912 100644
            continue;
          }
          const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-@@ -473,8 +537,14 @@ export class Children {
+@@ -473,8 +552,14 @@ export class Children {
        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
          : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
      } catch (error) {
@@ -180,7 +240,7 @@ index 4d2fc09..e48b912 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -483,13 +553,13 @@ export class Children {
+@@ -483,13 +568,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -197,7 +257,7 @@ index 4d2fc09..e48b912 100644
            if (unread.length) info.handoff.unread = unread;
            transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
            this.save(info);
-@@ -501,10 +571,13 @@ export class Children {
+@@ -501,10 +586,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -214,7 +274,7 @@ index 4d2fc09..e48b912 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -545,26 +618,26 @@ export class Children {
+@@ -545,26 +633,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
@@ -246,7 +306,7 @@ index 4d2fc09..e48b912 100644
    }
    /**
     * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
-@@ -581,7 +654,8 @@ export class Children {
+@@ -581,7 +669,8 @@ export class Children {
      live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
      const texts = new Set(guidance.map(sentText));
      // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
@@ -256,7 +316,7 @@ index 4d2fc09..e48b912 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -598,36 +672,50 @@ export class Children {
+@@ -598,36 +687,50 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -322,7 +382,7 @@ index 4d2fc09..e48b912 100644
        if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
        const parent = this.running.get(run.parentId);
        throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -644,24 +732,24 @@ export class Children {
+@@ -644,24 +747,24 @@ export class Children {
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
@@ -354,7 +414,7 @@ index 4d2fc09..e48b912 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -669,35 +757,14 @@ export class Children {
+@@ -669,35 +772,14 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
@@ -396,7 +456,7 @@ index 4d2fc09..e48b912 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -705,11 +772,13 @@ export class Children {
+@@ -705,11 +787,13 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -411,7 +471,7 @@ index 4d2fc09..e48b912 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -758,7 +827,11 @@ export class Children {
+@@ -758,7 +842,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -424,7 +484,7 @@ index 4d2fc09..e48b912 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -812,8 +885,11 @@ export class Children {
+@@ -812,8 +900,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -438,7 +498,7 @@ index 4d2fc09..e48b912 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -852,8 +928,12 @@ export class Children {
+@@ -852,8 +943,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -558,6 +618,37 @@ index a1232c9..dc00adf 100644
        // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
        const refresh = refreshPoint(run, keep, refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt)));
        if (refresh) {
+diff --git a/src/prompts.ts b/src/prompts.ts
+index 392f5ca..dd23cf9 100644
+--- a/src/prompts.ts
++++ b/src/prompts.ts
+@@ -41,6 +41,17 @@ Be aware of time. When your task is long, tell OptChat how far you are with
+ tell_parent. Before you wait on something slow, such as CI, say so the same
+ way ("pushed, now watching CI until it passes"), so OptChat can go on
+ without you, then watch it.`;
++export const CONNECTED_SUBAGENT = `You are an AI agent speaking directly with the user in a connected window.
++Do the user's tasks yourself, with your tools, following the user's instructions at the end of this
++prompt: they say who the user is, how their files are organized and how
++they want work done.
++
++Your first message holds the view below, then the user's initial task. The view shows
++what has happened in the workspace: what the user wants, decided and taught. Use it as
++context only, and converse directly with the user across requests.
++
++Be aware of time. Never block in a single command for too long; keep the user informed
++of progress in your replies.`;
+ 
+ // Subagent instructions, joined after the user's own (AGENTS.md etc.): one of the two delegation paragraphs,
+ // then STEERABLE, then the connected or plain tell_parent paragraph.
+@@ -48,7 +59,7 @@ export const delegation = (maxAgents: number, choice: ModelChoice) => `You may d
+ export const NO_DELEGATION = 'You are at the maximum delegation depth. Complete your task with your own tools.';
+ /** Pi hands steering to a run only between tool calls, so one long command keeps the parent and the user from reaching it. */
+ export const STEERABLE = 'Never block in a single command for more than about 60 seconds. To wait for something, poll in short separate tool calls (for example one `sleep 30` per call), so messages from your parent or the user can reach you between calls.';
+-export const CONNECTED = 'You are speaking directly with the user in a connected window. Continue this conversation across requests. Use tell_parent for questions or findings the main agent needs now. A handoff will be generated when the user completes or disconnects the window.';
++export const CONNECTED = 'You are speaking directly with the user in a connected window. Continue this conversation across requests.';
+ export const NOT_CONNECTED = 'Use tell_parent only when your parent needs something now (a blocking question, an important early finding, or when asked to). Your final answer is delivered automatically; do not repeat it with tell_parent.';
+ 
+ // The message a subagent is resumed with after a Pi restart cut it off.
 diff --git a/src/resilience.ts b/src/resilience.ts
 new file mode 100644
 index 0000000..f74ebfa
