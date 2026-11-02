@@ -103,11 +103,11 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
       ${pkgs.jq}/bin/jq -n \
         --arg shell "${pkgs.xonsh}/bin/xonsh" \
-        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh"] }' > "$PI_CODING_AGENT_DIR/settings.json"
+        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh", "+codemode"], codemode: { mode: "on" } }' > "$PI_CODING_AGENT_DIR/settings.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
     else
       tmp_settings=$(mktemp)
-      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = ["-bash", "+xonsh"]' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
+      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = (if (.defaultTools // []) | index("+codemode") then .defaultTools else ((.defaultTools // ["-bash", "+xonsh"]) + ["+codemode"]) end) | .codemode.mode = "on"' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
         mv "$tmp_settings" "$PI_CODING_AGENT_DIR/settings.json"
         chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
       else
@@ -186,12 +186,12 @@ in {
       if [ ! -e "$agent_dir/settings.json" ]; then
         ${pkgs.jq}/bin/jq -n \
           --arg shell "${pkgs.xonsh}/bin/xonsh" \
-          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh"] }' > "$agent_dir/settings.json"
+          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh", "+codemode"], codemode: { mode: "on" } }' > "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
       else
         tmp_settings=$(mktemp)
-        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = ["-bash", "+xonsh"]' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
+        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = (if (.defaultTools // []) | index("+codemode") then .defaultTools else ((.defaultTools // ["-bash", "+xonsh"]) + ["+codemode"]) end) | .codemode.mode = "on"' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
           mv "$tmp_settings" "$agent_dir/settings.json"
           ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
           ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
