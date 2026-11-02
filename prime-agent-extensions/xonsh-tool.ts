@@ -57,15 +57,35 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerTool(xonshTool);
 
-  // Deactivate bash and activate xonsh on session start
-  pi.on("session_start", async () => {
+  const ensureTools = () => {
     const active = pi.getActiveTools();
-    if (active.includes("bash")) {
-      const filtered = active.filter((name: string) => name !== "bash");
-      if (!filtered.includes("xonsh")) filtered.push("xonsh");
-      pi.setActiveTools(filtered);
-    } else if (!active.includes("xonsh")) {
-      pi.setActiveTools([...active, "xonsh"]);
+    let updated = [...active];
+    if (updated.includes("bash")) {
+      updated = updated.filter((name: string) => name !== "bash");
     }
+    if (!updated.includes("xonsh")) {
+      updated.push("xonsh");
+    }
+    if (!updated.includes("codemode")) {
+      const all = pi.getAllTools();
+      if (all.some((t: any) => t.name === "codemode")) {
+        updated.push("codemode");
+      }
+    }
+    if (
+      updated.length !== active.length ||
+      updated.some((name, i) => name !== active[i])
+    ) {
+      pi.setActiveTools(updated);
+    }
+  };
+
+  // Deactivate bash and activate xonsh and codemode on session start and turn start
+  pi.on("session_start", async () => {
+    ensureTools();
+  });
+
+  pi.on("before_agent_start", async () => {
+    ensureTools();
   });
 }
