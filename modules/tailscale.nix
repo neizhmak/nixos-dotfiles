@@ -33,7 +33,7 @@ in {
       Restart = "on-failure";
       RestartSec = "30s";
       TimeoutStartSec = 120;
-      ExecStart = "${pkgs.python3}/bin/python3 ${reconcile} --tailscale ${lib.getExe ts} funnel --backend http://127.0.0.1:${toString cfg.codePort} --https-port ${toString cfg.funnelPort} --route http://127.0.0.1:30141 10000";
+      ExecStart = "${pkgs.python3}/bin/python3 ${reconcile} --tailscale ${lib.getExe ts} funnel --backend http://127.0.0.1:${toString cfg.codePort} --https-port ${toString cfg.funnelPort} --route http://127.0.0.1:30141 10000 --route http://127.0.0.1:8765 8443";
     };
   };
   systemd.timers.tailscale-funnel = {
