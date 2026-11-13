@@ -18,6 +18,7 @@ in {
     ./prime-agent.nix
     ./modules/pi.nix
     ./modules/pi-web.nix
+    ./modules/antigravity-relay.nix
   ]
   ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
   ++ lib.optional (builtins.pathExists ./hardware-configuration.nix) ./hardware-configuration.nix;
