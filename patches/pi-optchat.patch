@@ -1,22 +1,34 @@
 diff --git a/src/agents.ts b/src/agents.ts
-index 4d2fc09..6e1fe7a 100644
+index 4d2fc09..c982858 100644
 --- a/src/agents.ts
 +++ b/src/agents.ts
-@@ -7,7 +7,7 @@ import * as sdk from '@earendil-works/pi-coding-agent';
+@@ -1,33 +1,44 @@
+ import { randomUUID } from 'node:crypto';
+-import { existsSync, readFileSync, statSync } from 'node:fs';
++import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+ import { join, dirname, resolve } from 'node:path';
+ import { homedir } from 'node:os';
+ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager, getAgentDir, type AgentSession, type AgentSessionEvent, type ExtensionAPI, type InlineExtension, type ModelRegistry } from '@earendil-works/pi-coding-agent';
+ import * as sdk from '@earendil-works/pi-coding-agent';
  import type { AgentMessage } from '@earendil-works/pi-agent-core';
  import { StringEnum, type Api, type Model } from '@earendil-works/pi-ai';
- import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
+-import { allowSearch, SEARCH_DOC, VIEW_DOC } from './core/prompts.ts';
 -import { windowHandoff, CONNECTED, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
++import { allowSearch, SEARCH_DOC, VIEW_DOC, TURN_REFRESHED } from './core/prompts.ts';
 +import { windowHandoff, CONNECTED, CONNECTED_SUBAGENT, cutOffChildren, delegation, NO_DELEGATION, NOT_CONNECTED, RESTARTED, STEERABLE, SUBAGENT } from './prompts.ts';
  import { memoryTools } from './tools.ts';
  import { searchTool } from './core/tools.ts';
  import { VIEW } from './core/memory.ts';
-@@ -16,18 +16,27 @@ import type { ModelChoice } from './compactor.ts';
+-import type { Memory } from './memory.ts';
+-import type { ModelChoice } from './compactor.ts';
++import { Memory } from './memory.ts';
++import { createCompressor, type ModelChoice } from './compactor.ts';
  import { cachePayload } from './core/cache.ts';
  import { CUT_OFF, reportHead, RunHistory, isRunning, transition, sessionMessages, savedSession, undelivered, sentText, type Guidance, type RunInfo, type RunState, type FinishReason } from './runs.ts';
  import { UsageLedger } from './usage.ts';
 -import { fullChat, refreshFraction, textContent } from './transcript.ts';
-+import { fullChat, refreshFraction, reportReceipt, textContent } from './transcript.ts';
++import { asUser, buildContext, fullChat, logMessage, recoverRunFromMessages, refreshFraction, reportReceipt, textContent } from './transcript.ts';
++import { boundedMessage, refreshBudget, refreshPoint, refreshedRun } from './core/messages.ts';
  import { Type, type Static } from 'typebox';
  import { result } from './core/tools.ts';
  import { handoffText, withUndelivered, type HandoffEvidence } from './handoff.ts';
@@ -34,13 +46,28 @@ index 4d2fc09..6e1fe7a 100644
  
  export interface LiveRun {
    session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
++  subagentMemory?: Memory;
    tools: Map<string, { name: string; args: unknown; output?: unknown; started: number }>;
    pendingReports: string[]; pendingGuidance: Guidance[]; wake?: () => void; completion?: Promise<void>; primed?: Promise<unknown>;
 +  continuation?: boolean;
    /** Set by the user's interrupt: the queued guidance the run continues with once its current step is aborted; with none, it pauses. */
    interruption?: Guidance[];
    /** Guidance just handed to session.prompt(): the next user message is it, as Pi may rewrite the text (a /skill: line becomes the skill). */
-@@ -81,7 +90,8 @@ const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS
+@@ -51,6 +62,7 @@ const STOPPED: Record<StopCause, string> = {
+ };
+ const stoppedReport = (cause: StopCause, text = '') => `${STOPPED[cause]}${text ? `\n\nIts last message before the stop:\n${text}` : ''}`;
+ interface Options { parentSession?: string; usage?: UsageLedger; createSession?: typeof createAgentSession;
++  customTools?: any[];
+   /** Names of the built-in extensions the main session loaded (see `loadedBuiltins`). */
+   builtins?: () => Iterable<string>;
+   /** Journals the reports a main-agent spawn has so far while its other children still run (none: the batch was delivered), so a crash cannot lose them. */
+@@ -76,12 +88,14 @@ const packageName = (path: string): string | undefined => {
+ /** A task's cwd may start with `~` and may be relative to the spawning agent's directory. */
+ export const taskDirectory = (cwd: string, path = '.', windows = process.platform === 'win32') =>
+   resolve(cwd, path.replace(windows ? /^~(?=$|[\\/])/ : /^~(?=$|\/)/, homedir()));
++const resolveDir = (dir: string) => (globalThis as any).__PI_OPTCHAT_RESOLVE_DIR__?.(dir) ?? dir;
+ const TITLE_DOC = 'Short label shown to the user, e.g. "Fix steering bug"';
+ const CWD_DOC = 'Project directory the subagent works in (~ allowed); its AGENTS.md files load from there. Defaults to your current directory.';
  /** The spawn tools' tasks. What a task leaves out of model and thinking is the profile's subagent choice. */
  export const TASKS = Type.Array(Type.Object({ task: Type.String(), title: Type.Optional(Type.String({ description: TITLE_DOC })), cwd: Type.Optional(Type.String({ description: CWD_DOC })),
    model: Type.Optional(Type.String({ description: 'Leave unset for the profile\'s subagent model (named in your instructions). Set only when the user asks for a model, as provider/id from models().' })),
@@ -50,7 +77,19 @@ index 4d2fc09..6e1fe7a 100644
  export type Task = Static<typeof TASKS>[number];
  /** The tool beside spawn that lists what a task's `model` may be. */
  export const modelsTool = (children: () => Children) => ({ name: 'models', label: 'List models',
-@@ -266,9 +276,11 @@ export class Children {
+@@ -240,7 +254,10 @@ export class Children {
+     return `Started: ${ids.join(', ')}. ${grouped && ids.length > 1 ? 'Their reports will arrive together, as one message, once all of them have finished.' : 'Reports will arrive automatically.'}`;
+   }
+   private async launch(tasks: Task[], cwd: string, signal: AbortSignal | undefined, parentId: string | undefined, connected = false) {
+-    for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) if (!existsSync(directory) || !statSync(directory).isDirectory()) throw new Error(`No such directory: ${directory}`);
++    for (const directory of tasks.map(t => taskDirectory(cwd, t.cwd))) {
++      const realDir = resolveDir(directory);
++      if (!existsSync(realDir) || !statSync(realDir).isDirectory()) throw new Error(`No such directory: ${directory}`);
++    }
+     const profile = this.choice();
+     const runs = tasks.map(task => {
+       const name = task.model ?? `${profile.provider}/${profile.model}`, model = this.find(name);
+@@ -266,9 +283,12 @@ export class Children {
      // Siblings on one model and directory send the same system prompt, tools and view. Anthropic can't read a cache entry
      // still being written, so their first requests wait until the first sibling starts answering and read its entry instead.
      const [first] = launched, answered = launched.length > 1 && first.session.model?.api === 'anthropic-messages' ? answering(first.session) : undefined;
@@ -60,57 +99,240 @@ index 4d2fc09..6e1fe7a 100644
 +      const taskImages = runs[i]?.images;
        live.batch = batch;
 -      const work = this.execute(live, `${view}\n\nYour task:\n${live.info.task}`).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
-+      const work = this.execute(live, `${view}\n\nYour task:\n${live.info.task}`, taskImages).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
++      const taskPrompt = live.subagentMemory ? `Your task:\n${live.info.task}` : `${view}\n\nYour task:\n${live.info.task}`;
++      const work = this.execute(live, taskPrompt, taskImages).catch(error => this.warn(`Subagent completion failed: ${String(error)}`))
          .finally(() => { this.completions.delete(work); this.changed(); });
        if (live === first && answered) for (const sibling of launched.slice(1)) if ((['model', 'thinking', 'cwd'] as const).every(k => sibling.info[k] === first.info[k])) sibling.primed = Promise.race([answered, work]);
        this.completions.add(work);
-@@ -298,8 +310,9 @@ export class Children {
-           sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
+@@ -294,13 +314,16 @@ export class Children {
+         signal?.throwIfAborted();
+         if (cancelled()) throw new Error('Parent or profile is stopping.');
+         const id = randomUUID().slice(0, 8), directory = taskDirectory(cwd, task.cwd);
+-        const session = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking,
+-          sessionManager: SessionManager.create(directory, join(this.profileDirectory, 'runs')) });
++        const runsDir = join(this.profileDirectory, 'runs');
++        mkdirSync(runsDir, { recursive: true, mode: 0o700 });
++        const { session, subagentMemory } = await this.open({ id, directory, depth, parentId, connected, model: task.model, thinking: task.thinking,
++          sessionManager: SessionManager.create(directory, runsDir) });
          // One short line without brackets, so the `[id · title]` head of its reports stays parseable and small.
          const title = oneLine(task.title ?? '').replace(/[[\]]/g, '').trim().slice(0, 128).trimEnd();
 +        const parentSession = resolveParentSession(this.options.parentSession, parentId ? this.running.get(parentId) : undefined);
          const info: RunInfo = { id, task: task.task, ...(title ? { title } : {}), cwd: directory, model: `${task.model.provider}/${task.model.id}`, thinking: session.thinkingLevel,
 -          parentSession: this.options.parentSession ?? '', parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
+-        const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
 +          parentSession, parentId, depth, sessionFile: session.sessionFile, started: Date.now(), state: 'running', guidance: [], ...(connected ? { connected: true } : {}) };
-         const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
++        const live: LiveRun = { session, info, subagentMemory, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
          launched.push(live); this.save(info); this.running.set(id, live);
          this.launching--; reserved--;
-@@ -337,7 +350,7 @@ export class Children {
+         session.subscribe(event => this.observe(live, event));
+@@ -309,8 +332,8 @@ export class Children {
+       }
+     } catch (error) {
+       for (const child of launched) {
+-        await this.shutdown(child.session); // Extensions such as MCP close their connections and stop their server processes.
+-        this.dispose(child.session); this.running.delete(child.info.id);
++        await this.shutdown(child.session, child.subagentMemory); // Extensions such as MCP close their connections and stop their server processes.
++        this.dispose(child.session, child.subagentMemory); this.running.delete(child.info.id);
+         transition(child.info, 'failed'); child.info.ended = Date.now(); child.info.report = `Launch failed: ${String(error)}`;
+         if (child.info.connected) child.info.handoff = { reason: signal?.aborted ? 'disconnected' : 'failed' };
+         this.save(child.info);
+@@ -323,24 +346,130 @@ export class Children {
+   /** Builds a child session with the same prompt, tools and extensions whether it is new or resumed. */
+   private async open(o: { id: string; directory: string; depth: number; parentId?: string; connected: boolean; model: Model<Api>;
+     thinking?: ModelChoice['thinking']; sessionManager: SessionManager }) {
+-    const { id, directory, depth, parentId, connected } = o;
++    const { id, depth, parentId, connected } = o;
++    const directory = resolveDir(o.directory);
+     const { subagentLevels, maxAgents, memorySearch } = this.settings, delegates = depth < subagentLevels;
++    const useSubagentTreeMemory = Boolean(this.settings.subagentTreeMemory ?? (globalThis as any).__PI_OPTCHAT_SUBAGENT_TREE_MEMORY__);
++    const parentLive = parentId ? this.running.get(parentId) : undefined;
++    const parentMem = parentLive?.subagentMemory ?? this.memory;
++    const parentSession = resolveParentSession(this.options.parentSession, parentLive);
++
++    let subagentMemory: Memory | undefined;
++    if (useSubagentTreeMemory) {
++      const subagentMemoryDir = join(this.profileDirectory, 'runs', `${id}.memory`);
++      mkdirSync(subagentMemoryDir, { recursive: true, mode: 0o700 });
++      const compactorModel = o.model;
++      const compactorThinking = o.thinking;
++      const compressor = createCompressor(
++        this.registry,
++        () => ({
++          provider: compactorModel.provider,
++          model: compactorModel.id,
++          thinking: compactorThinking ?? this.choice().thinking,
++        }),
++        {
++          onUsage: msg => {
++            this.options.usage?.compression(msg, 'compactor', parentSession);
++          },
++          accepted: () => (this.settings as any).summaryAcceptBytes,
++        }
++      );
++      subagentMemory = await Memory.fork(parentMem, subagentMemoryDir, compressor, {
++        warn: this.warn,
++        budget: VIEW,
++        jobs: (this.settings as any).jobs ?? 8,
++      });
++    }
+     // The user's settings list their installed packages; a copy in memory keeps the child from writing them back.
+     const settingsManager = SettingsManager.inMemory({ ...SettingsManager.create(directory, getAgentDir()).getSettings(),
+       compaction: subagentCompaction(o.model.contextWindow, refreshFraction(this.settings.refreshAt)), cacheWarming: 'off' });
++    const noExtensions = Boolean((this.options as any).noExtensions ?? (globalThis as any).__PI_OPTCHAT_NO_EXTENSIONS__);
+     const loader = new DefaultResourceLoader({ cwd: directory, agentDir: getAgentDir(), settingsManager,
++      noExtensions,
+       noPromptTemplates: true,
+       extensionsOverride: base => ({ ...base, extensions: base.extensions.filter(e => !isOptchat(e.resolvedPath)) }),
+       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
+         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
+         if (provider) pi.registerProvider(o.model.provider, provider);
++        const native = (this.registry as any).getRegisteredNativeProvider?.(o.model.provider);
++        if (native) pi.registerProvider(native);
++
++        let subagentRun: AgentMessage[] = [];
++        let subagentLogged = 0;
++        let subagentKeep = 0;
++        let subagentView: string | undefined;
++
++        const flushSubagent = () => {
++          if (!subagentMemory) return;
++          while (subagentLogged < subagentRun.length) {
++            const message = subagentRun[subagentLogged];
++            logMessage(subagentMemory, message);
++            subagentLogged++;
++          }
++        };
++
++        // If subagent tree memory is enabled, cancel Pi's naive linear compaction so OptChat tree memory controls context
++        if (subagentMemory) {
++          pi.on('session_before_compact', () => ({ cancel: true }));
++        }
++
          // Same prompt as the main agent (AGENTS.md files, skills, cwd); only the OptChat preamble differs.
          // Read every run, so edits reach a live child's next run (after a pause, or a connected window's next message); Pi sends only the changed sections.
          pi.on('before_agent_start', event => {
 -          event.systemPromptOptions.customPrompt = allowSearch(`${SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
-+          event.systemPromptOptions.customPrompt = allowSearch(`${connected ? CONNECTED_SUBAGENT : SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}`, memorySearch);
++          const preamble = subagentMemory ? `${connected ? CONNECTED_SUBAGENT : SUBAGENT}\n\n${VIEW_DOC}${memorySearch ? SEARCH_DOC : ''}` : (connected ? CONNECTED_SUBAGENT : SUBAGENT);
++          event.systemPromptOptions.customPrompt = allowSearch(preamble, memorySearch);
            event.systemPromptOptions.sections.instructions = [this.instructions(), delegates ? delegation(maxAgents, this.choice()) : NO_DELEGATION, STEERABLE, connected ? CONNECTED : NOT_CONNECTED].filter(Boolean).join('\n\n');
            refreshContextFiles(event.systemPromptOptions);
          });
-@@ -350,9 +363,16 @@ export class Children {
++
++        if (subagentMemory) {
++          pi.on('message_end', async event => {
++            const bounded = boundedMessage(event.message);
++            const message = asUser(bounded);
++            subagentRun.push(message);
++            if (subagentView !== undefined) {
++              flushSubagent();
++            }
++            if (bounded !== event.message) return { message: bounded };
++          });
++
++          pi.on('context_with_system', async (event, ctx) => {
++            try {
++              if (!subagentRun.some(m => m.role === 'user')) {
++                subagentRun = recoverRunFromMessages(event.messages);
++                subagentLogged = subagentRun.length;
++              }
++              if (subagentView === undefined) {
++                await subagentMemory!.settle(ctx.signal);
++                subagentView = subagentMemory!.render();
++                flushSubagent();
++              }
++              const refresh = refreshPoint(subagentRun, subagentKeep, refreshBudget(ctx.model?.contextWindow, refreshFraction(this.settings.refreshAt)));
++              if (refresh) {
++                const { cut } = refresh;
++                flushSubagent();
++                await subagentMemory!.settle(ctx.signal);
++                subagentView = subagentMemory!.render();
++                subagentKeep = cut;
++              }
++              const prompt = ctx.getSystemPrompt();
++              const messages = buildContext(event.messages, refreshedRun(subagentRun, subagentKeep, TURN_REFRESHED), subagentView, prompt);
++              return { messages };
++            } catch (err) {
++              this.warn(`Subagent context error for ${id}: ${String(err)}`);
++            }
++          });
++
++          pi.on('agent_settled', async () => {
++            flushSubagent();
++          });
++
++          pi.on('session_shutdown', async () => {
++            flushSubagent();
++            await subagentMemory!.close();
++          });
++        }
++
+         pi.on('before_provider_request', async (event, ctx) => {
+           // Set by launch for a sibling's first request; a stop or an interrupt aborts the request, which ends the wait.
+           const live = this.running.get(id), primed = live?.primed;
+@@ -350,18 +479,33 @@ export class Children {
        }],
      });
      await loader.reload();
 +    const hasParent = parentId !== undefined;
 +    const allowParentTool = !connected || hasParent;
++    const subagentCustomTools = this.options.customTools ?? (globalThis as any).__PI_OPTCHAT_SUBAGENT_TOOLS__ ?? [];
++    const modelRuntime = (this.options as any).modelRuntime ?? (this.registry as any).runtime ?? (globalThis as any).__PI_OPTCHAT_MODEL_RUNTIME__;
++    const toolsOnly = Boolean((globalThis as any).__PI_OPTCHAT_SUBAGENT_TOOLS_ONLY__);
++    const activeMemory = subagentMemory ?? this.memory;
++    const allCustomTools = [
++      ...subagentCustomTools,
++      ...(toolsOnly ? [] : memoryTools(() => activeMemory, run => this.transcript(run, id))),
++      ...(toolsOnly || !memorySearch ? [] : [searchTool(() => activeMemory)]),
++      ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []),
++      ...(allowParentTool ? [this.parentTool(id, parentId, connected)] : []),
++    ];
      const { session } = await (this.options.createSession ?? createAgentSession)({ cwd: directory, resourceLoader: loader, settingsManager,
        model: o.model, thinkingLevel: o.thinking, sessionManager: o.sessionManager,
 -      customTools: [...memoryTools(() => this.memory, run => this.transcript(run, id)), ...(memorySearch ? [searchTool(() => this.memory)] : []), ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []), this.parentTool(id, parentId, connected)],
-+      customTools: [
-+        ...memoryTools(() => this.memory, run => this.transcript(run, id)),
-+        ...(memorySearch ? [searchTool(() => this.memory)] : []),
-+        ...(delegates ? [...this.delegationTools(id, directory, subagentLevels, maxAgents), modelsTool(() => this)] : []),
-+        ...(allowParentTool ? [this.parentTool(id, parentId, connected)] : []),
-+      ],
++      ...(modelRuntime ? { modelRuntime } : {}),
++      customTools: allCustomTools,
++      ...(toolsOnly ? { tools: allCustomTools.map(t => t.name) } : {}),
        excludeTools: delegates ? [] : ['spawn', 'tell', 'models'],
      });
      // Callers track the session only after this returns: clean up here if its extensions fail to start.
-@@ -379,6 +399,7 @@ export class Children {
+     try { await session.bindExtensions({}); }
+-    catch (error) { await this.shutdown(session); this.dispose(session); throw error; }
+-    return session;
++    catch (error) { await this.shutdown(session, subagentMemory); this.dispose(session, subagentMemory); throw error; }
++    return { session, subagentMemory };
+   }
+   private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
+-    return [{ name: 'spawn', label: 'Delegate task', description: `Delegate parts of your task. Results arrive automatically after this run; never poll or sleep waiting. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
++    return [{ name: 'spawn', label: 'Delegate task', description: `Delegate substantial, self-contained missions to independent subagents; never spawn for trivial one-off commands (such as ls or cat). Do not blindly trust completion claims: critically verify reported outcomes. Results arrive automatically after this run; never poll or sleep waiting. Subagents work independently and report concise summaries upon completion. models() lists the ids a task's model may name. Maximum depth ${levels} and ${maxAgents} active agents per profile.`,
+       parameters: Type.Object({ tasks: TASKS }),
+       execute: async (_id: string, args: { tasks: Task[] }, signal?: AbortSignal) => result(await this.start(args.tasks, cwd, signal, parentId)),
+     }, { name: 'tell', label: 'Guide child', description: 'Send guidance to one of your direct children. A finished child is resumed with its earlier conversation, and its new report arrives automatically.',
+@@ -374,20 +518,37 @@ export class Children {
+   }
+   /** Lets a child message its parent mid-run, the way tell lets the parent guide it. */
+   private parentTool(id: string, parentId: string | undefined, connected: boolean) {
++    let callCount = 0;
++    const maxCalls = this.settings.parentMessageQuota ?? 3;
++    const maxChars = this.settings.parentMessageLimit ?? 500;
+     return { name: 'tell_parent', label: parentId ? 'Message parent agent' : 'Message main agent',
+-      description: `Send ${parentId ? 'your parent agent' : 'the main agent'} a question or important finding while you keep working. Its reply can arrive as guidance; continue useful work instead of polling. Your final answer is delivered automatically.`,
++      description: `Send ${parentId ? 'your parent agent' : 'the main agent'} a brief question or early finding while working. Max ${maxChars} chars, max ${maxCalls} calls per run. Do NOT send code, file dumps, or large logs — summarize concisely. Your final answer is delivered automatically.`,
        parameters: Type.Object({ message: Type.String() }), execute: async (_id: string, args: { message: string }) => {
          const message = args.message.trim();
          if (!message) throw new Error('Message is empty.');
 +        if (connected && !parentId) throw new Error('Connected user subagents cannot message the main agent.');
++        if (message.length > maxChars) {
++          throw new Error(`Message length ${message.length} exceeds the allowed limit of ${maxChars} characters. Summarize concisely without code or verbose logs.`);
++        }
++        if (++callCount > maxCalls) {
++          throw new Error(`tell_parent call quota exceeded (${maxCalls} calls max per run). Complete the remaining work independently.`);
++        }
          const text = `${reportHead(this.history.records.get(id) ?? { id })} ${connected ? 'Connected agent message' : 'Message from subagent (still running)'}: ${message}`;
          if (!await this.toParent(parentId, text)) throw new Error('Your parent is no longer running.');
-         return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
-@@ -387,7 +408,14 @@ export class Children {
+-        return result(parentId ? `Message sent to parent ${parentId}.` : 'Message sent to the main agent.');
++        return result(parentId ? `Message sent to parent ${parentId} (${callCount}/${maxCalls} calls used).` : `Message sent to the main agent (${callCount}/${maxCalls} calls used).`);
+       },
+     };
    }
    /** A mid-run message to a child's parent: false if that parent is no longer running. */
    private async toParent(parentId: string | undefined, text: string) {
@@ -126,8 +348,21 @@ index 4d2fc09..6e1fe7a 100644
      const parent = this.running.get(parentId);
      if (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state)) return false;
      if (parent.info.state === 'running') await this.steer(parent, text);
-@@ -403,14 +431,32 @@ export class Children {
+@@ -395,22 +556,45 @@ export class Children {
+     this.changed();
+     return true;
+   }
+-  private async shutdown(session: AgentSession) {
++  private async shutdown(session: AgentSession, memory?: Memory) {
+     try { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); }
+     catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
++    try { await memory?.close(); }
++    catch (error) { this.warn(`Subagent memory cleanup failed: ${String(error)}`); }
+   }
+-  private dispose(session: AgentSession) {
++  private dispose(session: AgentSession, memory?: Memory) {
      try { session.dispose(); } catch (error) { this.warn(`Subagent cleanup failed: ${String(error)}`); }
++    try { memory?.close(); } catch (error) { this.warn(`Subagent memory cleanup failed: ${String(error)}`); }
    }
    private directChildren(id: string) { return [...this.running.values()].filter(c => c.info.parentId === id); }
 -  private async execute(live: LiveRun, prompt: string) {
@@ -146,6 +381,7 @@ index 4d2fc09..6e1fe7a 100644
 +        try {
 +          await session.prompt(prompt, initialImages?.length ? { images: initialImages } : undefined);
 +        } catch (err) {
++          console.error(`[OptChat Subagent Error ${info.id}]:`, err);
 +          this.warn(`Initial subagent prompt error for ${info.id}: ${String(err)}`);
 +          transition(info, 'paused');
 +          this.save(info);
@@ -154,6 +390,7 @@ index 4d2fc09..6e1fe7a 100644
 +        try {
 +          await runSessionContinuation(session);
 +        } catch (err) {
++          console.error(`[OptChat Subagent Continuation Error ${info.id}]:`, err);
 +          this.warn(`Initial subagent continuation error for ${info.id}: ${String(err)}`);
 +          transition(info, 'paused');
 +          this.save(info);
@@ -162,7 +399,7 @@ index 4d2fc09..6e1fe7a 100644
        while (info.state !== 'stopping') {
          if (live.interruption) {
            // A message Pi took during the abort (a rebuild of its queue can still be landing) went into a request the abort
-@@ -441,23 +487,56 @@ export class Children {
+@@ -441,23 +625,56 @@ export class Children {
            continue;
          }
          const paused = info.state === 'paused';
@@ -223,7 +460,7 @@ index 4d2fc09..6e1fe7a 100644
            continue;
          }
          const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-@@ -473,8 +552,14 @@ export class Children {
+@@ -473,8 +690,14 @@ export class Children {
        info.report = info.state === 'stopped' && live.stoppedBy ? stoppedReport(live.stoppedBy, text)
          : last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') ? `Task ${last.stopReason}: ${last.errorMessage ?? 'No details'}` : text || 'Finished without a text report.';
      } catch (error) {
@@ -240,7 +477,7 @@ index 4d2fc09..6e1fe7a 100644
      } finally {
        const children = this.directChildren(info.id);
        await Promise.allSettled(children.map(child => this.stop(child.info.id, 'parent')));
-@@ -483,13 +568,13 @@ export class Children {
+@@ -483,13 +706,13 @@ export class Children {
        for (const g of info.guidance) if (g.state === 'queued') g.state = 'undelivered';
        // A connected run hands off while its session is still open, since the window writes its own handoff. Its session is shut down only here.
        try {
@@ -257,7 +494,7 @@ index 4d2fc09..6e1fe7a 100644
            if (unread.length) info.handoff.unread = unread;
            transition(info, info.handoff.reason === 'complete' ? 'completed' : 'interrupted');
            this.save(info);
-@@ -501,10 +586,13 @@ export class Children {
+@@ -501,10 +724,13 @@ export class Children {
          this.dispose(session); this.running.delete(info.id);
        }
      }
@@ -274,7 +511,21 @@ index 4d2fc09..6e1fe7a 100644
      }
      // Its cut-off children were named to it when it was resumed; having ended on its own, it no longer will resume them.
      if (!this.closing) for (const run of this.history.descendants(info.id)) if (run.cutOff) { delete run.cutOff; this.save(run); }
-@@ -545,26 +633,26 @@ export class Children {
+@@ -513,6 +739,13 @@ export class Children {
+     if (this.deleting.has(info.id)) info.report = 'Deleted by the user while it was working. The user dropped this task on purpose: do not redo it or delegate it again unless they ask.';
+     // A metadata failure must not suppress delivery of the actual result.
+     try { this.save(info); } catch (error) { this.warn(`Could not save run metadata: ${String(error)}`); }
++    // Enforce handoffLimit on the final report delivered to parent/memory
++    const maxReport = this.settings.handoffLimit ?? 1000;
++    if (info.report && info.report.length > maxReport) {
++      const head = info.report.slice(0, Math.floor(maxReport * 0.7));
++      const tail = info.report.slice(-Math.floor(maxReport * 0.2));
++      info.report = `${head}\n\n... [Report truncated: exceeded ${maxReport} chars limit] ...\n\n${tail}`;
++    }
+     // A deleted run's transcript is gone.
+     await this.deliver(info, live.batch, `${reportHead(info)} ${info.report}${this.deleting.has(info.id) ? '' : `\n\n${fullChat(info.id)}`}`);
+   }
+@@ -545,26 +778,26 @@ export class Children {
      if (batch && batch.ids.length > 1) this.options.hold?.(batch.ids[0], []);
    }
    /** `caller` is the agent sending a manager message: undefined for the main agent, else the parent subagent's ID. */
@@ -306,7 +557,7 @@ index 4d2fc09..6e1fe7a 100644
    }
    /**
     * The user's Ctrl+C, never destructive: aborts the current step. With guidance queued, the run continues at once with it;
-@@ -581,7 +669,8 @@ export class Children {
+@@ -581,7 +814,8 @@ export class Children {
      live.pendingGuidance = live.pendingGuidance.filter(g => !guidance.includes(g));
      const texts = new Set(guidance.map(sentText));
      // The rest of the queue (a child's tell_parent message) follows the interrupt's prompt, as reports to a paused run do.
@@ -316,7 +567,7 @@ index 4d2fc09..6e1fe7a 100644
      live.interruption = guidance;
      live.wake?.();
      await live.session.abort();
-@@ -598,36 +687,50 @@ export class Children {
+@@ -598,70 +832,86 @@ export class Children {
      if (pending >= 0) live.pendingGuidance.splice(pending, 1);
      else {
        const steering = live.session.getSteeringMessages();
@@ -374,25 +625,42 @@ index 4d2fc09..6e1fe7a 100644
 -    if (run.connected) throw new Error(`${id} was a connected conversation with the user. It has ended and its handoff was delivered, so it cannot be resumed. Spawn a new subagent instead.`);
 -    if (!['completed', 'failed', 'stopped', 'interrupted'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
 -    if (run.parentId !== caller) {
+-      if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
+-      const parent = this.running.get(run.parentId);
+-      throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
+-        : `Only ${id}'s parent ${run.parentId} can resume it, and that parent is no longer running. Resume ${run.parentId} instead, or spawn a new subagent.`);
 +  /** Reopens a finished child from its saved transcript, same ID, parent and model, and gives it a new message (or continues silently if message is empty). */
 +  private async resume(id: string, message: string, caller: string | undefined, isUser = false, images?: any[]) {
 +    const run = this.history.records.get(id)!, text = (message ?? '').trim();
 +    if (!['completed', 'failed', 'stopped', 'interrupted', 'paused', 'waiting'].includes(run.state) || this.resuming.has(id)) throw new Error(`${id} is still finishing. Its report will arrive on its own.`);
-+    if (!run.connected && run.parentId !== caller) {
-       if (!run.parentId) throw new Error(`Only the main agent can resume ${id}.`);
-       const parent = this.running.get(run.parentId);
-       throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${run.parentId} can resume it. Ask ${run.parentId} with tell.`
-@@ -644,24 +747,24 @@ export class Children {
++    const parentId = run.parentId ?? undefined;
++    if (!run.connected && parentId !== caller) {
++      if (!parentId) throw new Error(`Only the main agent can resume ${id}.`);
++      const parent = this.running.get(parentId);
++      throw new Error(parent && ['running', 'waiting', 'paused'].includes(parent.info.state) ? `Only ${id}'s parent ${parentId} can resume it. Ask ${parentId} with tell.`
++        : `Only ${id}'s parent ${parentId} can resume it, and that parent is no longer running. Resume ${parentId} instead, or spawn a new subagent.`);
+     }
+     if (this.closing) throw new Error('Profile is closing.');
+     if (this.full(1)) throw new Error(`Profile limit: at most ${this.settings.maxAgents} active agents, including parents and descendants. ${id} can be resumed when one finishes.`);
+     const manager = savedSession(run);
+     if (!manager?.getEntries().some(e => e.type === 'message')) throw new Error(`The saved transcript of ${id} is missing or unreadable, so it cannot be resumed. Spawn a fresh subagent and give it the context it needs.`);
+-    if (!existsSync(run.cwd) || !statSync(run.cwd).isDirectory()) throw new Error(`${id}'s directory ${run.cwd} no longer exists, so it cannot be resumed. Spawn a fresh subagent instead.`);
++    const hostDir = resolveDir(run.cwd);
++    if (!existsSync(hostDir) || !statSync(hostDir).isDirectory()) throw new Error(`${id}'s directory ${run.cwd} no longer exists, so it cannot be resumed. Spawn a fresh subagent instead.`);
+     const model = this.find(run.model);
+     if (!model) throw new Error(`${id}'s model ${run.model} is not available, so it cannot be resumed. Spawn a fresh subagent instead.`);
+     this.launching++; this.resuming.add(id);
      let reserved = true;
      try {
        // No thinking level: the session restores the one it ran with.
 -      const session = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: false, model, sessionManager: manager });
-+      const session = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: Boolean(run.connected), model, sessionManager: manager });
++      const { session, subagentMemory } = await this.open({ id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: Boolean(run.connected), model, sessionManager: manager });
        // stop() cannot see this child until it is registered, so a parent stopped meanwhile must cancel it here.
        const parent = run.parentId ? this.running.get(run.parentId) : undefined;
 -      if (this.closing || run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state))) {
+-        await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
 +      if (this.closing || (!run.connected && run.parentId && (!parent || !['running', 'waiting', 'paused'].includes(parent.info.state)))) {
-         await this.shutdown(session); this.dispose(session); throw new Error('Parent or profile is stopping.');
++        await this.shutdown(session, subagentMemory); this.dispose(session, subagentMemory); throw new Error('Parent or profile is stopping.');
        }
        // The finished record stays untouched (and resumable) unless the new one is saved.
 -      const { ended: _ended, cutOff: _cutOff, ...rest } = run;
@@ -401,11 +669,13 @@ index 4d2fc09..6e1fe7a 100644
 -      const prompt = cutOffChildren(text, cut);
 -      const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: this.options.parentSession ?? run.parentSession,
 -        guidance: [...run.guidance, { text: prompt, date: Date.now(), state: 'queued', from: 'manager' }] };
+-      try { this.save(info); } catch (error) { this.history.records.set(id, run); await this.shutdown(session); this.dispose(session); throw error; }
+-      const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
 +      const prompt = text ? cutOffChildren(text, cut) : '';
 +      const info: RunInfo = { ...rest, state: 'running', started: Date.now(), parentSession: run.parentSession || (this.options.parentSession ?? ''),
 +        guidance: text ? [...run.guidance, { text: prompt, date: Date.now(), state: 'queued', from: isUser ? 'user' : 'manager', ...(images?.length ? { images } : {}) }] : run.guidance };
-       try { this.save(info); } catch (error) { this.history.records.set(id, run); await this.shutdown(session); this.dispose(session); throw error; }
-       const live: LiveRun = { session, info, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
++      try { this.save(info); } catch (error) { this.history.records.set(id, run); await this.shutdown(session, subagentMemory); this.dispose(session, subagentMemory); throw error; }
++      const live: LiveRun = { session, info, subagentMemory, updated: Date.now(), tools: new Map(), pendingReports: [], pendingGuidance: [], steering: Promise.resolve() };
        this.running.set(id, live);
        this.launching--; reserved = false;
        session.subscribe(event => this.observe(live, event));
@@ -414,7 +684,7 @@ index 4d2fc09..6e1fe7a 100644
          .finally(() => { this.completions.delete(work); this.changed(); });
        this.completions.add(work);
        live.completion = work;
-@@ -669,35 +772,14 @@ export class Children {
+@@ -669,35 +919,14 @@ export class Children {
      this.changed();
      return `${id} had finished, so I resumed it with its earlier conversation. Its new report will come back on its own.`;
    }
@@ -456,7 +726,7 @@ index 4d2fc09..6e1fe7a 100644
    }
    async finish(id: string, reason: FinishReason) {
      const live = this.running.get(id);
-@@ -705,11 +787,13 @@ export class Children {
+@@ -705,11 +934,13 @@ export class Children {
        live.info.handoff ??= { reason }; this.save(live.info);
        await this.stop(id);
        await live.completion;
@@ -471,7 +741,7 @@ index 4d2fc09..6e1fe7a 100644
      const recovery = (async () => {
        for (const run of eligible) {
          run.handoff ??= { reason: 'owner-stopped' };
-@@ -758,7 +842,11 @@ export class Children {
+@@ -758,7 +989,11 @@ export class Children {
        handoff.text = `[${run.id}] Connected conversation ${handoff.reason === 'complete' ? 'completed by user' : `interrupted (${handoff.reason})`}. This describes the conversation ending, not proof that every task succeeded.\n${summary}\n${source}\n\n${fullChat(run.id)}`;
        run.report = handoff.text; this.save(run);
      }
@@ -484,7 +754,23 @@ index 4d2fc09..6e1fe7a 100644
      handoff.delivered = true; this.save(run);
    }
    /** The window's own session writes the handoff: Pi sends it one more message, so the request repeats the window's last one and
-@@ -812,8 +900,11 @@ export class Children {
+@@ -775,12 +1010,12 @@ export class Children {
+     const opening = this.open({ id: run.id, directory: run.cwd, depth: run.depth, parentId: run.parentId, connected: true, model, sessionManager });
+     await abortable(opening, signal);
+     if (signal.aborted) {
+-      void opening.then(async session => { await this.shutdown(session); this.dispose(session); }, () => {});
++      void opening.then(async res => { await this.shutdown(res.session, res.subagentMemory); this.dispose(res.session, res.subagentMemory); }, () => {});
+       throw new Error('Pi is closing');
+     }
+-    const session = await opening;
++    const { session, subagentMemory } = await opening;
+     try { return await this.askForHandoff(session, run, signal); }
+-    finally { await this.shutdown(session); this.dispose(session); }
++    finally { await this.shutdown(session, subagentMemory); this.dispose(session, subagentMemory); }
+   }
+   private async askForHandoff(session: AgentSession, run: RunInfo, signal: AbortSignal) {
+     // Its children that this ending stopped never reported to it, so it is told they were stopped.
+@@ -812,8 +1047,11 @@ export class Children {
      collect(live);
      const stopping = descendants.filter(run => transition(run.info, 'stopping'));
      for (const run of stopping) {
@@ -498,7 +784,7 @@ index 4d2fc09..6e1fe7a 100644
        run.wake?.();
        try { this.save(run.info); } catch (error) { this.warn(`Could not save stop status: ${String(error)}`); }
      }
-@@ -852,8 +943,12 @@ export class Children {
+@@ -852,8 +1090,12 @@ export class Children {
    deferHandoffs() { this.deferring.abort(); }
    async close() {
      this.closing = true; this.deferHandoffs();
@@ -513,8 +799,21 @@ index 4d2fc09..6e1fe7a 100644
      await Promise.allSettled([...this.running.keys()].map(id => this.stop(id, 'pi')));
      await Promise.allSettled(this.launches);
      await Promise.allSettled(this.completions);
+diff --git a/src/core/tools.ts b/src/core/tools.ts
+index 70d8575..ca8620d 100644
+--- a/src/core/tools.ts
++++ b/src/core/tools.ts
+@@ -39,7 +39,7 @@ export function runPage(text: string, offset = 0, limit = PAGE) {
+  * no such run. Without it, zoom says nothing of runs. */
+ export function memoryTools(memory: () => Memory, runs?: (id: string) => string | undefined) {
+   return [
+-    { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages.' : ''}`,
++    { name: 'zoom', label: 'Zoom memory', description: `Open the line id+n of the view into the two lines of n/2 under it; n = 1 (the default) gives the message whole. A message over ${PAGE.toLocaleString('en-US')} characters comes in pages; offset and limit (characters) read any part of it, and are not needed for a shorter one. A message's images come back with it.${runs ? ' zoom("<run id>") gives a subagent\'s whole chat so far, in the same pages; use it sparingly to avoid cluttering context, relying primarily on concise completion reports.' : ''}`,
+       parameters: zoomParameters,
+       async execute(_id: string, { id, n = 1, offset, limit }: Static<typeof zoomParameters>) {
+         if (typeof id === 'string') {
 diff --git a/src/index.ts b/src/index.ts
-index a1232c9..dc00adf 100644
+index a1232c9..49ca120 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -14,7 +14,7 @@ import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, V
@@ -541,7 +840,15 @@ index a1232c9..dc00adf 100644
      catch (error) { ctx.ui.notify(`Could not save the main model to ${a.name}: ${errorText(error)}`, 'error'); }
    };
    pi.on('model_select', (_event, ctx) => rememberMain(ctx));
-@@ -210,8 +214,8 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -194,6 +198,7 @@ export default function optchat(pi: ExtensionAPI) {
+     stopping = true; importController?.abort(); await importTask?.catch(() => {});
+     if (!active) return;
+     const old = active;
++    (globalThis as any).__PI_OPTCHAT_ACTIVE_CHILDREN__ = undefined;
+     try {
+       // Ending connected windows and recovery must not wait on handoff summaries: the next start writes and delivers them.
+       old.children.deferHandoffs();
+@@ -210,8 +215,8 @@ export default function optchat(pi: ExtensionAPI) {
    };
    const CONNECT = 'Start a connected subagent conversation here', BACK = 'Back';
    const chooseProfile = async (ctx: ExtensionContext): Promise<string | undefined> => {
@@ -552,7 +859,7 @@ index a1232c9..dc00adf 100644
      const names = listProfiles(), last = lastProfile();
      if (last) names.sort((a, b) => Number(b === last) - Number(a === last));
      const selected = await ctx.ui.select('OptChat profile', [...names, '+ Create profile']);
-@@ -227,6 +231,9 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -227,6 +232,9 @@ export default function optchat(pi: ExtensionAPI) {
      let openingMemory: Memory | undefined;
      try {
        const config = loadConfig(dir);
@@ -562,7 +869,7 @@ index a1232c9..dc00adf 100644
        const sessionId = ctx.sessionManager.getSessionId();
        const usage = new UsageLedger(dir);
        usage.backfill(ctx.sessionManager.getEntries(), sessionId);
-@@ -242,7 +249,7 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -242,7 +250,7 @@ export default function optchat(pi: ExtensionAPI) {
        const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
        if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
        const children = new Children(memory, ctx.modelRegistry, () => config.subagent, () => `${instructions(dir)}\n\n${IMPORT_GUIDANCE}`,
@@ -571,9 +878,11 @@ index a1232c9..dc00adf 100644
            summarizeHandoff: createHandoffSummarizer(ctx.modelRegistry, () => config.compactor, message => usage.compression(message, 'compactor', sessionId)) });
        const loggedReports = new Set(memory.root.map(e => e.receipt));
        // Reports a crash held back with their unfinished siblings are delivered now, as they are.
-@@ -252,6 +259,10 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -251,7 +259,12 @@ export default function optchat(pi: ExtensionAPI) {
+       atomicWrite(pending, JSON.stringify(reports));
        rememberProfile(name);
        active = { name, dir, config, memory, inbox, children, usage, unlock }; fault = undefined; idle = () => ctx.isIdle();
++      (globalThis as any).__PI_OPTCHAT_ACTIVE_CHILDREN__ = children;
        await restoreMain(ctx, active);
 +      const current = mainChoice(ctx);
 +      if (current) {
@@ -582,7 +891,7 @@ index a1232c9..dc00adf 100644
        if (ctx.mode === 'tui') unmountNavigation = mountNavigation(ctx, children, memory, shortcut, page => { void inspect(ctx, page); });
        // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
        if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !importing && !pendingImport(dir), deliverReport);
-@@ -260,9 +271,9 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -260,9 +273,9 @@ export default function optchat(pi: ExtensionAPI) {
        ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
        const queuedReports = [...reports];
        if (!pendingImport(dir)) {
@@ -595,7 +904,7 @@ index a1232c9..dc00adf 100644
        }
        setImmediate(() => { if (active?.memory === memory && !pendingImport(dir)) for (const r of queuedReports) sendReport(r); });
      } catch (error) {
-@@ -459,6 +470,10 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -459,6 +472,10 @@ export default function optchat(pi: ExtensionAPI) {
        const a = required();
        if (importing || pendingImport(a.dir)) throw new Error('Profile is unavailable while importing.');
        if (fault) throw new Error(fault);
@@ -606,7 +915,7 @@ index a1232c9..dc00adf 100644
        if (view === undefined) {
          // A misconfigured summarizer retries forever, so say why instead of spinning silently.
          let shown: string | undefined;
-@@ -477,6 +492,11 @@ export default function optchat(pi: ExtensionAPI) {
+@@ -477,6 +494,11 @@ export default function optchat(pi: ExtensionAPI) {
        // A prompt without our preamble keeps the last one we built.
        const current = ctx.getSystemPrompt();
        if (current.startsWith(MASTER.slice(0, 40))) prompt = current;
@@ -618,12 +927,63 @@ index a1232c9..dc00adf 100644
        // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
        const refresh = refreshPoint(run, keep, refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt)));
        if (refresh) {
+@@ -532,7 +554,7 @@ export default function optchat(pi: ExtensionAPI) {
+     if (tools.includes('search') !== memorySearch) pi.setActiveTools(memorySearch ? [...tools, 'search'] : tools.filter(name => name !== 'search'));
+   };
+   pi.registerTool({ name: 'spawn', label: 'Spawn background agents',
+-    description: 'Start background subagents, returning IDs immediately. Use only when the user asks. Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Whether children may delegate further, and how many agents may run at once, is set per profile. Completion reports arrive automatically; never poll or sleep waiting for them.',
++    description: 'Start background subagents, returning IDs immediately. Delegate substantial, self-contained missions; never spawn subagents for trivial one-off commands (such as ls, cat, or single lookups). Give each task the cwd of the project it works on, so the subagent starts there with that project\'s AGENTS.md. Leave a task\'s model unset for the profile\'s default; name one only when the user asks, with an id from models(). Each receives the current memory view and read-only zoom/date. Subagents work independently and report concise summaries upon completion; never poll or sleep waiting for them. Do not blindly trust claims of success: critically verify reported outcomes.',
+     parameters: Type.Object({ tasks: TASKS }),
+     async execute(_id, args, signal, _update, ctx) {
+       const text = await required().children.start(args.tasks, ctx.cwd, signal); status(ctx);
+diff --git a/src/memory.ts b/src/memory.ts
+index c018f5c..4ed61ab 100644
+--- a/src/memory.ts
++++ b/src/memory.ts
+@@ -1,6 +1,6 @@
+ import { Memory as CoreMemory, VIEW, type Compressor, type MemoryOptions } from './core/memory.ts';
+ import type { Saved, Store } from './core/store.ts';
+-import { FileStore, storeFor } from './store.ts';
++import { FileStore, ForkedFileStore, storeFor } from './store.ts';
+ 
+ /** A memory in a profile directory, which also holds its local files (browser page, runs, imports) whatever the store. */
+ export class Memory extends CoreMemory {
+@@ -10,6 +10,11 @@ export class Memory extends CoreMemory {
+     const store = storeFor(directory, warn);
+     return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
+   }
++  /** Forks memory for a subagent: inherits parent messages and tree, keeping child writes isolated. */
++  static async fork(parentMemory: CoreMemory, directory: string, compress: Compressor, { warn = console.error, budget, jobs, retryMs }: MemoryOptions = {}) {
++    const store = new ForkedFileStore(parentMemory, directory, warn);
++    return new Memory({ directory, store, saved: await store.load() }, compress, warn, budget, jobs, retryMs);
++  }
+   /** A directory alone opens a FileStore there. */
+   constructor(source: string | { directory: string; store: Store; saved: Saved }, compress: Compressor,
+     warn: (s: string) => void = console.error, budget = VIEW, jobs = 8, retryMs = 10_000) {
 diff --git a/src/prompts.ts b/src/prompts.ts
-index 392f5ca..dd23cf9 100644
+index 392f5ca..e8446ff 100644
 --- a/src/prompts.ts
 +++ b/src/prompts.ts
-@@ -41,6 +41,17 @@ Be aware of time. When your task is long, tell OptChat how far you are with
- tell_parent. Before you wait on something slow, such as CI, say so the same
+@@ -14,7 +14,7 @@ message.
+ 
+ Do the user's tasks yourself (or delegate to subagents according to the tasks and user preferences), with your tools, following the user's instructions
+ at the end of this prompt: who they are, how their files are organized and how
+-they want work done. Use subagents when it makes sense and when the user asks for them.
++they want work done. Use subagents when it makes sense and when the user asks for them. Delegate substantial, self-contained missions rather than trivial one-off commands (like ls or cat). Treat subagents as black boxes: rely on their concise completion reports and final artifacts rather than inspecting entire child chats with zoom for routine checks. Never blindly trust claims of success: critically verify reported outcomes.
+ 
+ Messages the user sends while you work reach you between tool calls. Subagents
+ and computer tasks run in the background; each one's report reaches you as a
+@@ -35,21 +35,33 @@ you what OptChat knows: what the user wants, decided and taught. Use it as
+ context only, and do what your task says, not what the user's last
+ message says, since OptChat may have given you just part of the work. Your
+ final reply is your report to OptChat. OptChat may send you more messages, even
+-while you work.
++while you work. Keep your final reply concise and focused on high-level results;
++do not dump source code or raw logs (reports are strictly length-limited).
+ 
+ Be aware of time. When your task is long, tell OptChat how far you are with
+-tell_parent. Before you wait on something slow, such as CI, say so the same
++tell_parent (max 500 chars). Before you wait on something slow, such as CI, say so the same
  way ("pushed, now watching CI until it passes"), so OptChat can go on
  without you, then watch it.`;
 +export const CONNECTED_SUBAGENT = `You are an AI agent speaking directly with the user in a connected window.
@@ -640,21 +1000,24 @@ index 392f5ca..dd23cf9 100644
  
  // Subagent instructions, joined after the user's own (AGENTS.md etc.): one of the two delegation paragraphs,
  // then STEERABLE, then the connected or plain tell_parent paragraph.
-@@ -48,7 +59,7 @@ export const delegation = (maxAgents: number, choice: ModelChoice) => `You may d
+-export const delegation = (maxAgents: number, choice: ModelChoice) => `You may delegate parts of your assigned task with spawn when useful. Child reports arrive automatically after your current run ends; the harness keeps you alive to receive them. Never poll, sleep, or wait in a tool for children. Finish your current work and return; you will be prompted with their results. The profile allows ${maxAgents} active agents total. ${modelsHint(choice)}`;
++export const delegation = (maxAgents: number, choice: ModelChoice) => `You may delegate parts of your assigned task with spawn when useful. Delegate substantial, self-contained missions; never spawn for trivial one-off commands. Do not blindly trust success claims—critically verify outcomes. Child reports arrive automatically after your current run ends; the harness keeps you alive to receive them. Never poll, sleep, or wait in a tool for children. Finish your current work and return; you will be prompted with their results. The profile allows ${maxAgents} active agents total. ${modelsHint(choice)}`;
  export const NO_DELEGATION = 'You are at the maximum delegation depth. Complete your task with your own tools.';
  /** Pi hands steering to a run only between tool calls, so one long command keeps the parent and the user from reaching it. */
  export const STEERABLE = 'Never block in a single command for more than about 60 seconds. To wait for something, poll in short separate tool calls (for example one `sleep 30` per call), so messages from your parent or the user can reach you between calls.';
 -export const CONNECTED = 'You are speaking directly with the user in a connected window. Continue this conversation across requests. Use tell_parent for questions or findings the main agent needs now. A handoff will be generated when the user completes or disconnects the window.';
+-export const NOT_CONNECTED = 'Use tell_parent only when your parent needs something now (a blocking question, an important early finding, or when asked to). Your final answer is delivered automatically; do not repeat it with tell_parent.';
 +export const CONNECTED = 'You are speaking directly with the user in a connected window. Continue this conversation across requests.';
- export const NOT_CONNECTED = 'Use tell_parent only when your parent needs something now (a blocking question, an important early finding, or when asked to). Your final answer is delivered automatically; do not repeat it with tell_parent.';
++export const NOT_CONNECTED = 'Use tell_parent only when your parent urgently needs something now (a blocking question or critical early finding). Messages are strictly size- and quota-limited (max 500 chars, max 3 calls). NEVER dump source code, full files, or long command outputs into tell_parent or your final report. Your final answer is delivered automatically and must be a concise summary of results.';
  
  // The message a subagent is resumed with after a Pi restart cut it off.
+ export const RESTARTED = 'Pi restarted while you were working. Your last tool call may have been cut off; check its effect before redoing it. Continue your task.';
 diff --git a/src/resilience.ts b/src/resilience.ts
 new file mode 100644
-index 0000000..f74ebfa
+index 0000000..bd5200c
 --- /dev/null
 +++ b/src/resilience.ts
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,311 @@
 +import type { AgentMessage } from '@earendil-works/pi-agent-core';
 +import type { AgentSession } from '@earendil-works/pi-coding-agent';
 +import { asUser, reportReceipt } from './transcript.ts';
@@ -893,7 +1256,8 @@ index 0000000..f74ebfa
 +    manager.save(live.info);
 +    live.wake?.();
 +  } else {
-+    await manager.resume(id, '', undefined, false);
++    const parentId = manager.history.records.get(id)?.parentId ?? undefined;
++    await manager.resume(id, '', parentId, false);
 +  }
 +  await manager.resumeCutOff(id, true);
 +}
@@ -966,9 +1330,15 @@ index 0000000..f74ebfa
 +  return resumed;
 +}
 diff --git a/src/runs.ts b/src/runs.ts
-index 28b8b4c..d457180 100644
+index 28b8b4c..946137e 100644
 --- a/src/runs.ts
 +++ b/src/runs.ts
+@@ -1,4 +1,4 @@
+-import { existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
++import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+ import { basename, join } from 'node:path';
+ import { SessionManager } from '@earendil-works/pi-coding-agent';
+ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 @@ -25,7 +25,7 @@ export interface RunInfo {
    /** `from` is missing on runs saved before senders were recorded. `sent`: what Pi queued, when it rewrote `text` (a `/skill:` line becomes the skill itself). */
    guidance: Guidance[];
@@ -992,7 +1362,34 @@ index 28b8b4c..d457180 100644
  };
  /** Every run state change goes through here, so a late stop cannot rewrite a finished run. Returns whether the run is now in `to` (true for a repeat, so a second stop can still abort a child that ignored the first). */
  export function transition(run: RunInfo, to: RunState) {
-@@ -94,14 +97,15 @@ export class RunHistory {
+@@ -50,7 +53,17 @@ export const isRunning = (run: RunInfo) => isActiveRun(run) && run.state !== 'pa
+ export const undelivered = (run: RunInfo) => run.guidance.filter(g => g.state === 'undelivered').map(g => g.text);
+ /** A run's saved session, or undefined if it is missing or unreadable. */
+ export function savedSession(run: RunInfo) {
+-  try { return run.sessionFile && existsSync(run.sessionFile) ? SessionManager.open(run.sessionFile) : undefined; } catch { return undefined; }
++  try {
++    let file = run.sessionFile;
++    if (file && !existsSync(file)) {
++      const optHome = process.env.OPTCHAT_HOME;
++      if (optHome) {
++        const candidate = join(optHome, 'profiles', 'default', 'runs', basename(file));
++        if (existsSync(candidate)) file = candidate;
++      }
++    }
++    return file && existsSync(file) ? SessionManager.open(file) : undefined;
++  } catch { return undefined; }
+ }
+ 
+ /** A connected run that has ended but whose handoff summary has not reached the main agent yet. */
+@@ -85,6 +98,7 @@ export class RunHistory {
+   private readonly directory: string;
+   constructor(profileDirectory: string) {
+     this.directory = join(profileDirectory, 'runs');
++    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+     const files = existsSync(this.directory) ? readdirSync(this.directory) : [];
+     for (const file of files.filter(f => f.endsWith('.optchat.json'))) {
+       try {
+@@ -94,14 +108,15 @@ export class RunHistory {
          // Never follow a stored transcript pointer outside this profile's run directory.
          if (run.sessionFile) run.sessionFile = join(this.directory, basename(run.sessionFile));
          this.records.set(run.id, run);
@@ -1012,6 +1409,14 @@ index 28b8b4c..d457180 100644
          }
        } catch { this.warnings.push(`Could not read run metadata: ${file}`); }
      }
+@@ -130,6 +145,7 @@ export class RunHistory {
+     const file = this.records.get(id)?.sessionFile;
+     if (file) rmSync(file, { force: true });
+     rmSync(join(this.directory, `${id}.optchat.json`), { force: true });
++    rmSync(join(this.directory, `${id}.memory`), { recursive: true, force: true });
+     this.records.delete(id);
+   }
+   descendants(id: string) {
 diff --git a/src/settings-page.ts b/src/settings-page.ts
 index 06f32b3..329ec35 100644
 --- a/src/settings-page.ts
@@ -1067,10 +1472,10 @@ index 06f32b3..329ec35 100644
      const problem = apply({ [key]: on }, `${SETTINGS[key].label.toLowerCase()} ${on ? 'on' : 'off'}`, SETTINGS[key].applies);
      if (problem) { list.updateValue(key, value(key, config[key])); notice.setText(theme.fg('error', problem)); }
 diff --git a/src/settings.ts b/src/settings.ts
-index 2341d0b..ec92de3 100644
+index 2341d0b..30ba19f 100644
 --- a/src/settings.ts
 +++ b/src/settings.ts
-@@ -30,18 +30,28 @@ export const SETTINGS = {
+@@ -30,18 +30,40 @@ export const SETTINGS = {
    refreshAt: { kind: 'percent', label: 'Turn refresh threshold', default: 0.3, min: 0, max: 0.9,
      description: 'When a turn fills this share of the context window, it moves into memory and continues in a fresh window. 0%: off (Victor\'s recipe). OPTCHAT_REFRESH_AT overrides it.',
      applies: 'Applies from the next call and to new or resumed subagents.' },
@@ -1080,6 +1485,18 @@ index 2341d0b..ec92de3 100644
 +  silentUserSubagents: { kind: 'toggle', label: 'Quiet user subagents', default: true,
 +    description: 'On: subagents started by the user in connected windows save start and completion handoffs directly to memory without interrupting the main chat (recommended). Off: user subagents send messages to the main chat and trigger an assistant reply (standard pi-optchat behavior).',
 +    applies: 'Applies to new and ending connected subagents.' },
++  parentMessageLimit: { kind: 'number', label: 'Parent message limit', default: 500, min: 50, max: 20000, unit: 'chars',
++    description: 'Maximum characters allowed in a tell_parent message from a subagent.',
++    applies: 'Applies to new subagents.' },
++  parentMessageQuota: { kind: 'number', label: 'Parent message quota', default: 3, min: 0, max: 100, unit: 'calls',
++    description: 'Maximum number of tell_parent calls a subagent may make per run.',
++    applies: 'Applies to new subagents.' },
++  handoffLimit: { kind: 'number', label: 'Handoff report limit', default: 1000, min: 100, max: 50000, unit: 'chars',
++    description: 'Maximum characters allowed in a subagent completion report or handoff before truncation.',
++    applies: 'Applies to finishing subagents.' },
++  subagentTreeMemory: { kind: 'toggle', label: 'Subagent tree memory', default: false,
++    description: 'On: subagents maintain their own OptChat tree memory forked from the parent. Off: subagents use standard Pi memory compaction with parent view context.',
++    applies: 'Applies to new subagents.' },
  } as const;
  
 +export type ResumePolicy = 'manual' | 'silent' | 'prompt';
@@ -1101,6 +1518,99 @@ index 2341d0b..ec92de3 100644
    if (isNumberKey(key)) {
      const spec = SETTINGS[key];
      if (spec.kind === 'percent') return typeof value === 'number' && value >= spec.min && value <= spec.max ? undefined
+diff --git a/src/store.ts b/src/store.ts
+index a67abfb..3362cdd 100644
+--- a/src/store.ts
++++ b/src/store.ts
+@@ -1,6 +1,6 @@
+ import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
+ import { dirname, join, resolve } from 'node:path';
+-import { isEntry, isSummary, type Entry, type Part, type Summary } from './core/memory.ts';
++import { end, isEntry, isSummary, type Entry, type Part, type Summary, type Memory as CoreMemory } from './core/memory.ts';
+ import { EXTENSIONS, type Mime, type Saved, type Store } from './core/store.ts';
+ 
+ const MIMES = new Map<string, Mime>((Object.keys(EXTENSIONS) as Mime[]).map(mime => [EXTENSIONS[mime], mime]));
+@@ -101,3 +101,80 @@ export class FileStore implements Store {
+     return file && mimeType ? { mimeType, data: readFileSync(join(this.directory, 'images', file)) } : undefined;
+   }
+ }
++
++/**
++ * A store for subagents that inherits the parent memory's messages, summary tree and view.
++ * Writes of new messages and summary nodes are kept isolated in the child directory.
++ */
++export class ForkedFileStore implements Store {
++  readonly childStore: FileStore;
++  private parentCount: number;
++
++  constructor(
++    private readonly parentMemory: CoreMemory,
++    readonly directory: string,
++    private readonly warn: (s: string) => void = console.error
++  ) {
++    this.childStore = new FileStore(directory, warn);
++    this.parentCount = parentMemory.root.length;
++  }
++
++  load(): Saved {
++    const childSaved = this.childStore.load();
++    const childEntries = childSaved.entries as Entry[];
++    const forkPoint = childEntries.length > 0 ? childEntries[0].i : this.parentMemory.root.length;
++    this.parentCount = forkPoint;
++
++    const parentEntries = this.parentMemory.entries().slice(0, forkPoint);
++    const parentNodes: Summary[] = [];
++    for (const node of this.parentMemory.tree.values()) {
++      if (end(node) <= forkPoint) {
++        const text = this.parentMemory.summary(node) ?? '';
++        parentNodes.push({ l: node.l, i: node.i, size: node.size, text });
++      }
++    }
++
++    const entries = [...parentEntries, ...childEntries];
++    const tree = [...parentNodes, ...(childSaved.tree as Summary[])];
++    const view = childSaved.view ?? JSON.stringify({
++      parts: this.parentMemory.view.filter(p => end(p) <= forkPoint).map(p => [p.l, p.i]),
++      merging: false
++    });
++    return { entries, tree, view };
++  }
++
++  text(i: number): string {
++    if (i < this.parentCount) {
++      return this.parentMemory.text(i);
++    }
++    return this.childStore.text(i);
++  }
++
++  summary(part: Part): string {
++    const childSum = (this.childStore as any).summaries?.get(`${part.l}:${part.i}`);
++    if (childSum !== undefined && childSum !== '') return childSum;
++    return this.parentMemory.summary(part) ?? '';
++  }
++
++  append(entry: Entry): undefined {
++    return this.childStore.append(entry);
++  }
++
++  appendNode(node: Summary): undefined {
++    return this.childStore.appendNode(node);
++  }
++
++  saveView(view: string): undefined {
++    return this.childStore.saveView(view);
++  }
++
++  putImage(name: string, mimeType: Mime, data: Uint8Array): undefined {
++    return this.childStore.putImage(name, mimeType, data);
++  }
++
++  image(name: string) {
++    const childImg = this.childStore.image(name);
++    if (childImg) return childImg;
++    return (this.parentMemory.store as any).image?.(name);
++  }
++}
 diff --git a/src/transcript.ts b/src/transcript.ts
 index 09c3d88..4f5e8c3 100644
 --- a/src/transcript.ts
