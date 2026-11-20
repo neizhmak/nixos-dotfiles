@@ -395,8 +395,13 @@ class AgentSession extends EventEmitter {
     this.clients.add(res);
     this.touch();
 
-    // Send heartbeat immediately
-    res.write(`data: ${JSON.stringify({ type: 'heartbeat' })}\n\n`);
+    // Send connected event so client AgentEventConnection marks the stream as ready
+    res.write(`data: ${JSON.stringify({
+      type: 'connected',
+      sessionId: this.profileName,
+      isStreaming: this.isRunning(),
+      pendingExtensionUiIds: [],
+    })}\n\n`);
 
     res.on('close', () => {
       this.clients.delete(res);

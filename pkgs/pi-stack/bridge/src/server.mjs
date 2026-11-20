@@ -56,12 +56,19 @@ function sendJson(res, data, status = 200, headers = {}) {
 }
 
 function proxyToUpstream(req, res) {
+  const clientHost = req.headers.host || `${config.upstreamHost}:${config.upstreamPort}`;
   const options = {
     hostname: config.upstreamHost,
     port: config.upstreamPort,
     path: req.url,
     method: req.method,
-    headers: { ...req.headers, host: `${config.upstreamHost}:${config.upstreamPort}` },
+    headers: {
+      ...req.headers,
+      host: clientHost,
+      'x-forwarded-host': clientHost,
+      'x-forwarded-proto': 'http',
+      'x-forwarded-for': req.socket?.remoteAddress || '127.0.0.1',
+    },
   };
 
   const proxyReq = http.request(options, (proxyRes) => {
@@ -152,12 +159,14 @@ export function createServer() {
         const rawTail = parseInt(parsedUrl.searchParams.get('tail') || '50', 10);
         const tail = isNaN(rawTail) ? 50 : Math.min(Math.max(rawTail, 1), 1000);
 
-        const transcript = getProfileTranscript(id, { leafId, tail });
+        const before = parsedUrl.searchParams.get('before') || undefined;
+
+        const transcript = getProfileTranscript(id, { leafId, tail, before });
         if (transcript) {
           return sendJson(res, {
             context: transcript.context,
             tail,
-            before: null,
+            before: before || null,
           });
         }
         return sendJson(res, { error: 'Session not found' }, 404);
@@ -208,7 +217,7 @@ export function createServer() {
         if (method === 'GET') {
           const leafId = parsedUrl.searchParams.get('leafId') || undefined;
           const tailParam = parsedUrl.searchParams.get('tail');
-          const tail = tailParam ? parseInt(tailParam, 10) : undefined;
+          const tail = tailParam ? parseInt(tailParam, 10) : 50;
 
           // Check if profile
           const transcript = getProfileTranscript(id, { leafId, tail });

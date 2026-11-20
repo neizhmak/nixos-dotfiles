@@ -158,6 +158,8 @@ export function parseSubagentSessionFile(sessionFile, id, profile) {
       messageCount: messages.length,
       firstMessage: messages[0]?.content ? (typeof messages[0].content === 'string' ? messages[0].content : JSON.stringify(messages[0].content).slice(0, 100)) : id,
       parentSessionId: profile,
+      projectRoot: os.homedir(),
+      projectKey: os.homedir(),
       relation: {
         kind: 'subagent',
         parentSessionId: profile,
@@ -176,8 +178,18 @@ export function parseSubagentSessionFile(sessionFile, id, profile) {
       oldestEntryId: entries[0]?.id || null,
       hasMore: false,
       turnsBefore: 0,
+      model: { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' },
+      thinkingLevel: 'high',
     },
-    stats: {},
+    stats: {
+      userMessages: messages.filter(m => m.role === 'user').length,
+      assistantMessages: messages.filter(m => m.role === 'assistant').length,
+      toolCalls: 0,
+      toolResults: 0,
+      totalMessages: messages.length,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      cost: 0,
+    },
     totalActiveMs: 0,
   };
 }

@@ -106,6 +106,8 @@ export function getProfileInfo(name) {
     path: dir,
     id: name,
     cwd: os.homedir(),
+    projectRoot: os.homedir(),
+    projectKey: os.homedir(),
     name: displayName,
     created,
     modified,
@@ -322,6 +324,22 @@ export function getProfileTranscript(name, options = {}) {
   const allEntries = [...trunkEntries, ...branchedEntries];
 
   if (allEntries.length === 0) {
+    let emptyModel = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
+    let emptyThinking = 'high';
+    const configFile = path.join(dir, 'config.json');
+    if (fs.existsSync(configFile)) {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+        if (cfg.main?.model) {
+          const parts = cfg.main.model.split('/');
+          emptyModel = parts.length > 1
+            ? { provider: parts[0], modelId: parts.slice(1).join('/') }
+            : { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
+        }
+        if (cfg.main?.thinking) emptyThinking = cfg.main.thinking;
+      } catch {}
+    }
+
     return {
       sessionId: name,
       filePath: path.join(dir, 'main'),
@@ -336,8 +354,18 @@ export function getProfileTranscript(name, options = {}) {
         oldestEntryId: null,
         hasMore: false,
         turnsBefore: 0,
+        model: emptyModel,
+        thinkingLevel: emptyThinking,
       },
-      stats: {},
+      stats: {
+        userMessages: 0,
+        assistantMessages: 0,
+        toolCalls: 0,
+        toolResults: 0,
+        totalMessages: 0,
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        cost: 0,
+      },
       totalActiveMs: 0,
     };
   }
@@ -394,16 +422,19 @@ export function getProfileTranscript(name, options = {}) {
     curr = curr.parentId ? entryLookup.get(curr.parentId) : null;
   }
 
-  const messages = activePath.map(e => e.message);
-  const entryIds = activePath.map(e => e.id);
-
-  // Pagination (tail cap)
-  const tail = typeof options.tail === 'number' && options.tail > 0 ? options.tail : messages.length;
-  const tailMessages = messages.slice(-tail);
-  const tailEntryIds = entryIds.slice(-tail);
+  // Pagination (tail cap & before walk)
+  const beforeIdx = options.before ? activePath.findIndex(e => e.id === options.before) : -1;
+  const candidates = beforeIdx !== -1 ? activePath.slice(0, beforeIdx) : activePath;
+  const tail = typeof options.tail === 'number' && options.tail > 0 ? options.tail : candidates.length;
+  const tailEntries = candidates.slice(-tail);
+  const tailMessages = tailEntries.map(e => e.message);
+  const tailEntryIds = tailEntries.map(e => e.id);
+  const hasMore = tailEntries.length < candidates.length;
+  const turnsBefore = Math.max(0, candidates.length - tailEntries.length);
+  const oldestEntryId = tailEntryIds[0] || null;
 
   // Read config for model and thinking level
-  let model = { id: 'gemini-3.8-flash-high', provider: 'cliproxyapi' };
+  let model = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
   let thinkingLevel = 'high';
   const configFile = path.join(dir, 'config.json');
   if (fs.existsSync(configFile)) {
@@ -412,12 +443,25 @@ export function getProfileTranscript(name, options = {}) {
       if (cfg.main?.model) {
         const parts = cfg.main.model.split('/');
         model = parts.length > 1
-          ? { provider: parts[0], id: parts.slice(1).join('/') }
-          : { provider: cfg.main.provider || 'default', id: cfg.main.model };
+          ? { provider: parts[0], modelId: parts.slice(1).join('/') }
+          : { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
       }
       if (cfg.main?.thinking) thinkingLevel = cfg.main.thinking;
     } catch {}
   }
+
+  const sessionStats = getSessionStats(name) || {};
+  const userCount = allEntries.filter(e => e.message?.role === 'user').length;
+  const assistantCount = allEntries.filter(e => e.message?.role === 'assistant').length;
+  const stats = {
+    userMessages: userCount,
+    assistantMessages: assistantCount,
+    toolCalls: sessionStats.toolCalls || 0,
+    toolResults: sessionStats.toolCalls || 0,
+    totalMessages: allEntries.length,
+    tokens: sessionStats.tokens || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    cost: sessionStats.cost || 0,
+  };
 
   return {
     sessionId: name,
@@ -430,16 +474,14 @@ export function getProfileTranscript(name, options = {}) {
     context: {
       messages: tailMessages,
       entryIds: tailEntryIds,
-      oldestEntryId: tailEntryIds[0] || null,
-      hasMore: tailMessages.length < messages.length,
-      turnsBefore: Math.max(0, messages.length - tailMessages.length),
+      oldestEntryId,
+      hasMore,
+      turnsBefore,
       model,
       thinkingLevel,
     },
-    stats: {
-      messageCount: messages.length,
-    },
-    totalActiveMs: 0,
+    stats,
+    totalActiveMs: sessionStats.totalActiveMs || 0,
   };
 }
 
@@ -526,7 +568,7 @@ export function getSessionStats(id) {
       cost: 0,
       toolCalls: 0,
       totalActiveMs: 0,
-      model: { id: sub.run?.model || 'gemini-3.8-flash-high', provider: 'cliproxyapi' },
+      model: { modelId: sub.run?.model || 'gemini-3.8-flash-high', provider: 'cliproxyapi' },
       thinkingLevel: sub.run?.thinking || 'high',
     };
   }
@@ -577,7 +619,7 @@ export function getSessionStats(id) {
     } catch {}
   }
 
-  let model = { id: 'gemini-3.8-flash-high', provider: 'cliproxyapi' };
+  let model = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
   let thinkingLevel = 'high';
   const configFile = path.join(dir, 'config.json');
   if (fs.existsSync(configFile)) {
@@ -586,8 +628,8 @@ export function getSessionStats(id) {
       if (cfg.main?.model) {
         const parts = cfg.main.model.split('/');
         model = parts.length > 1
-          ? { provider: parts[0], id: parts.slice(1).join('/') }
-          : { provider: cfg.main.provider || 'cliproxyapi', id: cfg.main.model };
+          ? { provider: parts[0], modelId: parts.slice(1).join('/') }
+          : { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
       }
       if (cfg.main?.thinking) thinkingLevel = cfg.main.thinking;
     } catch {}
