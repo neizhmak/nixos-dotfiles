@@ -1,0 +1,11 @@
+{
+  "name": "pi-web-bridge",
+  "version": "0.1.0",
+  "description": "Compatibility middleware bridging pi, pi-optchat, and pi-web",
+  "type": "module",
+  "main": "src/server.mjs",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

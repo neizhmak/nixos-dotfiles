@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="100%" height="100%">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4f46e5" />
+      <stop offset="50%" stop-color="#312e81" />
+      <stop offset="100%" stop-color="#0f172a" />
+    </linearGradient>
+    <linearGradient id="piGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="50%" stop-color="#818cf8" />
+      <stop offset="100%" stop-color="#c084fc" />
+    </linearGradient>
+    <linearGradient id="sparkGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="16" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+    <filter id="subtleGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="8" result="blur" />
+      <feComposite in="SourceGraphic" in2="blur" operator="over" />
+    </filter>
+  </defs>
+
+  <!-- Background Squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)" stroke="#6366f1" stroke-width="4" stroke-opacity="0.35" />
+
+  <!-- Speech bubble indicator tail in background -->
+  <path d="M 120 380 L 80 430 L 160 410 Z" fill="#312e81" opacity="0.6" />
+
+  <!-- Inner ambient glow circle -->
+  <circle cx="256" cy="256" r="140" fill="#6366f1" opacity="0.18" filter="url(#glow)" />
+
+  <!-- Pi Symbol (Modernized Greek Pi for AI Agent) -->
+  <g filter="url(#subtleGlow)">
+    <!-- Horizontal Crossbar -->
+    <path d="M 136 172 C 136 156 148 144 164 144 L 348 144 C 364 144 376 156 376 172 C 376 188 364 200 348 200 L 164 200 C 148 200 136 188 136 172 Z" fill="url(#piGrad)" />
+
+    <!-- Left Leg with curve -->
+    <path d="M 188 190 L 188 332 C 188 356 172 368 152 368 C 138 368 128 358 128 344 C 128 334 136 326 144 322 C 152 318 156 312 156 302 L 156 190 Z" fill="url(#piGrad)" />
+
+    <!-- Right Leg with bottom hook -->
+    <path d="M 324 190 L 324 316 C 324 344 340 360 364 360 C 374 360 384 354 384 342 C 384 332 376 324 366 324 C 358 324 354 318 354 310 L 354 190 Z" fill="url(#piGrad)" />
+  </g>
+
+  <!-- Spark / Star (AI intelligence indicator) at top right -->
+  <path d="M 388 108 Q 388 132 412 132 Q 388 132 388 156 Q 388 132 364 132 Q 388 132 388 108 Z" fill="url(#sparkGrad)" filter="url(#subtleGlow)" />
+  <circle cx="388" cy="132" r="3" fill="#ffffff" />
+</svg>

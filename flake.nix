@@ -38,10 +38,26 @@
           '';
           spec-kit = import ./spec-kit/check.nix { inherit pkgs; inherit (pkgs) lib; };
         };
+      mkPackages = system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          piStack = pkgs.callPackage ./pkgs/pi-stack {};
+          piStackWrapped = pkgs.callPackage ./pkgs/pi-stack/wrapped.nix { inherit piStack; };
+        in {
+          pi-stack = piStack;
+          pi-stack-wrapped = piStackWrapped;
+          default = piStack;
+        };
     in {
       nixosConfigurations.nixos = mkHost "x86_64-linux";
       nixosConfigurations.nixos-arm64 = mkHost "aarch64-linux";
       checks.x86_64-linux = mkChecks "x86_64-linux";
       checks.aarch64-linux = mkChecks "aarch64-linux";
+      packages.x86_64-linux = mkPackages "x86_64-linux";
+      packages.aarch64-linux = mkPackages "aarch64-linux";
+      nixosModules = {
+        pi-stack = import ./pkgs/pi-stack/module.nix;
+        default = self.nixosModules.pi-stack;
+      };
     };
 }

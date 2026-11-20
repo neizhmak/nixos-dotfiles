@@ -17,7 +17,7 @@ in {
     ./modules/codex-plan.nix
     ./prime-agent.nix
     ./modules/pi.nix
-    ./modules/pi-web.nix
+    ./pkgs/pi-stack/module.nix
     ./modules/antigravity-relay.nix
   ]
   ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
