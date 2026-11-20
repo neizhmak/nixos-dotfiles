@@ -56,23 +56,36 @@ function sendJson(res, data, status = 200, headers = {}) {
 }
 
 function proxyToUpstream(req, res) {
-  const clientHost = req.headers.host || `${config.upstreamHost}:${config.upstreamPort}`;
+  const upstreamAuthority = `${config.upstreamHost}:${config.upstreamPort}`;
+  const headers = { ...req.headers };
+  headers.host = upstreamAuthority;
+  if (headers.origin) {
+    headers.origin = `http://${upstreamAuthority}`;
+  }
+  const clientHost = req.headers.host || upstreamAuthority;
+  headers['x-forwarded-host'] = clientHost;
+  headers['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'http';
+  headers['x-forwarded-for'] = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '127.0.0.1';
+
   const options = {
     hostname: config.upstreamHost,
     port: config.upstreamPort,
     path: req.url,
     method: req.method,
-    headers: {
-      ...req.headers,
-      host: clientHost,
-      'x-forwarded-host': clientHost,
-      'x-forwarded-proto': 'http',
-      'x-forwarded-for': req.socket?.remoteAddress || '127.0.0.1',
-    },
+    headers,
   };
 
   const proxyReq = http.request(options, (proxyRes) => {
-    res.writeHead(proxyRes.statusCode || 500, proxyRes.headers);
+    const resHeaders = { ...proxyRes.headers };
+    if (resHeaders.location) {
+      try {
+        const loc = new URL(resHeaders.location, `http://${upstreamAuthority}`);
+        if (loc.host === upstreamAuthority) {
+          resHeaders.location = `${loc.pathname}${loc.search}${loc.hash}`;
+        }
+      } catch {}
+    }
+    res.writeHead(proxyRes.statusCode || 500, resHeaders);
     proxyRes.pipe(res);
   });
 
