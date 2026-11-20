@@ -140,6 +140,13 @@ class AgentSession extends EventEmitter {
       this.isPromptRunning = false;
     }
 
+    // Fatal extension errors on startup (e.g. ProfileBusyError / lock held by another process).
+    // The Pi RPC process cannot recover because openProfile only runs once during session_start.
+    // Stop the process immediately so subsequent requests can retry with a fresh process.
+    if (event.type === 'extension_error' && (event.event === 'session_start' || (event.error && String(event.error).includes('Profile already running')))) {
+      this.stop();
+    }
+
     if (event.type === 'extension_ui_request') {
       this.awaitingInput = true;
     } else if (event.type === 'extension_ui_response' || event.type === 'turn_end') {
@@ -223,6 +230,9 @@ class AgentSession extends EventEmitter {
       const onResponse = (event) => {
         if (event.type === 'response' && event.command === command.type) {
           this.off('event', onResponse);
+          if (event.error && typeof event.error === 'string' && event.error.includes('Profile already running')) {
+            this.stop();
+          }
           resolve(event.result ?? event.data ?? event);
         }
       };
@@ -431,13 +441,17 @@ class AgentSession extends EventEmitter {
 
   stop() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
-    if (this.process && this.isAlive) {
-      try {
-        this.process.kill('SIGTERM');
-      } catch {}
-    }
+    const proc = this.process;
     this.isAlive = false;
     this.process = null;
+    if (proc) {
+      try {
+        proc.kill('SIGTERM');
+        setTimeout(() => {
+          try { proc.kill('SIGKILL'); } catch {}
+        }, 1000).unref();
+      } catch {}
+    }
   }
 }
 
