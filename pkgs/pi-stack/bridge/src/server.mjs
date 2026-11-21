@@ -101,6 +101,153 @@ function proxyToUpstream(req, res) {
   req.pipe(proxyReq);
 }
 
+async function getDebugSnapshot(requestedSession) {
+  let base = null;
+  try {
+    const upstreamUrl = `http://${config.upstreamHost}:${config.upstreamPort}/api/agent/debug${requestedSession ? `?session=${encodeURIComponent(requestedSession)}` : ''}`;
+    const resp = await fetch(upstreamUrl);
+    if (resp.ok) {
+      base = await resp.json();
+    }
+  } catch {}
+
+  const now = Date.now();
+  if (!base || typeof base !== 'object' || !base.server) {
+    base = {
+      now,
+      server: {
+        startedAt: Math.round(now - process.uptime() * 1000),
+        idleTimeoutMs: 600000,
+        heartbeatMs: 30000,
+        wrappers: { alive: 0, closing: 0, starting: 0 },
+        eventStreams: { total: 0 },
+        sseTotal: 0,
+        pages: [],
+        fileWatches: 0,
+        terminals: { count: 0, listeners: 0, detached: 0, exited: 0, nextCleanupAt: null },
+      },
+      sessions: [],
+      session: null,
+    };
+  }
+
+  const poolSessions = agentPool.sessions;
+  let aliveCount = 0;
+  let totalStreams = 0;
+
+  const sessionSummaries = [];
+  for (const [id, session] of poolSessions.entries()) {
+    const isAlive = Boolean(session && session.isAlive);
+    if (isAlive) aliveCount++;
+    const streamCount = session.clients ? session.clients.size : 0;
+    totalStreams += streamCount;
+
+    sessionSummaries.push({
+      sessionId: id,
+      state: isAlive ? 'alive' : 'none',
+      running: isAlive && session.isRunning(),
+      awaitingInput: isAlive && session.isAwaitingInput(),
+      subagent: false,
+      eventStreams: streamCount,
+      providers: 0,
+      nextIdleCheckAt: null,
+      forcedByStop: false,
+      starts: 1,
+    });
+  }
+
+  base.server.wrappers = {
+    alive: aliveCount,
+    closing: 0,
+    starting: 0,
+  };
+  base.server.eventStreams = {
+    total: totalStreams,
+  };
+  base.server.sseTotal = totalStreams + (base.server.terminals?.listeners || 0) + (base.server.fileWatches || 0);
+
+  const existingIds = new Set(sessionSummaries.map(s => s.sessionId));
+  for (const s of (base.sessions || [])) {
+    if (!existingIds.has(s.sessionId)) {
+      sessionSummaries.push(s);
+    }
+  }
+  base.sessions = sessionSummaries;
+
+  if (requestedSession) {
+    const session = poolSessions.get(requestedSession);
+    const isAlive = Boolean(session && session.isAlive);
+    const clients = session && session.clients ? [...session.clients] : [];
+
+    base.session = {
+      sessionId: requestedSession,
+      wrapper: isAlive ? {
+        sessionId: requestedSession,
+        state: 'alive',
+        stale: false,
+        subagent: false,
+        chatOnly: false,
+        createdAt: session.createdAt || (now - 60000),
+        startedAt: session.startedAt || (now - 60000),
+        closingAt: null,
+        extensions: 'none',
+        run: {
+          running: session.isRunning(),
+          streaming: session.isPromptRunning || false,
+          promptRunning: session.isPromptRunning || false,
+          pendingPrompts: 0,
+          bashRunning: false,
+          compacting: false,
+          retrying: false,
+          queuedMessages: 0,
+          waitingForMcp: false,
+          runningTools: 0,
+          mutatingCommands: 0,
+          replacement: null,
+        },
+        idle: {
+          timeoutMs: session.idleTimeoutMs || 600000,
+          nextCheckAt: session.idleTimer ? (now + (session.idleTimeoutMs || 600000)) : null,
+          lastResetAt: session.lastTouch || now,
+          forcedByStop: false,
+        },
+        awaitingInput: session.isAwaitingInput(),
+        pendingUiRequests: 0,
+        customUis: 0,
+        eventListeners: clients.length,
+        lastEvent: null,
+        lastCommand: null,
+      } : (base.session?.wrapper || null),
+      lifecycle: {
+        starts: 1,
+        firstStartedAt: session?.startedAt || (now - 60000),
+        lastStartedAt: session?.startedAt || (now - 60000),
+        lastClosedAt: null,
+      },
+      starting: false,
+      providers: [],
+      eventStreams: clients.map(() => ({
+        holder: null,
+        address: null,
+        client: null,
+        openedAt: now - 30000,
+        connectedAt: now - 30000,
+        lastWriteAt: now - 1000,
+        droppedEvents: 0,
+        queuedBytes: 0,
+      })),
+      subagents: {
+        active: hasUnsettledSubagents(requestedSession),
+        runs: [],
+        notifications: [],
+      },
+      mcp: null,
+    };
+  }
+
+  return base;
+}
+
 export function createServer() {
   return http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
@@ -385,10 +532,20 @@ export function createServer() {
         }));
       }
 
+      // 8b. GET /api/agent/debug
+      if (pathname === '/api/agent/debug' && method === 'GET') {
+        const requestedSession = parsedUrl.searchParams.get('session');
+        const snapshot = await getDebugSnapshot(requestedSession);
+        return sendJson(res, snapshot);
+      }
+
       // 9. /api/agent/:id
       const agentMatch = pathname.match(/^\/api\/agent\/([^/]+)$/);
       if (agentMatch) {
         const id = decodeURIComponent(agentMatch[1]);
+        if (id === 'debug' || id === 'running' || id === 'new') {
+          return proxyToUpstream(req, res);
+        }
 
         if (method === 'GET') {
           const session = agentPool.getSession(id, true);

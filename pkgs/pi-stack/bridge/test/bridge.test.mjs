@@ -381,4 +381,20 @@ test('Bridge API integration test suite', async (t) => {
     const healed = readBranchState(profileDir);
     assert.equal(healed.activeLeafId, null, 'activeLeafId must be healed to null');
   });
+
+  await t.test('GET /api/agent/debug returns valid debug snapshot', async () => {
+    const res = await request(server, '/api/agent/debug?session=default');
+    assert.equal(res.status, 200);
+    const body = res.json;
+
+    assert.equal(typeof body.now, 'number');
+    assert.ok(body.server && typeof body.server.startedAt === 'number');
+    assert.ok(body.server.wrappers && typeof body.server.wrappers.alive === 'number');
+    assert.ok(body.server.eventStreams && typeof body.server.eventStreams.total === 'number');
+    assert.ok(Array.isArray(body.server.pages));
+    assert.ok(Array.isArray(body.sessions));
+    assert.ok(body.session && body.session.sessionId === 'default');
+    assert.ok(Array.isArray(body.session.eventStreams));
+    assert.ok(body.session.subagents && typeof body.session.subagents.active === 'boolean');
+  });
 });
