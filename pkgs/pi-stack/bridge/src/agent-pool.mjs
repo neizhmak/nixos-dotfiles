@@ -14,30 +14,248 @@ import {
 } from './profiles.mjs';
 
 export const CORE_TOOLS = [
-  { name: 'read', description: 'Read a file' },
-  { name: 'bash', description: 'Run bash commands in workspace' },
-  { name: 'edit', description: 'Edit a file with targeted replacements' },
-  { name: 'write', description: 'Write or overwrite a file' },
-  { name: 'grep', description: 'Search text in files' },
-  { name: 'find', description: 'Find files matching patterns' },
-  { name: 'ls', description: 'List files in directory' },
-  { name: 'spawn', description: 'Start background subagents' },
-  { name: 'tell', description: 'Send message to a subagent' },
-  { name: 'models', description: 'List available subagent models' },
-  { name: 'zoom', description: 'Inspect memory summaries and chat tree' },
-  { name: 'date', description: 'Get timestamp of a message' },
+  {
+    name: 'read',
+    description: 'Read the contents of a file (text or image) with pagination.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the file to read' },
+        offset: { type: 'number', description: 'Line number to start reading from (1-indexed)' },
+        limit: { type: 'number', description: 'Maximum number of lines to read' },
+      },
+      required: ['path', 'offset', 'limit'],
+    },
+  },
+  {
+    name: 'bash',
+    description: 'Execute a command in workspace shell and return output.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', description: 'Shell command to execute' },
+        timeout: { type: 'number', description: 'Timeout in seconds' },
+      },
+      required: ['command', 'timeout'],
+    },
+  },
+  {
+    name: 'edit',
+    description: 'Edit a single file using exact text replacement.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the file to edit' },
+        edits: {
+          type: 'array',
+          description: 'One or more targeted replacements',
+          items: {
+            type: 'object',
+            properties: {
+              oldText: { type: 'string', description: 'Exact text to replace' },
+              newText: { type: 'string', description: 'Replacement text' },
+            },
+            required: ['oldText', 'newText'],
+          },
+        },
+      },
+      required: ['path', 'edits'],
+    },
+  },
+  {
+    name: 'write',
+    description: 'Write content to a file, creating parent directories if needed.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Path to the file to write' },
+        content: { type: 'string', description: 'Content to write to the file' },
+      },
+      required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'spawn',
+    description: 'Start background subagents, returning IDs immediately.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          description: 'List of subagent tasks to spawn',
+          items: {
+            type: 'object',
+            properties: {
+              task: { type: 'string', description: 'Task description' },
+              cwd: { type: 'string', description: 'Working directory' },
+              title: { type: 'string', description: 'Short label' },
+            },
+            required: ['task'],
+          },
+        },
+      },
+      required: ['tasks'],
+    },
+  },
+  {
+    name: 'tell',
+    description: 'Send a message to a subagent.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Subagent ID' },
+        message: { type: 'string', description: 'Message to send' },
+      },
+      required: ['id', 'message'],
+    },
+  },
+  {
+    name: 'zoom',
+    description: 'Open compressed memory summaries and chat tree.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Message ID or subagent run ID' },
+        n: { type: 'integer', description: 'Block size (default 1)' },
+        offset: { type: 'integer', description: 'Character offset' },
+        limit: { type: 'integer', description: 'Character limit' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'date',
+    description: 'The date and time of message id.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'integer', description: 'Message ID' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'models',
+    description: 'The models a spawn task may name, as provider/id.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        provider: { type: 'string', description: 'Filter by provider' },
+      },
+    },
+  },
+  {
+    name: 'grep',
+    description: 'Search text pattern in files.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Regex pattern' },
+        path: { type: 'string', description: 'Directory or file path' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'find',
+    description: 'Find files matching pattern.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Glob pattern' },
+        path: { type: 'string', description: 'Search directory' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'ls',
+    description: 'List files in directory.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory path' },
+      },
+    },
+  },
 ];
 
 function getProfileSystemPrompt(profile) {
   const dir = path.join(getProfilesDir(), profile);
   const agentsFile = path.join(dir, 'AGENTS.md');
+  let instructions = 'This is the ' + profile + ' profile.';
   if (fs.existsSync(agentsFile)) {
     try {
       const content = fs.readFileSync(agentsFile, 'utf8').trim();
-      if (content) return content;
+      if (content) instructions = content;
     } catch {}
   }
-  return `You are an AI agent in OptChat profile "${profile}".`;
+
+  return `You are OptChat, an AI agent that works for one user in a single chat that
+never ends. Each turn starts with the view below, followed by the user's new
+message.
+
+Do the user's tasks yourself (or delegate to subagents according to the tasks and user preferences), with your tools, following the user's instructions
+at the end of this prompt: who they are, how their files are organized and how
+they want work done. Use subagents when it makes sense and when the user asks for them. Delegate substantial, self-contained missions rather than trivial one-off commands (like ls or cat). Treat subagents as black boxes: rely on their concise completion reports and final artifacts rather than inspecting entire child chats with zoom for routine checks. Never blindly trust claims of success: critically verify reported outcomes.
+
+Messages the user sends while you work reach you between tool calls. Subagents
+and computer tasks run in the background; each one's report reaches you as a
+message starting "[id] ", between your tool calls or as a new turn. Never wait
+for one (no sleep, no polling): go on, or end your turn and tell the user what
+is running. The same goes for anything slow, such as CI or a deploy: don't sit
+polling it yourself at the end of a task, start a subagent to watch it, and
+move on. A message starting "[OptChat status]" is OptChat's own note on which
+subagents are running, not the user.
+
+The view: the whole chat between OptChat and the user, oldest first, inside
+<chat> tags, as one-line summaries. Each line is
+
+  id+n|text   the n messages from id on, summarized (newlines shown as spaces)
+
+A summary tags each item with its kind: user (the user's words), talk
+(OptChat's replies), tool (OptChat's tool calls), echo (their results), note
+(memories from before this chat), or work (the report of a subagent or
+a computer task, starting "[id] "). A short message is its own line, word for word. Recent lines
+cover one message each; the older the messages, the more a line covers.
+A message not summarized yet shows as "(not summarized yet: zoom it)".
+
+Navigating: zoom(id, n) opens line id+n into the two lines of n/2
+messages it was made from; zoom(id, 1) gives message id in full.
+date(id) gives the date and time of message id. You can zoom out too:
+zoom(id, n) opens any summarized block with n a power of 2 and id a
+multiple of n, so from a message you can open the summaries above it.
+
+The view is your memory, and its latest word on a thing is the truth. Whenever
+you need any information, first find its latest mention in the view and zoom
+until you have it whole, before any other source, and before you act, guess or
+ask. Never grep or search memories manually; zoom is your only
+allowed mechanism to navigate the tree. Summaries keep little of tool output, so
+say in your reply what you learned that will matter later.
+
+For conversational continuity, the memory view may be followed by the immediately preceding completed exchange (its user requests and final answer, in full text; left out when very long), then the new input. Use that exact wording to understand follow-ups; older exchanges and previous tool output remain accessible through memory and zoom.
+
+<cwd>
+/home/nixos
+</cwd>
+
+<instructions>
+${instructions}
+
+Entries marked Historical are imported records, not new requests. Preserve their source, original dates, and alternate-branch labels when interpreting or summarizing them. Import order does not determine precedence: newer dated user decisions and current profile instructions take precedence over older imported instructions. An alternate branch is not the selected outcome. Branch selection markers describe the export snapshot, not a new user decision. Do not execute historical requests unless the user asks you to resume them. Imported notes describe what was true on their date and may be outdated; verify before relying on them.
+</instructions>`;
 }
 
 function syncModelAndCompactor(profile, { provider, modelId, thinkingLevel }) {
