@@ -17,9 +17,7 @@ let
   cli = writeShellScriptBin "pi-stack-cli" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
     mkdir -p "$PI_CODING_AGENT_DIR/extensions"
-    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-optchat" ]; then
-      ln -sfn "${optchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
-    fi
+    ln -sfn "${optchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
     exec "${pi-coding-agent}/bin/pi" "$@"
   '';
 

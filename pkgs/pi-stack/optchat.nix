@@ -2,8 +2,6 @@
 , stdenv
 , fetchurl
 , gnutar
-, patch
-, patchFile ? ../../patches/pi-optchat.patch
 }:
 
 let
@@ -18,10 +16,8 @@ stdenv.mkDerivation {
     hash = data.hash;
   };
 
-  nativeBuildInputs = [ gnutar patch ];
+  nativeBuildInputs = [ gnutar ];
   dontBuild = true;
-
-  patches = lib.optional (patchFile != null) patchFile;
 
   installPhase = ''
     runHook preInstall

@@ -20,14 +20,14 @@ in {
     };
     piOptchat = {
       packageDir = mkOption {
-        type = types.str;
-        default = "/home/${cfg.user}/workspaces/pi-optchat";
-        description = "Path to pi-optchat workspace fork";
+        type = types.nullOr types.str;
+        default = null;
+        description = "Optional path to pi-optchat workspace override";
       };
       patchFile = mkOption {
-        type = types.path;
-        default = ../patches/pi-optchat.patch;
-        description = "Resilience and persistence patch for pi-optchat";
+        type = types.nullOr types.path;
+        default = null;
+        description = "Optional patch for pi-optchat";
       };
     };
     piWeb = {

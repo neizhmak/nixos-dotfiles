@@ -211,7 +211,7 @@ message.
 
 Do the user's tasks yourself (or delegate to subagents according to the tasks and user preferences), with your tools, following the user's instructions
 at the end of this prompt: who they are, how their files are organized and how
-they want work done. Use subagents when it makes sense and when the user asks for them. Delegate substantial, self-contained missions rather than trivial one-off commands (like ls or cat). Treat subagents as black boxes: rely on their concise completion reports and final artifacts rather than inspecting entire child chats with zoom for routine checks. Never blindly trust claims of success: critically verify reported outcomes.
+they want work done. Use subagents when it makes sense and when the user asks for them.
 
 Messages the user sends while you work reach you between tool calls. Subagents
 and computer tasks run in the background; each one's report reaches you as a

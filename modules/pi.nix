@@ -31,11 +31,9 @@ let
       url = piOptchatData.tarball;
       hash = piOptchatData.hash;
     };
-    nativeBuildInputs = [ pkgs.gnutar pkgs.patch ];
+    nativeBuildInputs = [ pkgs.gnutar ] ++ lib.optional (cfg.piOptchat.patchFile != null) pkgs.patch;
     dontBuild = true;
-    patches = [
-      cfg.piOptchat.patchFile
-    ];
+    patches = lib.optional (cfg.piOptchat.patchFile != null) cfg.piOptchat.patchFile;
     installPhase = ''
       mkdir -p "$out/lib/node_modules/pi-optchat"
       cp -r . "$out/lib/node_modules/pi-optchat/"
@@ -75,9 +73,9 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider" ]; then
       ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider"
     fi
-    if [ -d "${cfg.piOptchat.packageDir}" ]; then
+    if [ -n "${toString cfg.piOptchat.packageDir}" ] && [ -d "${toString cfg.piOptchat.packageDir}" ]; then
       ln -sfn "${cfg.piOptchat.packageDir}" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
-    elif [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-optchat" ]; then
+    else
       ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
     fi
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/append-brief.ts" ]; then
@@ -203,7 +201,7 @@ in {
       ${pkgs.coreutils}/bin/ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$agent_dir/extensions/pi-cliproxyapi-provider"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-cliproxyapi-provider"
 
-      if [ -d "${cfg.piOptchat.packageDir}" ]; then
+      if [ -n "${toString cfg.piOptchat.packageDir}" ] && [ -d "${toString cfg.piOptchat.packageDir}" ]; then
         ${pkgs.coreutils}/bin/ln -sfn "${cfg.piOptchat.packageDir}" "$agent_dir/extensions/pi-optchat"
       else
         ${pkgs.coreutils}/bin/ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$agent_dir/extensions/pi-optchat"
