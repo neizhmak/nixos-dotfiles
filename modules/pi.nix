@@ -23,6 +23,8 @@ let
     meta.platforms = lib.platforms.linux;
   };
 
+  geminiApp = pkgs.callPackage ../pkgs/gemini-app2api.nix {};
+
   piOptchatData = builtins.fromJSON (builtins.readFile ../pi-optchat.json);
   piOptchat = pkgs.stdenv.mkDerivation {
     pname = "pi-optchat";
@@ -72,6 +74,9 @@ let
     # Link extensions if missing
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider" ]; then
       ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider"
+    fi
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-gemini-app" ]; then
+      ln -sfn "${geminiApp}/lib/node_modules/pi-gemini-app" "$PI_CODING_AGENT_DIR/extensions/pi-gemini-app"
     fi
     ${if cfg.piOptchat.packageDir != null then ''
     if [ -d "${cfg.piOptchat.packageDir}" ]; then
@@ -163,6 +168,7 @@ in {
     pkgs.pi-coding-agent
     piOptchat
     cliproxyProvider
+    geminiApp
     pkgs.ripgrep
     pkgs.fd
     pkgs.jq
@@ -204,6 +210,9 @@ in {
 
       ${pkgs.coreutils}/bin/ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$agent_dir/extensions/pi-cliproxyapi-provider"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-cliproxyapi-provider"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${geminiApp}/lib/node_modules/pi-gemini-app" "$agent_dir/extensions/pi-gemini-app"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-gemini-app"
 
       ${if cfg.piOptchat.packageDir != null then ''
       if [ -d "${cfg.piOptchat.packageDir}" ]; then

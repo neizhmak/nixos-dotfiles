@@ -41,11 +41,15 @@
       mkPackages = system:
         let
           pkgs = import nixpkgs { inherit system; };
+          geminiApp = pkgs.callPackage ./pkgs/gemini-app2api.nix {};
           piStack = pkgs.callPackage ./pkgs/pi-stack {};
-          piStackWrapped = pkgs.callPackage ./pkgs/pi-stack/wrapped.nix { inherit piStack; };
+          piStackWrapped = pkgs.callPackage ./pkgs/pi-stack/wrapped.nix {
+            inherit piStack geminiApp;
+          };
         in {
           pi-stack = piStack;
           pi-stack-wrapped = piStackWrapped;
+          gemini-app2api = geminiApp;
           default = piStack;
         };
     in {

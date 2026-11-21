@@ -31,10 +31,12 @@ let
     }
     else null;
 
+  geminiApp = pkgs.callPackage ../gemini-app2api.nix {};
+
   defaultBasePackage = pkgs.callPackage ./. {};
   defaultWrappedPackage = pkgs.callPackage ./wrapped.nix {
     piStack = cfg.package;
-    inherit cliproxyProvider;
+    inherit cliproxyProvider geminiApp;
     appendBriefExtension =
       if builtins.pathExists ../../prime-agent-extensions/append-brief.ts
       then ../../prime-agent-extensions/append-brief.ts

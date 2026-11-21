@@ -4,6 +4,7 @@
 , jq
 , piStack
 , cliproxyProvider ? null
+, geminiApp ? null
 , appendBriefExtension ? ../../prime-agent-extensions/append-brief.ts
 , cliproxyTemplate ? ../../cliproxyapi-template.json
 , modelsSeed ? ../../prime-agent-models.json
@@ -36,6 +37,13 @@ let
     ${lib.optionalString (cliproxyProvider != null) ''
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider" ]; then
       ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider"
+    fi
+    ''}
+
+    # Overlay: gemini-app provider
+    ${lib.optionalString (geminiApp != null) ''
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-gemini-app" ]; then
+      ln -sfn "${geminiApp}/lib/node_modules/pi-gemini-app" "$PI_CODING_AGENT_DIR/extensions/pi-gemini-app"
     fi
     ''}
 
@@ -93,7 +101,7 @@ symlinkJoin {
     (lib.hiPrio wrappedRunner)
     (lib.hiPrio wrappedCli)
     piStack
-  ];
+  ] ++ lib.optional (geminiApp != null) geminiApp;
   meta = piStack.meta // {
     description = "${piStack.meta.description or "pi-stack"} (with EasyCLIProxyAPI, Exa MCP, append-brief overlay)";
   };
