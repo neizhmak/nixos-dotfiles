@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { config, getProfilesDir } from './config.mjs';
-import { getSubagentRunInfo } from './subagents.mjs';
+import { getSubagentRunInfo, hasUnsettledSubagents } from './subagents.mjs';
 import {
   readBranchState,
   writeBranchState,
@@ -305,7 +305,11 @@ class AgentSession extends EventEmitter {
     this.activeBranchSession = null;
     this.currentStreamingText = '';
     this.isPromptRunning = false;
+    this.isStreaming = false;
     this.awaitingInput = false;
+    this.externalActive = false;
+    this.lastExternalActivityAt = 0;
+    this.heartbeatTimer = null;
   }
 
   start() {
@@ -359,8 +363,20 @@ class AgentSession extends EventEmitter {
 
     if (event.type === 'agent_start' || event.type === 'turn_start') {
       this.isPromptRunning = true;
-    } else if (event.type === 'agent_end' || event.type === 'turn_end' || event.type === 'agent_settled') {
+    } else if (event.type === 'agent_end' || event.type === 'agent_settled') {
       this.isPromptRunning = false;
+      this.isStreaming = false;
+    }
+
+    if (event.type === 'message_start' && event.message?.role === 'assistant') {
+      this.isStreaming = true;
+    } else if (event.type === 'message_end' && event.message?.role === 'assistant') {
+      this.isStreaming = false;
+    } else if (event.type === 'tool_execution_start') {
+      this.isPromptRunning = true;
+      this.isStreaming = false;
+    } else if (event.type === 'tool_execution_end') {
+      this.isPromptRunning = true;
     }
 
     // Fatal extension errors on startup (e.g. ProfileBusyError / lock held by another process).
@@ -550,6 +566,9 @@ class AgentSession extends EventEmitter {
         } catch {}
       }
 
+      const running = this.isRunning();
+      const streaming = Boolean(baseState?.isStreaming || this.isStreaming);
+
       return {
         ...baseState,
         sessionId: this.profile,
@@ -557,13 +576,14 @@ class AgentSession extends EventEmitter {
         thinkingLevel: currentThinking,
         tools: CORE_TOOLS,
         systemPrompt: getProfileSystemPrompt(this.profile),
-        isStreaming: false,
-        isPromptRunning: false,
+        isStreaming: streaming,
+        isPromptRunning: running,
       };
     }
 
     // 6. Prompt command (handling branching or trunk)
     if (command.type === 'prompt') {
+      this.isPromptRunning = true;
       const transcript = getProfileTranscript(this.profile);
       const profileDir = path.join(getProfilesDir(), this.profile);
       const branchState = readBranchState(profileDir);
@@ -630,6 +650,9 @@ class AgentSession extends EventEmitter {
 
   abort() {
     this.touch();
+    this.isPromptRunning = false;
+    this.isStreaming = false;
+    this.externalActive = false;
     if (this.process && this.isAlive) {
       try {
         this.process.kill('SIGINT');
@@ -663,21 +686,32 @@ class AgentSession extends EventEmitter {
     let debounceTimer = null;
     let lastSeenIndex = 0;
 
-    // Scan highest existing index
+    // Scan highest existing index and check if last turn is in progress
     try {
       const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
       if (files.length > 0) {
         const lastFile = path.join(mainDir, files[files.length - 1]);
         const content = fs.readFileSync(lastFile, 'utf8');
         const lines = content.split('\n');
+        let lastKind = null;
+        let lastDate = null;
         for (const line of lines) {
           if (!line.trim()) continue;
           try {
             const row = JSON.parse(line);
             if (typeof row.i === 'number' && row.i > lastSeenIndex) {
               lastSeenIndex = row.i;
+              lastKind = row.kind;
+              lastDate = row.date;
             }
           } catch {}
+        }
+        if (lastKind === 'user' || lastKind === 'tool' || lastKind === 'echo') {
+          const entryTime = lastDate ? new Date(lastDate).getTime() : 0;
+          if (Date.now() - entryTime < 120000) {
+            this.externalActive = true;
+            this.lastExternalActivityAt = Date.now();
+          }
         }
       }
     } catch {}
@@ -710,6 +744,8 @@ class AgentSession extends EventEmitter {
           lastSeenIndex = row.i;
 
           if (row.kind === 'user') {
+            this.externalActive = true;
+            this.lastExternalActivityAt = Date.now();
             const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
             const hashes = matches.map(m => m[1]);
             const cleanText = (row.text || '')
@@ -736,12 +772,16 @@ class AgentSession extends EventEmitter {
             this.broadcast({ type: 'message_start', message: userMsg });
             this.broadcast({ type: 'message_end', message: userMsg });
           } else if (row.kind === 'talk') {
+            this.externalActive = false;
+            this.lastExternalActivityAt = Date.now();
             const talkMsg = { role: 'assistant', content: [{ type: 'text', text: row.text || '' }], timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
             this.broadcast({ type: 'message_start', message: talkMsg });
             this.broadcast({ type: 'message_end', message: talkMsg });
             this.broadcast({ type: 'agent_end' });
             this.broadcast({ type: 'agent_settled' });
           } else if (row.kind === 'tool') {
+            this.externalActive = true;
+            this.lastExternalActivityAt = Date.now();
             let toolName = 'tool';
             let args = {};
             const firstSpace = (row.text || '').indexOf(' ');
@@ -758,6 +798,8 @@ class AgentSession extends EventEmitter {
               args,
             });
           } else if (row.kind === 'echo') {
+            this.externalActive = true;
+            this.lastExternalActivityAt = Date.now();
             this.broadcast({
               type: 'tool_execution_end',
               toolCallId: `call_${row.i - 1}`,
@@ -788,6 +830,7 @@ class AgentSession extends EventEmitter {
     };
     this.clients.add(res);
     this.startWatching();
+    this.ensureHeartbeat();
     this.touch();
 
     // Send connected event so client AgentEventConnection marks the stream as ready
@@ -800,12 +843,35 @@ class AgentSession extends EventEmitter {
 
     res.on('close', () => {
       this.clients.delete(res);
-      if (this.clients.size === 0 && !this.isAlive && this.watcher) {
-        try { this.watcher.close(); } catch {}
-        this.watcher = null;
+      if (this.clients.size === 0) {
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
+        if (!this.isAlive && this.watcher) {
+          try { this.watcher.close(); } catch {}
+          this.watcher = null;
+        }
       }
       this.touch();
     });
+  }
+
+  ensureHeartbeat() {
+    if (this.heartbeatTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.clients.size === 0) {
+        if (this.heartbeatTimer) {
+          clearInterval(this.heartbeatTimer);
+          this.heartbeatTimer = null;
+        }
+        return;
+      }
+      for (const client of this.clients) {
+        this.sendSseToClient(client, { type: 'heartbeat' });
+      }
+    }, 15000);
+    this.heartbeatTimer.unref();
   }
 
   touch() {
@@ -820,8 +886,34 @@ class AgentSession extends EventEmitter {
     this.idleTimer.unref();
   }
 
+  hasRecentDiskActivity(maxAgeMs = 30000) {
+    try {
+      const mainDir = path.join(getProfilesDir(), this.profile, 'main');
+      if (fs.existsSync(mainDir)) {
+        const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+        if (files.length > 0) {
+          const lastFilePath = path.join(mainDir, files[files.length - 1]);
+          const stat = fs.statSync(lastFilePath);
+          if (Date.now() - stat.mtimeMs >= maxAgeMs) return false;
+          const content = fs.readFileSync(lastFilePath, 'utf8');
+          const lines = content.trim().split('\n');
+          if (lines.length > 0) {
+            const last = JSON.parse(lines[lines.length - 1]);
+            if (last.kind === 'talk') return false;
+            if (last.kind === 'user' || last.kind === 'tool' || last.kind === 'echo') return true;
+          }
+        }
+      }
+    } catch {}
+    return false;
+  }
+
   isRunning() {
-    return Boolean(this.isAlive && this.isPromptRunning);
+    if (this.isAlive && this.isPromptRunning) return true;
+    if (this.externalActive && Date.now() - this.lastExternalActivityAt < 120000) return true;
+    if (hasUnsettledSubagents(this.profile)) return true;
+    if (this.hasRecentDiskActivity(30000)) return true;
+    return false;
   }
 
   isAwaitingInput() {
@@ -830,12 +922,19 @@ class AgentSession extends EventEmitter {
 
   stop() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
     if (this.watcher) {
       try { this.watcher.close(); } catch {}
       this.watcher = null;
     }
     const proc = this.process;
     this.isAlive = false;
+    this.isPromptRunning = false;
+    this.isStreaming = false;
+    this.externalActive = false;
     this.process = null;
     if (proc) {
       try {
@@ -868,11 +967,26 @@ class AgentPool {
   }
 
   getRunningSessionIds() {
-    const running = [];
+    const running = new Set();
     for (const [id, session] of this.sessions.entries()) {
-      if (session.isAlive) running.push(id);
+      if (session.isRunning()) running.add(id);
     }
-    return running;
+    try {
+      const profilesDir = getProfilesDir();
+      if (fs.existsSync(profilesDir)) {
+        const entries = fs.readdirSync(profilesDir, { withFileTypes: true });
+        for (const ent of entries) {
+          if (ent.isDirectory()) {
+            const id = ent.name;
+            if (running.has(id)) continue;
+            if (hasUnsettledSubagents(id)) {
+              running.add(id);
+            }
+          }
+        }
+      }
+    } catch {}
+    return Array.from(running);
   }
 
   stopAll() {

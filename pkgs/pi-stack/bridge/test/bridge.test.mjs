@@ -431,4 +431,129 @@ test('Bridge API integration test suite', async (t) => {
     // Close client
     clientReq.destroy();
   });
+
+  await t.test('AgentSession preserves isPromptRunning across turn_end and tool execution', async () => {
+    const session = agentPool.getSession('default', true);
+
+    // Simulate start of an agent run
+    session.handleEvent({ type: 'agent_start' });
+    session.handleEvent({ type: 'turn_start' });
+    assert.equal(session.isPromptRunning, true, 'isPromptRunning must be true after turn_start');
+
+    // Simulate turn_end before tool execution: MUST NOT clear isPromptRunning!
+    session.handleEvent({ type: 'turn_end' });
+    assert.equal(session.isPromptRunning, true, 'isPromptRunning must remain true across turn_end while tools run');
+
+    // Simulate tool execution
+    session.handleEvent({ type: 'tool_execution_start', toolCallId: 'call_1', toolName: 'bash' });
+    assert.equal(session.isPromptRunning, true, 'isPromptRunning must remain true during tool execution');
+    assert.equal(session.isStreaming, false, 'isStreaming must be false while tools run');
+
+    // GET /api/agent/:id during tool execution must report running: true and isPromptRunning: true
+    const res = await request(server, '/api/agent/default');
+    assert.equal(res.status, 200);
+    assert.equal(res.json.running, true);
+    assert.equal(res.json.state.isPromptRunning, true);
+    assert.equal(res.json.state.isStreaming, false);
+
+    // End tool and settle agent
+    session.handleEvent({ type: 'tool_execution_end', toolCallId: 'call_1' });
+    session.handleEvent({ type: 'agent_settled' });
+    assert.equal(session.isPromptRunning, false, 'isPromptRunning must be false after agent_settled');
+  });
+
+  await t.test('External turn in main/*.jsonl keeps isRunning and isPromptRunning active until talk arrives', async () => {
+    const unique = `test_ext_${Date.now().toString(36)}`;
+    const newRes = await request(server, '/api/agent/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: unique },
+    });
+    const profileId = newRes.json.realSessionId;
+    const profileDir = path.join(getProfilesDir(), profileId);
+    const mainDir = path.join(profileDir, 'main');
+    fs.mkdirSync(mainDir, { recursive: true });
+
+    const session = agentPool.getSession(profileId, true);
+    session.startWatching();
+
+    // Append external user message
+    const mainFile = path.join(mainDir, '2026-11-21.jsonl');
+    fs.writeFileSync(mainFile, JSON.stringify({
+      i: 1,
+      kind: 'user',
+      date: new Date().toISOString(),
+      text: 'External user prompt',
+    }) + '\n');
+
+    // Wait for fs.watch debounce
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert.equal(session.isRunning(), true, 'session must be running after external user prompt');
+
+    const stateRes = await request(server, `/api/agent/${profileId}`);
+    assert.equal(stateRes.status, 200);
+    assert.equal(stateRes.json.running, true);
+    assert.equal(stateRes.json.state.isPromptRunning, true);
+
+    // Append external talk (turn completed)
+    fs.appendFileSync(mainFile, JSON.stringify({
+      i: 2,
+      kind: 'talk',
+      date: new Date().toISOString(),
+      text: 'External response completed',
+    }) + '\n');
+
+    // Wait for fs.watch debounce
+    await new Promise((r) => setTimeout(r, 120));
+
+    assert.equal(session.isRunning(), false, 'session must be idle after external talk');
+
+    // Clean up
+    await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
+  });
+
+  await t.test('SSE event stream receives connected and periodic heartbeat events', async () => {
+    const session = agentPool.getSession('default', true);
+    const addr = server.address();
+
+    const events = [];
+    const clientReq = http.request({
+      hostname: '127.0.0.1',
+      port: addr.port,
+      path: '/api/agent/default/events?holder=page-heartbeat-test',
+      method: 'GET',
+    });
+
+    clientReq.on('response', (res) => {
+      res.on('data', (chunk) => {
+        const text = chunk.toString();
+        const lines = text.split('\n');
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            try {
+              events.push(JSON.parse(line.slice(6)));
+            } catch {}
+          }
+        }
+      });
+    });
+    clientReq.end();
+
+    // Wait for connected event
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(events.length > 0);
+    assert.equal(events[0].type, 'connected');
+
+    // Trigger heartbeat manually on session
+    for (const client of session.clients) {
+      session.sendSseToClient(client, { type: 'heartbeat' });
+    }
+    await new Promise((r) => setTimeout(r, 50));
+
+    const heartbeat = events.find((e) => e.type === 'heartbeat');
+    assert.ok(heartbeat, 'Heartbeat event must be delivered to SSE client');
+
+    clientReq.destroy();
+  });
 });

@@ -435,11 +435,22 @@ export function createServer() {
         const session = agentPool.getSession(id, false);
         if (session && session.isAlive) {
           const state = await session.send({ type: 'get_state' });
-          return sendJson(res, { running: true, state });
+          const running = session.isRunning() || Boolean(session.isAlive);
+          return sendJson(res, { running, state });
         }
         const info = getProfileInfo(id);
         if (info) {
-          return sendJson(res, { running: false });
+          const running = session ? session.isRunning() : hasUnsettledSubagents(id);
+          return sendJson(res, {
+            running,
+            state: {
+              sessionId: id,
+              model: info.model,
+              thinkingLevel: info.thinkingLevel,
+              isStreaming: false,
+              isPromptRunning: running,
+            },
+          });
         }
         const sub = getSubagentRunInfo(id);
         if (sub) {
@@ -582,23 +593,8 @@ export function createServer() {
         if (alive) {
           session.touch();
         }
-        let running = alive && session.isRunning();
-        if (!running) {
-          // Check if profile had recent file appends (active TUI or external turn)
-          try {
-            const mainDir = path.join(getProfilesDir(), id, 'main');
-            if (fs.existsSync(mainDir)) {
-              const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
-              if (files.length > 0) {
-                const stat = fs.statSync(path.join(mainDir, files[files.length - 1]));
-                if (Date.now() - stat.mtimeMs < 30000) {
-                  running = true;
-                }
-              }
-            }
-          } catch {}
-        }
-        const awaitingInput = alive && session.isAwaitingInput();
+        const running = session ? session.isRunning() : hasUnsettledSubagents(id);
+        const awaitingInput = Boolean(session && session.isAwaitingInput());
         const subagentsActive = hasUnsettledSubagents(id);
 
         res.writeHead(200, {
@@ -631,8 +627,9 @@ export function createServer() {
         if (method === 'GET') {
           const session = agentPool.getSession(id, true);
           const state = await session.send({ type: 'get_state' });
+          const running = session.isRunning() || Boolean(session.isAlive);
           return sendJson(res, {
-            running: session.isAlive,
+            running,
             state,
           });
         }
