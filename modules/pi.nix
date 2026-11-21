@@ -73,11 +73,15 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider" ]; then
       ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider"
     fi
-    if [ -n "${toString cfg.piOptchat.packageDir}" ] && [ -d "${toString cfg.piOptchat.packageDir}" ]; then
+    ${if cfg.piOptchat.packageDir != null then ''
+    if [ -d "${cfg.piOptchat.packageDir}" ]; then
       ln -sfn "${cfg.piOptchat.packageDir}" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
     else
       ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
     fi
+    '' else ''
+      ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$PI_CODING_AGENT_DIR/extensions/pi-optchat"
+    ''}
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/append-brief.ts" ]; then
       ln -sfn "${appendBriefExt}" "$PI_CODING_AGENT_DIR/extensions/append-brief.ts"
     fi
@@ -201,11 +205,15 @@ in {
       ${pkgs.coreutils}/bin/ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$agent_dir/extensions/pi-cliproxyapi-provider"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-cliproxyapi-provider"
 
-      if [ -n "${toString cfg.piOptchat.packageDir}" ] && [ -d "${toString cfg.piOptchat.packageDir}" ]; then
+      ${if cfg.piOptchat.packageDir != null then ''
+      if [ -d "${cfg.piOptchat.packageDir}" ]; then
         ${pkgs.coreutils}/bin/ln -sfn "${cfg.piOptchat.packageDir}" "$agent_dir/extensions/pi-optchat"
       else
         ${pkgs.coreutils}/bin/ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$agent_dir/extensions/pi-optchat"
       fi
+      '' else ''
+        ${pkgs.coreutils}/bin/ln -sfn "${piOptchat}/lib/node_modules/pi-optchat" "$agent_dir/extensions/pi-optchat"
+      ''}
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/pi-optchat"
 
       ${pkgs.coreutils}/bin/ln -sfn "${appendBriefExt}" "$agent_dir/extensions/append-brief.ts"
