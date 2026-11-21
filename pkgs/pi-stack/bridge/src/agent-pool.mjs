@@ -560,7 +560,8 @@ class AgentSession extends EventEmitter {
       const activeLeafId = branchState.activeLeafId;
 
       // Check if prompt is branching from an earlier entry
-      const isBranching = activeLeafId && transcript && activeLeafId !== transcript.leafId;
+      const lastEntryId = transcript?.lastEntryId || transcript?.leafId;
+      const isBranching = activeLeafId && lastEntryId && activeLeafId !== lastEntryId;
 
       if (isBranching) {
         // Record user message on branch
@@ -604,7 +605,12 @@ class AgentSession extends EventEmitter {
         return sendPromise;
       }
 
-      // Normal trunk prompt
+      // Normal trunk prompt: clear stale activeLeafId so view follows trunk
+      if (branchState.activeLeafId && (!branchState.branchedEntries || branchState.branchedEntries.length === 0)) {
+        branchState.activeLeafId = null;
+        try { writeBranchState(profileDir, branchState); } catch {}
+      }
+
       return this.rawSend(command);
     }
 
@@ -670,6 +676,14 @@ class AgentSession extends EventEmitter {
         const content = fs.readFileSync(lastFile, 'utf8');
         const lines = content.split('\n');
 
+        // Since new trunk entries appeared, ensure activeLeafId is reset if not on a virtual branch
+        const profileDir = path.join(getProfilesDir(), this.profile);
+        const branchState = readBranchState(profileDir);
+        if (branchState.activeLeafId && (!branchState.branchedEntries || branchState.branchedEntries.length === 0)) {
+          branchState.activeLeafId = null;
+          try { writeBranchState(profileDir, branchState); } catch {}
+        }
+
         for (const line of lines) {
           if (!line.trim()) continue;
           let row;
@@ -701,9 +715,9 @@ class AgentSession extends EventEmitter {
             }
 
             const userMsg = { role: 'user', content, timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
+            this.broadcast({ type: 'agent_start' });
             this.broadcast({ type: 'message_start', message: userMsg });
             this.broadcast({ type: 'message_end', message: userMsg });
-            this.broadcast({ type: 'agent_start' });
           } else if (row.kind === 'talk') {
             const talkMsg = { role: 'assistant', content: [{ type: 'text', text: row.text || '' }], timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
             this.broadcast({ type: 'message_start', message: talkMsg });

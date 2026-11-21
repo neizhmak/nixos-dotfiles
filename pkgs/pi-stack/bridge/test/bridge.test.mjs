@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createServer } from '../src/server.mjs';
 import { agentPool, CORE_TOOLS } from '../src/agent-pool.mjs';
 import { config, getProfilesDir } from '../src/config.mjs';
-import { addBranchEntry, navigateProfileTree, readBranchState } from '../src/profiles.mjs';
+import { addBranchEntry, navigateProfileTree, readBranchState, writeBranchState } from '../src/profiles.mjs';
 
 function request(server, path, options = {}) {
   const addr = server.address();
@@ -361,5 +361,24 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(imgRes.status, 200);
     assert.ok(imgRes.headers['content-type']?.startsWith('image/'));
     assert.ok(imgRes.body.length > 0);
+  });
+
+  await t.test('Stale trunk activeLeafId auto-heals to latest trunk entry', async () => {
+    // If activeLeafId is pointing to an old trunk entry and no virtual branches exist,
+    // transcript requests must not truncate the trunk at that old entry.
+    const profileDir = path.join(getProfilesDir(), 'default');
+    writeBranchState(profileDir, {
+      activeLeafId: 'entry_0',
+      branches: {},
+      branchedEntries: [],
+    });
+
+    const res = await request(server, '/api/sessions/default?tail=5');
+    assert.equal(res.status, 200);
+    assert.notEqual(res.json.leafId, 'entry_0', 'leafId must advance to the latest trunk entry');
+
+    // branches.json should be healed to null
+    const healed = readBranchState(profileDir);
+    assert.equal(healed.activeLeafId, null, 'activeLeafId must be healed to null');
   });
 });

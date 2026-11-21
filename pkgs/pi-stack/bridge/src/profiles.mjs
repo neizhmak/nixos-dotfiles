@@ -585,9 +585,16 @@ export function getProfileTranscript(name, options = {}) {
   // Determine active leaf
   let selectedLeafId = options.leafId;
   if (!selectedLeafId) {
-    selectedLeafId = branchState.activeLeafId && entryLookup.has(branchState.activeLeafId)
-      ? branchState.activeLeafId
-      : (allEntries[allEntries.length - 1]?.id || null);
+    const isVirtualBranch = branchState.activeLeafId && branchedEntries.some(e => e.id === branchState.activeLeafId);
+    if (isVirtualBranch) {
+      selectedLeafId = branchState.activeLeafId;
+    } else {
+      selectedLeafId = allEntries[allEntries.length - 1]?.id || null;
+      if (branchState.activeLeafId && branchState.activeLeafId !== selectedLeafId && (!branchedEntries || branchedEntries.length === 0)) {
+        branchState.activeLeafId = null;
+        try { writeBranchState(dir, branchState); } catch {}
+      }
+    }
   }
 
   // Build active branch path from selectedLeafId back to root
@@ -673,6 +680,7 @@ export function getProfileTranscript(name, options = {}) {
     filePath: path.join(dir, 'main'),
     info,
     leafId: selectedLeafId || 'root',
+    lastEntryId: allEntries[allEntries.length - 1]?.id || null,
     tree: roots,
     treeFormat: 'summary',
     snapshotRevision: `${info.modified}:${allEntries.length}:${selectedLeafId}`,
