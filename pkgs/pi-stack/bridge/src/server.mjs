@@ -27,6 +27,38 @@ import {
 } from './subagents.mjs';
 import { agentPool } from './agent-pool.mjs';
 
+function streamAddress(forwardedFor) {
+  const first = forwardedFor?.split(',')[0]?.trim() ?? '';
+  if (!first || first.length > 64 || !/^[0-9A-Za-z.:%[\]_-]+$/.test(first)) return null;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(first);
+  return mapped ? mapped[1] : first;
+}
+
+const BROWSERS = [
+  [/\bEdg(?:e|A|iOS)?\//, 'Edge'],
+  [/\bOPR\/|\bOpera\b/, 'Opera'],
+  [/\bFirefox\/|\bFxiOS\//, 'Firefox'],
+  [/\bChrome\/|\bCriOS\//, 'Chrome'],
+  [/\bVersion\/[\d.]+.*\bSafari\//, 'Safari'],
+];
+
+const SYSTEMS = [
+  [/\b(?:iPhone|iPad|iPod)\b/, 'iOS'],
+  [/\bAndroid\b/, 'Android'],
+  [/\bCrOS\b/, 'ChromeOS'],
+  [/\bWindows\b/, 'Windows'],
+  [/\bMacintosh\b|\bMac OS X\b/, 'macOS'],
+  [/\bLinux\b/, 'Linux'],
+];
+
+function streamClientLabel(userAgent) {
+  if (!userAgent) return null;
+  const browser = BROWSERS.find(([pattern]) => pattern.test(userAgent))?.[1];
+  const system = SYSTEMS.find(([pattern]) => pattern.test(userAgent))?.[1];
+  const parts = [browser, system].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
@@ -133,14 +165,33 @@ async function getDebugSnapshot(requestedSession) {
 
   const poolSessions = agentPool.sessions;
   let aliveCount = 0;
-  let totalStreams = 0;
+
+  // Collect all event streams across all sessions in agentPool
+  const allStreams = [];
+  for (const [sid, session] of poolSessions.entries()) {
+    if (session && session.clients) {
+      for (const clientRes of session.clients) {
+        const meta = clientRes._streamMeta || {};
+        allStreams.push({
+          sessionId: sid,
+          holder: meta.holder || null,
+          address: meta.address || null,
+          client: meta.client || null,
+          openedAt: meta.openedAt || now,
+          connectedAt: meta.connectedAt || now,
+          lastWriteAt: meta.lastWriteAt || now,
+          droppedEvents: 0,
+          queuedBytes: 0,
+        });
+      }
+    }
+  }
 
   const sessionSummaries = [];
   for (const [id, session] of poolSessions.entries()) {
     const isAlive = Boolean(session && session.isAlive);
     if (isAlive) aliveCount++;
     const streamCount = session.clients ? session.clients.size : 0;
-    totalStreams += streamCount;
 
     sessionSummaries.push({
       sessionId: id,
@@ -162,9 +213,33 @@ async function getDebugSnapshot(requestedSession) {
     starting: 0,
   };
   base.server.eventStreams = {
-    total: totalStreams,
+    total: allStreams.length,
   };
-  base.server.sseTotal = totalStreams + (base.server.terminals?.listeners || 0) + (base.server.fileWatches || 0);
+  base.server.sseTotal = allStreams.length + (base.server.terminals?.listeners || 0) + (base.server.fileWatches || 0);
+
+  // Group pages from active event streams
+  const pages = new Map();
+  const countFor = (holder, address, client, kind) => {
+    let page = pages.get(holder);
+    if (!page) {
+      page = { holder, address: address ?? null, client: client ?? null, agent: 0, terminal: 0, fileWatch: 0 };
+      pages.set(holder, page);
+    }
+    page[kind] += 1;
+  };
+  for (const stream of allStreams) {
+    countFor(stream.holder, stream.address, stream.client, 'agent');
+  }
+  for (const page of (base.server.pages || [])) {
+    let existing = pages.get(page.holder);
+    if (!existing) {
+      pages.set(page.holder, { ...page });
+    } else {
+      existing.terminal = (existing.terminal || 0) + (page.terminal || 0);
+      existing.fileWatch = (existing.fileWatch || 0) + (page.fileWatch || 0);
+    }
+  }
+  base.server.pages = [...pages.values()];
 
   const existingIds = new Set(sessionSummaries.map(s => s.sessionId));
   for (const s of (base.sessions || [])) {
@@ -178,6 +253,7 @@ async function getDebugSnapshot(requestedSession) {
     const session = poolSessions.get(requestedSession);
     const isAlive = Boolean(session && session.isAlive);
     const clients = session && session.clients ? [...session.clients] : [];
+    const sessionStreams = allStreams.filter(s => s.sessionId === requestedSession);
 
     base.session = {
       sessionId: requestedSession,
@@ -226,13 +302,13 @@ async function getDebugSnapshot(requestedSession) {
       },
       starting: false,
       providers: [],
-      eventStreams: clients.map(() => ({
-        holder: null,
-        address: null,
-        client: null,
-        openedAt: now - 30000,
-        connectedAt: now - 30000,
-        lastWriteAt: now - 1000,
+      eventStreams: sessionStreams.map(s => ({
+        holder: s.holder,
+        address: s.address,
+        client: s.client,
+        openedAt: s.openedAt,
+        connectedAt: s.connectedAt,
+        lastWriteAt: s.lastWriteAt,
         droppedEvents: 0,
         queuedBytes: 0,
       })),
@@ -480,6 +556,11 @@ export function createServer() {
       const eventsMatch = pathname.match(/^\/api\/agent\/([^/]+)\/events$/);
       if (eventsMatch && method === 'GET') {
         const id = decodeURIComponent(eventsMatch[1]);
+        const holderParam = parsedUrl.searchParams.get('holder');
+        const holder = holderParam && /^[A-Za-z0-9_-]{1,64}$/.test(holderParam) ? holderParam : null;
+        const address = streamAddress(req.headers['x-forwarded-for']) || req.socket?.remoteAddress || null;
+        const client = streamClientLabel(req.headers['user-agent']);
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache, no-transform',
@@ -488,7 +569,7 @@ export function createServer() {
         });
 
         const session = agentPool.getSession(id, true);
-        session.addClient(res);
+        session.addClient(res, { holder, address, client });
         return;
       }
 

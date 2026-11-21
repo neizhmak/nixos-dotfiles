@@ -429,11 +429,7 @@ class AgentSession extends EventEmitter {
 
     // Broadcast to SSE clients
     for (const client of this.clients) {
-      try {
-        client.write(`data: ${JSON.stringify(event)}\n\n`);
-      } catch {
-        this.clients.delete(client);
-      }
+      this.sendSseToClient(client, event);
     }
 
     this.emit('event', event);
@@ -629,13 +625,20 @@ class AgentSession extends EventEmitter {
 
   broadcast(event) {
     for (const client of this.clients) {
-      try {
-        client.write(`data: ${JSON.stringify(event)}\n\n`);
-      } catch {
-        this.clients.delete(client);
-      }
+      this.sendSseToClient(client, event);
     }
     this.emit('event', event);
+  }
+
+  sendSseToClient(client, event) {
+    try {
+      client.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (client._streamMeta) {
+        client._streamMeta.lastWriteAt = Date.now();
+      }
+    } catch {
+      this.clients.delete(client);
+    }
   }
 
   startWatching() {
@@ -759,18 +762,27 @@ class AgentSession extends EventEmitter {
     } catch {}
   }
 
-  addClient(res) {
+  addClient(res, meta = {}) {
+    const now = Date.now();
+    res._streamMeta = {
+      holder: meta.holder || null,
+      address: meta.address || null,
+      client: meta.client || null,
+      openedAt: now,
+      connectedAt: now,
+      lastWriteAt: now,
+    };
     this.clients.add(res);
     this.startWatching();
     this.touch();
 
     // Send connected event so client AgentEventConnection marks the stream as ready
-    res.write(`data: ${JSON.stringify({
+    this.sendSseToClient(res, {
       type: 'connected',
-      sessionId: this.profileName,
+      sessionId: this.profile,
       isStreaming: this.isRunning(),
       pendingExtensionUiIds: [],
-    })}\n\n`);
+    });
 
     res.on('close', () => {
       this.clients.delete(res);

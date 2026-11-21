@@ -382,7 +382,27 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(healed.activeLeafId, null, 'activeLeafId must be healed to null');
   });
 
-  await t.test('GET /api/agent/debug returns valid debug snapshot', async () => {
+  await t.test('GET /api/agent/debug returns valid debug snapshot with active event streams and pages', async () => {
+    // Connect an SSE client with holder and User-Agent
+    const addr = server.address();
+    const clientReq = http.request({
+      hostname: '127.0.0.1',
+      port: addr.port,
+      path: '/api/agent/default/events?holder=page-holder-xyz',
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+      },
+    });
+
+    const connectedPromise = new Promise((resolve) => {
+      clientReq.on('response', (res) => {
+        res.on('data', () => resolve());
+      });
+    });
+    clientReq.end();
+    await connectedPromise;
+
     const res = await request(server, '/api/agent/debug?session=default');
     assert.equal(res.status, 200);
     const body = res.json;
@@ -390,11 +410,23 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(typeof body.now, 'number');
     assert.ok(body.server && typeof body.server.startedAt === 'number');
     assert.ok(body.server.wrappers && typeof body.server.wrappers.alive === 'number');
-    assert.ok(body.server.eventStreams && typeof body.server.eventStreams.total === 'number');
+    assert.ok(body.server.eventStreams && body.server.eventStreams.total >= 1);
     assert.ok(Array.isArray(body.server.pages));
+    const matchingPage = body.server.pages.find((p) => p.holder === 'page-holder-xyz');
+    assert.ok(matchingPage, 'server.pages must include page-holder-xyz');
+    assert.equal(matchingPage.agent, 1);
+    assert.equal(matchingPage.client, 'Chrome · Windows');
+
     assert.ok(Array.isArray(body.sessions));
     assert.ok(body.session && body.session.sessionId === 'default');
     assert.ok(Array.isArray(body.session.eventStreams));
+    const matchingStream = body.session.eventStreams.find((s) => s.holder === 'page-holder-xyz');
+    assert.ok(matchingStream, 'session.eventStreams must include stream with holder page-holder-xyz');
+    assert.equal(matchingStream.client, 'Chrome · Windows');
+
     assert.ok(body.session.subagents && typeof body.session.subagents.active === 'boolean');
+
+    // Close client
+    clientReq.destroy();
   });
 });
