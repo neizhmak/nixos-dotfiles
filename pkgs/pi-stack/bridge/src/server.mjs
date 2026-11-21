@@ -1,10 +1,13 @@
 import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import { URL } from 'node:url';
-import { config } from './config.mjs';
+import { config, getProfilesDir } from './config.mjs';
 import {
   listProfiles,
   getProfileInfo,
   getProfileTranscript,
+  getProfileImageFile,
   createProfile,
   deleteProfile,
   renameProfile,
@@ -222,6 +225,35 @@ export function createServer() {
         return sendJson(res, { error: 'Session not found' }, 404);
       }
 
+      // 4d. GET /api/sessions/:id/images/:hash
+      const imageMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/images\/([0-9a-fA-F]+)$/);
+      if (imageMatch && method === 'GET') {
+        const id = decodeURIComponent(imageMatch[1]);
+        const hash = imageMatch[2];
+        const filePath = getProfileImageFile(id, hash);
+        if (!filePath || !fs.existsSync(filePath)) {
+          res.writeHead(404, { 'Content-Type': 'text/plain' });
+          return res.end('Image not found');
+        }
+
+        const ext = path.extname(filePath).toLowerCase();
+        const mimeTypes = {
+          '.png': 'image/png',
+          '.jpg': 'image/jpeg',
+          '.jpeg': 'image/jpeg',
+          '.webp': 'image/webp',
+          '.gif': 'image/gif',
+          '.svg': 'image/svg+xml',
+        };
+        const mime = mimeTypes[ext] || 'application/octet-stream';
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Cache-Control': 'public, max-age=31536000, immutable',
+        });
+        const stream = fs.createReadStream(filePath);
+        return stream.pipe(res);
+      }
+
       // 5. /api/sessions/:id
       const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessionMatch) {
@@ -322,7 +354,22 @@ export function createServer() {
         if (alive) {
           session.touch();
         }
-        const running = alive && session.isRunning();
+        let running = alive && session.isRunning();
+        if (!running) {
+          // Check if profile had recent file appends (active TUI or external turn)
+          try {
+            const mainDir = path.join(getProfilesDir(), id, 'main');
+            if (fs.existsSync(mainDir)) {
+              const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+              if (files.length > 0) {
+                const stat = fs.statSync(path.join(mainDir, files[files.length - 1]));
+                if (Date.now() - stat.mtimeMs < 30000) {
+                  running = true;
+                }
+              }
+            }
+          } catch {}
+        }
         const awaitingInput = alive && session.isAwaitingInput();
         const subagentsActive = hasUnsettledSubagents(id);
 

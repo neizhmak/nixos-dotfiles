@@ -11,6 +11,8 @@ import {
   navigateProfileTree,
   addBranchEntry,
   getProfileTranscript,
+  IMAGE_REF_REGEX,
+  PI_IMAGE_NOTE_REGEX,
 } from './profiles.mjs';
 
 export const CORE_TOOLS = [
@@ -619,8 +621,133 @@ class AgentSession extends EventEmitter {
     }
   }
 
+  broadcast(event) {
+    for (const client of this.clients) {
+      try {
+        client.write(`data: ${JSON.stringify(event)}\n\n`);
+      } catch {
+        this.clients.delete(client);
+      }
+    }
+    this.emit('event', event);
+  }
+
+  startWatching() {
+    if (this.watcher) return;
+    const mainDir = path.join(getProfilesDir(), this.profile, 'main');
+    if (!fs.existsSync(mainDir)) return;
+
+    let debounceTimer = null;
+    let lastSeenIndex = 0;
+
+    // Scan highest existing index
+    try {
+      const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+      if (files.length > 0) {
+        const lastFile = path.join(mainDir, files[files.length - 1]);
+        const content = fs.readFileSync(lastFile, 'utf8');
+        const lines = content.split('\n');
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const row = JSON.parse(line);
+            if (typeof row.i === 'number' && row.i > lastSeenIndex) {
+              lastSeenIndex = row.i;
+            }
+          } catch {}
+        }
+      }
+    } catch {}
+
+    const checkNewEntries = () => {
+      // If we are actively running an internal process, it handles its own events
+      if (this.process && this.isAlive && this.isPromptRunning) return;
+
+      try {
+        const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+        if (files.length === 0) return;
+        const lastFile = path.join(mainDir, files[files.length - 1]);
+        const content = fs.readFileSync(lastFile, 'utf8');
+        const lines = content.split('\n');
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          let row;
+          try { row = JSON.parse(line); } catch { continue; }
+          if (typeof row.i !== 'number' || row.i <= lastSeenIndex) continue;
+
+          lastSeenIndex = row.i;
+
+          if (row.kind === 'user') {
+            const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
+            const hashes = matches.map(m => m[1]);
+            const cleanText = (row.text || '')
+              .replace(PI_IMAGE_NOTE_REGEX, '')
+              .replace(IMAGE_REF_REGEX, '')
+              .trim();
+
+            let content;
+            if (hashes.length > 0) {
+              const imageBlocks = hashes.map(hash => ({
+                type: 'image',
+                source: {
+                  type: 'url',
+                  url: `/api/sessions/${encodeURIComponent(this.profile)}/images/${hash}`,
+                },
+              }));
+              content = cleanText ? [{ type: 'text', text: cleanText }, ...imageBlocks] : imageBlocks;
+            } else {
+              content = row.text || '';
+            }
+
+            const userMsg = { role: 'user', content, timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
+            this.broadcast({ type: 'message_start', message: userMsg });
+            this.broadcast({ type: 'message_end', message: userMsg });
+            this.broadcast({ type: 'agent_start' });
+          } else if (row.kind === 'talk') {
+            const talkMsg = { role: 'assistant', content: [{ type: 'text', text: row.text || '' }], timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
+            this.broadcast({ type: 'message_start', message: talkMsg });
+            this.broadcast({ type: 'message_end', message: talkMsg });
+            this.broadcast({ type: 'agent_end' });
+            this.broadcast({ type: 'agent_settled' });
+          } else if (row.kind === 'tool') {
+            let toolName = 'tool';
+            let args = {};
+            const firstSpace = (row.text || '').indexOf(' ');
+            if (firstSpace !== -1) {
+              toolName = row.text.slice(0, firstSpace).trim();
+              try { args = JSON.parse(row.text.slice(firstSpace + 1).trim()); } catch { args = { input: row.text.slice(firstSpace + 1).trim() }; }
+            } else {
+              toolName = (row.text || '').trim();
+            }
+            this.broadcast({
+              type: 'tool_execution_start',
+              toolCallId: `call_${row.i}`,
+              toolName,
+              args,
+            });
+          } else if (row.kind === 'echo') {
+            this.broadcast({
+              type: 'tool_execution_end',
+              toolCallId: `call_${row.i - 1}`,
+              result: { text: row.text || '' },
+            });
+          }
+        }
+      } catch {}
+    };
+
+    try {
+      this.watcher = fs.watch(mainDir, () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(checkNewEntries, 50);
+      });
+    } catch {}
+  }
+
   addClient(res) {
     this.clients.add(res);
+    this.startWatching();
     this.touch();
 
     // Send connected event so client AgentEventConnection marks the stream as ready
@@ -633,6 +760,10 @@ class AgentSession extends EventEmitter {
 
     res.on('close', () => {
       this.clients.delete(res);
+      if (this.clients.size === 0 && !this.isAlive && this.watcher) {
+        try { this.watcher.close(); } catch {}
+        this.watcher = null;
+      }
       this.touch();
     });
   }
@@ -659,6 +790,10 @@ class AgentSession extends EventEmitter {
 
   stop() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.watcher) {
+      try { this.watcher.close(); } catch {}
+      this.watcher = null;
+    }
     const proc = this.process;
     this.isAlive = false;
     this.process = null;

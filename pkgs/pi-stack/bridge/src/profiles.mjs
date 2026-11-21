@@ -241,6 +241,103 @@ export function addBranchEntry(name, entry) {
   return entry;
 }
 
+export const IMAGE_REF_REGEX = /\[image\s+([0-9a-fA-F]{16})\]/g;
+export const PI_IMAGE_NOTE_REGEX = /\[Image:\s+original\s+\d+x\d+.*?\]/g;
+
+export function contractTree(allEntries) {
+  if (!allEntries || allEntries.length === 0) return [];
+
+  const childrenMap = new Map();
+  for (const e of allEntries) {
+    if (e.parentId) {
+      if (!childrenMap.has(e.parentId)) childrenMap.set(e.parentId, []);
+      childrenMap.get(e.parentId).push(e.id);
+    }
+  }
+
+  const entryMap = new Map(allEntries.map(e => [e.id, e]));
+
+  function getPreview(entry) {
+    if (!entry?.message?.content) return undefined;
+    const c = entry.message.content;
+    const txt = typeof c === 'string' ? c : (Array.isArray(c) ? (c[0]?.text || '') : '');
+    return txt ? { text: txt.slice(0, 40) } : undefined;
+  }
+
+  function buildProjectedNode(entryId, visited = new Set()) {
+    if (visited.has(entryId)) return null;
+    visited.add(entryId);
+
+    const entry = entryMap.get(entryId);
+    if (!entry) return null;
+
+    const childrenIds = childrenMap.get(entryId) || [];
+    if (childrenIds.length === 1) {
+      const compressed = [];
+      let currId = childrenIds[0];
+      while (currId) {
+        const nextChildren = childrenMap.get(currId) || [];
+        if (nextChildren.length !== 1) {
+          const childNode = buildProjectedNode(currId, visited);
+          return {
+            entry: {
+              id: entry.id,
+              parentId: entry.parentId || null,
+              type: entry.type,
+              timestamp: entry.timestamp,
+            },
+            children: childNode ? [childNode] : [],
+            ...(compressed.length > 0 ? { compressedEntryIds: compressed } : {}),
+            ...(getPreview(entry) ? { branchPreview: getPreview(entry) } : {}),
+          };
+        }
+        compressed.push(currId);
+        visited.add(currId);
+        currId = nextChildren[0];
+      }
+    }
+
+    return {
+      entry: {
+        id: entry.id,
+        parentId: entry.parentId || null,
+        type: entry.type,
+        timestamp: entry.timestamp,
+      },
+      children: childrenIds.map(cId => buildProjectedNode(cId, visited)).filter(Boolean),
+      ...(getPreview(entry) ? { branchPreview: getPreview(entry) } : {}),
+    };
+  }
+
+  const rootEntries = allEntries.filter(e => !e.parentId || !entryMap.has(e.parentId));
+  return rootEntries.map(r => buildProjectedNode(r.id)).filter(Boolean);
+}
+
+export function getProfileImageFile(profileName, hash) {
+  const sanitized = sanitizeProfileName(profileName);
+  const dir = path.join(getProfilesDir(), sanitized, 'images');
+  if (fs.existsSync(dir)) {
+    try {
+      const files = fs.readdirSync(dir);
+      const match = files.find(f => f.startsWith(`${hash}.`));
+      if (match) return path.join(dir, match);
+    } catch {}
+  }
+  const baseDir = getProfilesDir();
+  try {
+    const profiles = fs.readdirSync(baseDir);
+    for (const p of profiles) {
+      const pImages = path.join(baseDir, p, 'images');
+      if (fs.existsSync(pImages)) {
+        const files = fs.readdirSync(pImages);
+        const match = files.find(f => f.startsWith(`${hash}.`));
+        if (match) return path.join(pImages, match);
+      }
+    }
+  } catch {}
+  return null;
+}
+
 export function getProfileTranscript(name, options = {}) {
   const info = getProfileInfo(name);
   if (!info) return null;
@@ -253,6 +350,8 @@ export function getProfileTranscript(name, options = {}) {
   if (fs.existsSync(mainDir)) {
     const mainFiles = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
     let prevEntryId = null;
+    let lastToolCallId = null;
+    let lastToolName = null;
 
     for (const f of mainFiles) {
       try {
@@ -267,9 +366,102 @@ export function getProfileTranscript(name, options = {}) {
           const entryId = `entry_${row.i ?? trunkEntries.length + 1}`;
 
           if (row.kind === 'user') {
+            const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
+            const hashes = matches.map(m => m[1]);
+            const cleanText = (row.text || '')
+              .replace(PI_IMAGE_NOTE_REGEX, '')
+              .replace(IMAGE_REF_REGEX, '')
+              .trim();
+
+            let content;
+            if (hashes.length > 0) {
+              const imageBlocks = hashes.map(hash => ({
+                type: 'image',
+                source: {
+                  type: 'url',
+                  url: `/api/sessions/${encodeURIComponent(name)}/images/${hash}`,
+                },
+              }));
+              content = cleanText ? [{ type: 'text', text: cleanText }, ...imageBlocks] : imageBlocks;
+            } else {
+              content = row.text || '';
+            }
+
             const msg = {
               role: 'user',
-              content: row.text || '',
+              content,
+              timestamp: ts,
+            };
+            trunkEntries.push({
+              id: entryId,
+              parentId: prevEntryId,
+              type: 'message',
+              timestamp: new Date(ts).toISOString(),
+              message: msg,
+            });
+            prevEntryId = entryId;
+            trunkLeafId = entryId;
+          } else if (row.kind === 'tool') {
+            let toolName = 'tool';
+            let input = {};
+            const firstSpace = (row.text || '').indexOf(' ');
+            if (firstSpace !== -1) {
+              toolName = row.text.slice(0, firstSpace).trim();
+              const rest = row.text.slice(firstSpace + 1).trim();
+              try { input = JSON.parse(rest); } catch { input = { command: rest }; }
+            } else {
+              toolName = (row.text || '').trim();
+            }
+            const toolCallId = `call_${row.i ?? trunkEntries.length + 1}`;
+            lastToolCallId = toolCallId;
+            lastToolName = toolName;
+
+            const msg = {
+              role: 'assistant',
+              content: [
+                {
+                  type: 'toolCall',
+                  toolCallId,
+                  toolName,
+                  input,
+                }
+              ],
+              timestamp: ts,
+            };
+            trunkEntries.push({
+              id: entryId,
+              parentId: prevEntryId,
+              type: 'message',
+              timestamp: new Date(ts).toISOString(),
+              message: msg,
+            });
+            prevEntryId = entryId;
+            trunkLeafId = entryId;
+          } else if (row.kind === 'echo') {
+            const echoHashes = [...(row.text || '').matchAll(IMAGE_REF_REGEX)].map(m => m[1]);
+            const echoCleanText = (row.text || '').replace(IMAGE_REF_REGEX, '').trim();
+            const echoContent = [];
+            if (echoCleanText) {
+              echoContent.push({ type: 'text', text: echoCleanText });
+            }
+            for (const h of echoHashes) {
+              echoContent.push({
+                type: 'image',
+                source: {
+                  type: 'url',
+                  url: `/api/sessions/${encodeURIComponent(name)}/images/${h}`,
+                },
+              });
+            }
+            if (echoContent.length === 0) {
+              echoContent.push({ type: 'text', text: row.text || '' });
+            }
+
+            const msg = {
+              role: 'toolResult',
+              toolCallId: lastToolCallId || `call_${row.i ?? trunkEntries.length + 1}`,
+              toolName: lastToolName || 'tool',
+              content: echoContent,
               timestamp: ts,
             };
             trunkEntries.push({
@@ -300,6 +492,22 @@ export function getProfileTranscript(name, options = {}) {
             const msg = {
               role: 'custom',
               customType: 'subagent_report',
+              content: row.text || '',
+              timestamp: ts,
+            };
+            trunkEntries.push({
+              id: entryId,
+              parentId: prevEntryId,
+              type: 'custom_message',
+              timestamp: new Date(ts).toISOString(),
+              message: msg,
+            });
+            prevEntryId = entryId;
+            trunkLeafId = entryId;
+          } else if (row.kind === 'note') {
+            const msg = {
+              role: 'custom',
+              customType: 'memory_note',
               content: row.text || '',
               timestamp: ts,
             };
@@ -370,50 +578,21 @@ export function getProfileTranscript(name, options = {}) {
     };
   }
 
-  // Build the tree
-  const nodeMap = new Map();
-  const roots = [];
-
-  for (const entry of allEntries) {
-    const previewText = entry.message?.content
-      ? (typeof entry.message.content === 'string'
-          ? entry.message.content
-          : entry.message.content[0]?.text || '').slice(0, 100)
-      : '';
-
-    nodeMap.set(entry.id, {
-      entry: {
-        id: entry.id,
-        parentId: entry.parentId || null,
-        type: entry.type,
-        timestamp: entry.timestamp,
-      },
-      children: [],
-      ...(previewText ? { branchPreview: { text: previewText } } : {}),
-    });
-  }
-
-  for (const entry of allEntries) {
-    const node = nodeMap.get(entry.id);
-    if (entry.parentId && nodeMap.has(entry.parentId)) {
-      nodeMap.get(entry.parentId).children.push(node);
-    } else {
-      roots.push(node);
-    }
-  }
+  // Build contracted summary tree
+  const roots = contractTree(allEntries);
+  const entryLookup = new Map(allEntries.map(e => [e.id, e]));
 
   // Determine active leaf
   let selectedLeafId = options.leafId;
   if (!selectedLeafId) {
-    selectedLeafId = branchState.activeLeafId && nodeMap.has(branchState.activeLeafId)
+    selectedLeafId = branchState.activeLeafId && entryLookup.has(branchState.activeLeafId)
       ? branchState.activeLeafId
       : (allEntries[allEntries.length - 1]?.id || null);
   }
 
   // Build active branch path from selectedLeafId back to root
   const activePath = [];
-  let curr = nodeMap.has(selectedLeafId) ? allEntries.find(e => e.id === selectedLeafId) : allEntries[allEntries.length - 1];
-  const entryLookup = new Map(allEntries.map(e => [e.id, e]));
+  let curr = entryLookup.get(selectedLeafId) || allEntries[allEntries.length - 1];
   const seen = new Set();
 
   while (curr && !seen.has(curr.id)) {
@@ -425,12 +604,36 @@ export function getProfileTranscript(name, options = {}) {
   // Pagination (tail cap & before walk)
   const beforeIdx = options.before ? activePath.findIndex(e => e.id === options.before) : -1;
   const candidates = beforeIdx !== -1 ? activePath.slice(0, beforeIdx) : activePath;
-  const tail = typeof options.tail === 'number' && options.tail > 0 ? options.tail : candidates.length;
-  const tailEntries = candidates.slice(-tail);
+  const tail = typeof options.tail === 'number' && options.tail > 0 ? options.tail : 50;
+
+  // Visible turn count: user messages, talk assistant messages, custom messages
+  // Tool calls and results are grouped inside turns, capped at rawCap.
+  const rawCap = Math.max(200, tail * 10);
+  let visibleCount = 0;
+  let sliceStart = 0;
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const e = candidates[i];
+    const isVisible = e.type === 'custom_message'
+      || (e.type === 'message' && (e.message?.role === 'user' || (e.message?.role === 'assistant' && e.message.content?.some(b => b.type === 'text'))));
+    if (isVisible) {
+      visibleCount++;
+      if (visibleCount >= tail) {
+        sliceStart = i;
+        break;
+      }
+    }
+    if ((candidates.length - i) >= rawCap) {
+      sliceStart = i;
+      break;
+    }
+  }
+
+  const tailEntries = candidates.slice(sliceStart);
   const tailMessages = tailEntries.map(e => e.message);
   const tailEntryIds = tailEntries.map(e => e.id);
-  const hasMore = tailEntries.length < candidates.length;
-  const turnsBefore = Math.max(0, candidates.length - tailEntries.length);
+  const hasMore = sliceStart > 0;
+  const turnsBefore = sliceStart;
   const oldestEntryId = tailEntryIds[0] || null;
 
   // Read config for model and thinking level
@@ -452,12 +655,14 @@ export function getProfileTranscript(name, options = {}) {
 
   const sessionStats = getSessionStats(name) || {};
   const userCount = allEntries.filter(e => e.message?.role === 'user').length;
-  const assistantCount = allEntries.filter(e => e.message?.role === 'assistant').length;
+  const assistantCount = allEntries.filter(e => e.message?.role === 'assistant' && e.message.content?.some(b => b.type === 'text')).length;
+  const toolCallCount = allEntries.filter(e => e.message?.role === 'assistant' && e.message.content?.some(b => b.type === 'toolCall')).length;
+  const toolResultCount = allEntries.filter(e => e.message?.role === 'toolResult').length;
   const stats = {
     userMessages: userCount,
     assistantMessages: assistantCount,
-    toolCalls: sessionStats.toolCalls || 0,
-    toolResults: sessionStats.toolCalls || 0,
+    toolCalls: toolCallCount || sessionStats.toolCalls || 0,
+    toolResults: toolResultCount || sessionStats.toolCalls || 0,
     totalMessages: allEntries.length,
     tokens: sessionStats.tokens || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     cost: sessionStats.cost || 0,

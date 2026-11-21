@@ -341,4 +341,25 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(res.status, 200);
     assert.ok(res.body.includes('<!DOCTYPE html>'));
   });
+
+  await t.test('Image serving and historical process tools in transcript', async () => {
+    const res = await request(server, '/api/sessions/optchat?tail=50');
+    assert.equal(res.status, 200);
+    assert.ok(res.json.context.messages.length > 0);
+
+    const hasToolCalls = res.json.context.messages.some(m => m.role === 'assistant' && m.content?.some(b => b.type === 'toolCall'));
+    const hasToolResults = res.json.context.messages.some(m => m.role === 'toolResult');
+    assert.ok(hasToolCalls, 'Historical assistant tool calls must be present in transcript');
+    assert.ok(hasToolResults, 'Historical tool results must be present in transcript');
+
+    const userMsgWithImages = res.json.context.messages.find(m => m.role === 'user' && Array.isArray(m.content) && m.content.some(b => b.type === 'image'));
+    assert.ok(userMsgWithImages, 'User message with image blocks must be present');
+    const imgBlock = userMsgWithImages.content.find(b => b.type === 'image');
+    assert.ok(imgBlock?.source?.url, 'Image block must have a source.url');
+
+    const imgRes = await request(server, imgBlock.source.url);
+    assert.equal(imgRes.status, 200);
+    assert.ok(imgRes.headers['content-type']?.startsWith('image/'));
+    assert.ok(imgRes.body.length > 0);
+  });
 });
