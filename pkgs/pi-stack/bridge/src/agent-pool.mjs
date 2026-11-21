@@ -269,11 +269,14 @@ function syncModelAndCompactor(profile, { provider, modelId, thinkingLevel }) {
     const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     const thinking = thinkingLevel || cfg.main?.thinking || cfg.compactor?.thinking || 'high';
     const p = provider || cfg.main?.provider || 'cliproxyapi';
-    const m = modelId || cfg.main?.model || 'gemini-3.8-flash-high';
+    let m = modelId || cfg.main?.model || 'gemini-3.8-flash-high';
+    if (m.includes('/')) {
+      m = m.split('/').slice(1).join('/');
+    }
 
     const choice = {
       provider: p,
-      model: m.includes('/') ? m : `${p}/${m}`,
+      model: m,
       thinking,
     };
 
@@ -488,14 +491,25 @@ class AgentSession extends EventEmitter {
 
     // 3. Model switching (sync main and compactor)
     if (command.type === 'set_model') {
-      syncModelAndCompactor(this.profile, {
-        provider: command.provider,
-        modelId: command.modelId,
-      });
-      if (this.process && this.isAlive) {
-        await this.rawSend(command).catch(() => {});
+      const p = command.provider || 'cliproxyapi';
+      let m = command.modelId || 'gemini-3.8-flash-high';
+      if (m.includes('/')) {
+        m = m.split('/').slice(1).join('/');
       }
-      return { success: true };
+      syncModelAndCompactor(this.profile, {
+        provider: p,
+        modelId: m,
+      });
+      let result = { provider: p, id: m };
+      if (this.process && this.isAlive) {
+        try {
+          const res = await this.rawSend({ type: 'set_model', provider: p, modelId: m });
+          if (res && (res.provider || res.id)) {
+            result = { provider: res.provider || p, id: res.id || m };
+          }
+        } catch {}
+      }
+      return result;
     }
 
     // 4. Thinking level change (sync main and compactor)

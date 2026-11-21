@@ -239,9 +239,11 @@ test('Bridge API integration test suite', async (t) => {
     // Verify config.json has both main AND compactor set identically
     const profileDir = path.join(getProfilesDir(), testProfileId);
     const cfg = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
-    assert.equal(cfg.main.model, 'custom-provider/custom-model');
+    assert.equal(cfg.main.provider, 'custom-provider');
+    assert.equal(cfg.main.model, 'custom-model');
     assert.equal(cfg.main.thinking, 'xhigh');
-    assert.equal(cfg.compactor.model, 'custom-provider/custom-model');
+    assert.equal(cfg.compactor.provider, 'custom-provider');
+    assert.equal(cfg.compactor.model, 'custom-model');
     assert.equal(cfg.compactor.thinking, 'xhigh');
   });
 

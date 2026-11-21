@@ -127,8 +127,9 @@ export function createProfile(rawName) {
   fs.mkdirSync(path.join(dir, 'runs'), { recursive: true });
 
   const defaultConfig = {
-    compactor: { model: 'cliproxyapi/gemini-3.8-flash-high', thinking: 'high' },
-    subagent: { model: 'cliproxyapi/gemini-3.8-flash-high', thinking: 'high' },
+    compactor: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
+    subagent: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
+    main: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
   };
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(defaultConfig, null, 2) + '\n');
 
