@@ -55,11 +55,11 @@
     },
     "nixpkgs-stable": {
       "locked": {
-        "lastModified": 1795370043,
-        "narHash": "sha256-s/0jq8usZtLVOolYBwmyUmd3JsfAu7w3FU+a0dgMqSY=",
+        "lastModified": 1795502373,
+        "narHash": "sha256-CiSQ3/bsP5gXG2SQzOgwhqwl9MkBRhQQqJd3YmpaYL4=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "0dc498bfe49baeb18b0f9891e800b53bb2603193",
+        "rev": "5b31ff946309736077f0c4ee23bb85d0a0a1c181",
         "type": "github"
       },
       "original": {
@@ -67,6 +67,42 @@
         "ref": "nixos-26.05",
         "repo": "nixpkgs",
         "type": "github"
+      }
+    },
+    "pi-coding-agent-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-dKMKjHQBzHvw6NI4v9r02VzdlaqSbpMJmT20MoseIyE=",
+        "type": "file",
+        "url": "https://registry.npmjs.org/@earendil-works%2Fpi-coding-agent/latest"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://registry.npmjs.org/@earendil-works%2Fpi-coding-agent/latest"
+      }
+    },
+    "pi-optchat-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-B/nKMv8qsd1Um/kSaMvPe7G67fF4AB2p0esxxdGTWfs=",
+        "type": "file",
+        "url": "https://registry.npmjs.org/pi-optchat/latest"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://registry.npmjs.org/pi-optchat/latest"
+      }
+    },
+    "pi-web-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-QY7NaOpgBIs6c75FSzRi7qthiMwNvmeXRqZPkx9AJHE=",
+        "type": "file",
+        "url": "https://registry.npmjs.org/@agegr%2Fpi-web/latest"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://registry.npmjs.org/@agegr%2Fpi-web/latest"
       }
     },
     "prime-agent-latest-json": {
@@ -86,6 +122,9 @@
         "nixos-wsl": "nixos-wsl",
         "nixpkgs": "nixpkgs",
         "nixpkgs-stable": "nixpkgs-stable",
+        "pi-coding-agent-latest-json": "pi-coding-agent-latest-json",
+        "pi-optchat-latest-json": "pi-optchat-latest-json",
+        "pi-web-latest-json": "pi-web-latest-json",
         "prime-agent-latest-json": "prime-agent-latest-json"
       }
     }
