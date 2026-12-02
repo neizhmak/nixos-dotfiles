@@ -14,8 +14,10 @@ import {
 } from './subagents.mjs';
 import {
   getProfileCwd,
+  getProfileRuntimeTools,
   getProfileSystemPrompt,
   getProfileToolNames,
+  getProfileToolsPinnedMtime,
   setProfileToolNames,
   readProfileModelConfig,
   syncModelAndCompactor,
@@ -210,8 +212,94 @@ export const CORE_TOOLS = [
   },
 ];
 
-function getToolsForProfile(profile) {
+const BUILTIN_TOOL_NAMES = new Set([
+  'read',
+  'bash',
+  'powershell',
+  'xonsh',
+  'edit',
+  'write',
+  'grep',
+  'find',
+  'ls',
+]);
+
+function modelExistsInCatalogFile(provider, modelId) {
+  try {
+    const files = [
+      path.join(config.piAgentDir, 'models.json'),
+      path.join(os.homedir(), '.pi', 'agent', 'models.json'),
+    ];
+    for (const file of files) {
+      if (!fs.existsSync(file)) continue;
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const entry = parsed?.providers?.[provider];
+      if (!entry) continue;
+      const models = Array.isArray(entry.models) ? entry.models : [];
+      if (models.some((m) => m && (m.id === modelId || m.id === modelId.replace(/^.*\//, '')))) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeRuntimeToolList(rawTools) {
+  if (!Array.isArray(rawTools)) return null;
+  return rawTools
+    .filter((t) => t && typeof t === 'object' && typeof t.name === 'string' && t.exposure !== 'hidden')
+    .map((t) => ({
+      name: t.name,
+      description: typeof t.description === 'string' ? t.description : '',
+      parameters: (t.parameters && typeof t.parameters === 'object') ? t.parameters : { type: 'object', properties: {} },
+      ...(Array.isArray(t.promptGuidelines) && t.promptGuidelines.length > 0 ? { promptGuidelines: t.promptGuidelines } : {}),
+      ...(typeof t.exposure === 'string' ? { exposure: t.exposure } : {}),
+      ...(typeof t.namespace === 'string' ? { namespace: t.namespace } : {}),
+      active: Boolean(t.active),
+      declarationHidden: Boolean(t.declarationHidden),
+    }));
+}
+
+function applyPinnedOverlayToTools(tools, pinned) {
+  if (pinned === undefined) return tools;
+  if (pinned.length === 0) {
+    return tools.map((t) => ({ ...t, active: false }));
+  }
+  const registeredNames = new Set(tools.map((t) => t.name));
+  const desiredBuiltins = new Set();
+  for (const name of pinned) {
+    if (name === 'bash' && registeredNames.has('xonsh')) {
+      desiredBuiltins.add('xonsh');
+    } else if (BUILTIN_TOOL_NAMES.has(name)) {
+      desiredBuiltins.add(name);
+    }
+  }
+  const explicitExtra = new Set(pinned.filter((name) => !BUILTIN_TOOL_NAMES.has(name)));
+  return tools.map((t) => {
+    if (BUILTIN_TOOL_NAMES.has(t.name)) {
+      return { ...t, active: desiredBuiltins.has(t.name) };
+    }
+    return { ...t, active: t.active || explicitExtra.has(t.name) };
+  });
+}
+
+function getToolsForProfile(profile, session = null) {
+  const liveTools = session?.runtimeTools;
+  const diskTools = getProfileRuntimeTools(profile);
+  const baseTools = Array.isArray(liveTools) ? liveTools : diskTools;
   const pinned = getProfileToolNames(profile);
+
+  if (Array.isArray(baseTools) && baseTools.length > 0) {
+    const pinnedMtime = getProfileToolsPinnedMtime(profile);
+    const snapshotUpdatedAt = session?.runtimeToolsUpdatedAt || 0;
+    if (pinned !== undefined && (!liveTools || pinnedMtime > snapshotUpdatedAt)) {
+      return applyPinnedOverlayToTools(baseTools, pinned);
+    }
+    return baseTools.map((t) => ({ ...t }));
+  }
+
   if (pinned === undefined) {
     return CORE_TOOLS.map((t) => ({ ...t, active: true }));
   }
@@ -364,6 +452,104 @@ class AgentSession extends EventEmitter {
     this.pendingRequests = new Map();
     this.queuedMessages = { steering: [], followUp: [] };
     this.branchTurnCapture = null;
+    this.runtimeTools = null;
+    this.runtimeToolsUpdatedAt = 0;
+    this.runtimeToolsWaiters = [];
+    this.stateRequestInFlight = null;
+  }
+
+  resolveRuntimeToolsWaiters(tools = this.runtimeTools) {
+    if (this.runtimeToolsWaiters.length === 0) return;
+    const remaining = [];
+    for (const waiter of this.runtimeToolsWaiters) {
+      if (!this.isAlive || this.runtimeToolsUpdatedAt >= waiter.minUpdatedAt) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(tools);
+      } else {
+        remaining.push(waiter);
+      }
+    }
+    this.runtimeToolsWaiters = remaining;
+  }
+
+  applyModelToConfig(provider, modelId, thinkingLevel) {
+    syncModelAndCompactor(this.profile, { provider, modelId, thinkingLevel });
+    return { provider, id: modelId };
+  }
+
+  async getLiveThinkingLevel() {
+    if (!this.process || !this.isAlive) return null;
+    // Shares the in-flight get_state reply when there is one (pi-web asks for state
+    // right after a switch), so a switch never costs two round trips.
+    if (this.stateRequestInFlight) {
+      try {
+        const state = await this.stateRequestInFlight;
+        const level = state?.thinkingLevel ?? state?.thinking;
+        return typeof level === 'string' && level ? level : null;
+      } catch {
+        return null;
+      }
+    }
+    try {
+      const state = await this.rawSend({ type: 'get_state' }, 3000);
+      const level = state?.thinkingLevel ?? state?.thinking;
+      return typeof level === 'string' && level ? level : null;
+    } catch {
+      return null;
+    }
+  }
+
+  sendStateCommand(command, timeoutMs = 10000) {
+    const pending = this.rawSend(command, timeoutMs);
+    this.stateRequestInFlight = pending;
+    const clear = () => { if (this.stateRequestInFlight === pending) this.stateRequestInFlight = null; };
+    pending.then(clear, clear);
+    return pending;
+  }
+
+  waitForRuntimeTools(minUpdatedAt = 0, timeoutMs = 2500) {
+    if (Array.isArray(this.runtimeTools) && this.runtimeToolsUpdatedAt >= minUpdatedAt) {
+      return Promise.resolve(this.runtimeTools);
+    }
+    if (!this.process || !this.isAlive) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      const waiter = { minUpdatedAt, resolve, timer: null };
+      waiter.timer = setTimeout(() => {
+        this.runtimeToolsWaiters = this.runtimeToolsWaiters.filter((w) => w !== waiter);
+        resolve(this.runtimeTools);
+      }, timeoutMs);
+      if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+      this.runtimeToolsWaiters.push(waiter);
+    });
+  }
+
+  // Pi announces itself with setStatus calls and only answers RPC commands once its session
+  // finished booting. Probing get_state is the cheapest way to learn that it is listening.
+  async waitUntilReady(timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!this.process || !this.isAlive) return false;
+      try {
+        await this.rawSend({ type: 'get_state' }, Math.min(5000, Math.max(1000, deadline - Date.now())));
+        return true;
+      } catch (err) {
+        if (!this.process || !this.isAlive) return false;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    return false;
+  }
+
+  // Restart the Pi child so it re-reads models.json (the catalog is loaded once at startup).
+  async restartRuntime() {
+    if (this.isRunning()) {
+      throw new Error('Wait for the current response to finish before restarting the runtime.');
+    }
+    this.stop();
+    this.start();
+    await this.waitUntilReady(15000);
   }
 
   start() {
@@ -375,19 +561,11 @@ class AgentSession extends EventEmitter {
       : os.homedir();
 
     const { model, thinkingLevel } = readProfileModelConfig(this.profile);
-    const pinnedTools = getProfileToolNames(this.profile);
 
     const args = ['--mode', 'rpc', '--optchat-profile', this.profile];
     if (model?.provider) args.push('--provider', model.provider);
     if (model?.modelId) args.push('--model', model.modelId);
     if (thinkingLevel) args.push('--thinking', thinkingLevel);
-    if (pinnedTools !== undefined) {
-      if (pinnedTools.length === 0) {
-        args.push('--no-builtin-tools');
-      } else {
-        args.push('--tools', pinnedTools.join(','));
-      }
-    }
 
     const env = {
       ...process.env,
@@ -450,6 +628,7 @@ class AgentSession extends EventEmitter {
       this.inFlightUserMessage = null;
       this.activeToolEvents.clear();
       this.pendingUiRequests.clear();
+      this.resolveRuntimeToolsWaiters(null);
       this.rejectAllPending(new Error(`Agent process exited (code=${code}, signal=${signal})`));
       if (wasRunning) {
         this.broadcast({ type: 'agent_end' });
@@ -569,6 +748,28 @@ class AgentSession extends EventEmitter {
     }
 
     if (event.type === 'extension_ui_request') {
+      if (event.method === 'setStatus' && event.statusKey === 'auto-continue') {
+        if (this.agentEndFallbackTimer) {
+          clearTimeout(this.agentEndFallbackTimer);
+          this.agentEndFallbackTimer = null;
+        }
+        return;
+      }
+      if (event.method === 'setStatus' && event.statusKey === 'bridge.tools') {
+        if (typeof event.statusText === 'string' && event.statusText.trim()) {
+          try {
+            const parsed = normalizeRuntimeToolList(JSON.parse(event.statusText));
+            if (parsed) {
+              this.runtimeTools = parsed;
+              this.runtimeToolsUpdatedAt = Date.now();
+              this.resolveRuntimeToolsWaiters(parsed);
+            }
+          } catch {
+            // Ignore malformed runtime tools payload
+          }
+        }
+        return;
+      }
       if (event.id && ['select', 'confirm', 'input', 'editor', 'custom'].includes(event.method)) {
         this.pendingUiRequests.set(event.id, event);
         this.awaitingInput = true;
@@ -881,15 +1082,25 @@ class AgentSession extends EventEmitter {
 
     // 1. Tools tab & preset support
     if (command.type === 'get_tools') {
-      return getToolsForProfile(this.profile);
+      if (!this.process || !this.isAlive) {
+        if (!Array.isArray(this.runtimeTools) && !getProfileRuntimeTools(this.profile)) {
+          this.start();
+        }
+      }
+      if (this.process && this.isAlive && !Array.isArray(this.runtimeTools)) {
+        await this.waitForRuntimeTools(this.startedAt || 0, 2500);
+      }
+      return getToolsForProfile(this.profile, this);
     }
     if (command.type === 'set_tools') {
       setProfileToolNames(this.profile, command.toolNames);
       let recreated = false;
       if (this.process && this.isAlive && !this.isRunning()) {
+        const beforeRestart = Date.now();
         this.stop();
         this.start();
         recreated = true;
+        await this.waitForRuntimeTools(beforeRestart, 2500);
       }
       return { sessionId: this.profile, recreated };
     }
@@ -931,31 +1142,78 @@ class AgentSession extends EventEmitter {
 
     // 4. Model switching (sync main and compactor)
     if (command.type === 'set_model') {
-      const p = command.provider || 'cliproxyapi';
+      let p = command.provider || 'cliproxyapi';
       let m = command.modelId || 'gemini-3.8-flash-high';
-      if (m.includes('/')) {
-        m = m.split('/').slice(1).join('/');
+      if (!command.provider && command.modelId && m.includes('/')) {
+        const slash = m.indexOf('/');
+        p = m.slice(0, slash);
+        m = m.slice(slash + 1);
+      } else if (p && m.startsWith(`${p}/`)) {
+        m = m.slice(p.length + 1);
       }
-      syncModelAndCompactor(this.profile, { provider: p, modelId: m });
-      let result = { provider: p, id: m };
-      if (this.process && this.isAlive) {
+      const requestedLevel = command.thinkingLevel || command.level || command.thinking;
+      // A live Pi is the source of truth: switch it first, then record what it actually runs.
+      // (Writing config first used to persist a model Pi had rejected, so the UI showed a
+      // switch that never happened and the profile failed on its next start.)
+      if (!this.process || !this.isAlive) {
+        // An idle profile has no Pi yet; start one so the switch is validated against the
+        // real model catalog (a bogus choice must fail here, not on the next start).
+        if (!fs.existsSync(getProfileCwd(this.profile))) return this.applyModelToConfig(p, m, requestedLevel);
+        this.start();
+        // start() only spawns the process: Pi loads models.json while it boots, so give the
+        // runtime a moment to come up before pushing set_model.
+        await this.waitUntilReady(15000).catch(() => {});
+      }
+      let res;
+      try {
+        res = await this.rawSend({ type: 'set_model', provider: p, modelId: m }, 15000);
+      } catch (err) {
+        const message = err?.message || String(err);
+        // Pi reads models.json once at boot. A provider added or edited afterwards (for example
+        // the local balancer) is invisible until the runtime restarts, and the RPC answers
+        // `Model not found` even though the catalog on disk has it. Restart once and retry.
+        if (!/Model not found/i.test(message) || !modelExistsInCatalogFile(p, m)) {
+          // Pi rejected the switch (unknown model / no auth): leave both Pi and config on the
+          // previous choice and report it, instead of pretending success.
+          throw new Error(`Model switch failed in Pi: ${message}`);
+        }
+        await this.restartRuntime();
         try {
-          const res = await this.rawSend({ type: 'set_model', provider: p, modelId: m }, 10000);
-          if (res && (res.provider || res.id)) {
-            result = { provider: res.provider || p, id: res.id || m };
-          }
-        } catch {}
+          res = await this.rawSend({ type: 'set_model', provider: p, modelId: m }, 20000);
+        } catch (retryErr) {
+          throw new Error(`Model switch failed in Pi: ${retryErr?.message || String(retryErr)}`);
+        }
       }
-      return result;
+      if (res && (res.provider || res.id)) {
+        p = res.provider || p;
+        m = res.id || m;
+      }
+      let level = requestedLevel;
+      if (level) {
+        try {
+          await this.rawSend({ type: 'set_thinking_level', level }, 10000);
+        } catch (err) {
+          console.error(`[pi-rpc:${this.profile}] set_thinking_level failed:`, err?.message || err);
+          level = undefined;
+        }
+      }
+      // Pi may also apply the new model's own thinking level; keep config on what Pi reports.
+      const actualLevel = (await this.getLiveThinkingLevel()) || level || requestedLevel;
+      return this.applyModelToConfig(p, m, actualLevel);
     }
 
     // 5. Thinking level change (sync main and compactor)
     if (command.type === 'set_thinking_level') {
       const level = command.level || command.thinkingLevel;
-      syncModelAndCompactor(this.profile, { thinkingLevel: level });
+      if (!level) throw new Error('Thinking level is required');
       if (this.process && this.isAlive) {
-        await this.rawSend({ type: 'set_thinking_level', level }, 10000).catch(() => {});
+        try {
+          await this.rawSend({ type: 'set_thinking_level', level }, 10000);
+        } catch (err) {
+          throw new Error(`Thinking level switch failed in Pi: ${err?.message || String(err)}`);
+        }
       }
+      syncModelAndCompactor(this.profile, { thinkingLevel: level });
       return null;
     }
 
@@ -1012,8 +1270,11 @@ class AgentSession extends EventEmitter {
       let baseState = {};
       if (this.process && this.isAlive) {
         try {
-          baseState = await this.rawSend(command, 10000);
+          baseState = await this.sendStateCommand(command, 10000);
         } catch {}
+        if (!Array.isArray(this.runtimeTools)) {
+          await this.waitForRuntimeTools(this.startedAt || 0, 2000);
+        }
       }
 
       const { model, thinkingLevel } = readProfileModelConfig(this.profile);
@@ -1031,7 +1292,7 @@ class AgentSession extends EventEmitter {
         sessionFile: path.join(getProfilesDir(), this.profile, 'main'),
         model: currentModel,
         thinkingLevel: currentThinking,
-        tools: getToolsForProfile(this.profile),
+        tools: getToolsForProfile(this.profile, this),
         systemPrompt: getProfileSystemPrompt(this.profile),
         isStreaming: streaming,
         isPromptRunning: running,
