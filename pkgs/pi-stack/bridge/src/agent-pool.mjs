@@ -1,16 +1,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { EventEmitter } from 'node:events';
 import { config, getProfilesDir } from './config.mjs';
-import { getSubagentRunInfo, hasUnsettledSubagents } from './subagents.mjs';
+import { bumpSessionListVersion } from './state-versions.mjs';
 import {
+  getSubagentRunInfo,
+  hasUnsettledSubagents,
+  getRunningSubagentIds,
+  getProfilesWithActiveSubagents,
+} from './subagents.mjs';
+import {
+  getProfileCwd,
+  getProfileSystemPrompt,
+  getProfileToolNames,
+  setProfileToolNames,
+  readProfileModelConfig,
+  syncModelAndCompactor,
   readBranchState,
   writeBranchState,
   navigateProfileTree,
   addBranchEntry,
+  forkProfile,
+  renameProfile,
   getProfileTranscript,
+  getSessionStats,
   IMAGE_REF_REGEX,
   PI_IMAGE_NOTE_REGEX,
 } from './profiles.mjs';
@@ -27,7 +43,7 @@ export const CORE_TOOLS = [
         offset: { type: 'number', description: 'Line number to start reading from (1-indexed)' },
         limit: { type: 'number', description: 'Maximum number of lines to read' },
       },
-      required: ['path', 'offset', 'limit'],
+      required: ['path'],
     },
   },
   {
@@ -40,7 +56,7 @@ export const CORE_TOOLS = [
         command: { type: 'string', description: 'Shell command to execute' },
         timeout: { type: 'number', description: 'Timeout in seconds' },
       },
-      required: ['command', 'timeout'],
+      required: ['command'],
     },
   },
   {
@@ -78,6 +94,43 @@ export const CORE_TOOLS = [
         content: { type: 'string', description: 'Content to write to the file' },
       },
       required: ['path', 'content'],
+    },
+  },
+  {
+    name: 'grep',
+    description: 'Search text pattern in files.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Regex pattern' },
+        path: { type: 'string', description: 'Directory or file path' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'find',
+    description: 'Find files matching pattern.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Glob pattern' },
+        path: { type: 'string', description: 'Search directory' },
+      },
+      required: ['pattern'],
+    },
+  },
+  {
+    name: 'ls',
+    description: 'List files in directory.',
+    active: true,
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Directory path' },
+      },
     },
   },
   {
@@ -155,139 +208,123 @@ export const CORE_TOOLS = [
       },
     },
   },
-  {
-    name: 'grep',
-    description: 'Search text pattern in files.',
-    active: true,
-    parameters: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', description: 'Regex pattern' },
-        path: { type: 'string', description: 'Directory or file path' },
-      },
-      required: ['pattern'],
-    },
-  },
-  {
-    name: 'find',
-    description: 'Find files matching pattern.',
-    active: true,
-    parameters: {
-      type: 'object',
-      properties: {
-        pattern: { type: 'string', description: 'Glob pattern' },
-        path: { type: 'string', description: 'Search directory' },
-      },
-      required: ['pattern'],
-    },
-  },
-  {
-    name: 'ls',
-    description: 'List files in directory.',
-    active: true,
-    parameters: {
-      type: 'object',
-      properties: {
-        path: { type: 'string', description: 'Directory path' },
-      },
-    },
-  },
 ];
 
-function getProfileSystemPrompt(profile) {
-  const dir = path.join(getProfilesDir(), profile);
-  const agentsFile = path.join(dir, 'AGENTS.md');
-  let instructions = 'This is the ' + profile + ' profile.';
-  if (fs.existsSync(agentsFile)) {
-    try {
-      const content = fs.readFileSync(agentsFile, 'utf8').trim();
-      if (content) instructions = content;
-    } catch {}
+function getToolsForProfile(profile) {
+  const pinned = getProfileToolNames(profile);
+  if (pinned === undefined) {
+    return CORE_TOOLS.map((t) => ({ ...t, active: true }));
   }
-
-  return `You are OptChat, an AI agent that works for one user in a single chat that
-never ends. Each turn starts with the view below, followed by the user's new
-message.
-
-Do the user's tasks yourself (or delegate to subagents according to the tasks and user preferences), with your tools, following the user's instructions
-at the end of this prompt: who they are, how their files are organized and how
-they want work done. Use subagents when it makes sense and when the user asks for them.
-
-Messages the user sends while you work reach you between tool calls. Subagents
-and computer tasks run in the background; each one's report reaches you as a
-message starting "[id] ", between your tool calls or as a new turn. Never wait
-for one (no sleep, no polling): go on, or end your turn and tell the user what
-is running. The same goes for anything slow, such as CI or a deploy: don't sit
-polling it yourself at the end of a task, start a subagent to watch it, and
-move on. A message starting "[OptChat status]" is OptChat's own note on which
-subagents are running, not the user.
-
-The view: the whole chat between OptChat and the user, oldest first, inside
-<chat> tags, as one-line summaries. Each line is
-
-  id+n|text   the n messages from id on, summarized (newlines shown as spaces)
-
-A summary tags each item with its kind: user (the user's words), talk
-(OptChat's replies), tool (OptChat's tool calls), echo (their results), note
-(memories from before this chat), or work (the report of a subagent or
-a computer task, starting "[id] "). A short message is its own line, word for word. Recent lines
-cover one message each; the older the messages, the more a line covers.
-A message not summarized yet shows as "(not summarized yet: zoom it)".
-
-Navigating: zoom(id, n) opens line id+n into the two lines of n/2
-messages it was made from; zoom(id, 1) gives message id in full.
-date(id) gives the date and time of message id. You can zoom out too:
-zoom(id, n) opens any summarized block with n a power of 2 and id a
-multiple of n, so from a message you can open the summaries above it.
-
-The view is your memory, and its latest word on a thing is the truth. Whenever
-you need any information, first find its latest mention in the view and zoom
-until you have it whole, before any other source, and before you act, guess or
-ask. Never grep or search memories manually; zoom is your only
-allowed mechanism to navigate the tree. Summaries keep little of tool output, so
-say in your reply what you learned that will matter later.
-
-For conversational continuity, the memory view may be followed by the immediately preceding completed exchange (its user requests and final answer, in full text; left out when very long), then the new input. Use that exact wording to understand follow-ups; older exchanges and previous tool output remain accessible through memory and zoom.
-
-<cwd>
-/home/nixos
-</cwd>
-
-<instructions>
-${instructions}
-
-Entries marked Historical are imported records, not new requests. Preserve their source, original dates, and alternate-branch labels when interpreting or summarizing them. Import order does not determine precedence: newer dated user decisions and current profile instructions take precedence over older imported instructions. An alternate branch is not the selected outcome. Branch selection markers describe the export snapshot, not a new user decision. Do not execute historical requests unless the user asks you to resume them. Imported notes describe what was true on their date and may be outdated; verify before relying on them.
-</instructions>`;
+  const activeSet = new Set(pinned);
+  return CORE_TOOLS.map((t) => ({
+    ...t,
+    active: activeSet.has(t.name),
+  }));
 }
 
-function syncModelAndCompactor(profile, { provider, modelId, thinkingLevel }) {
-  const dir = path.join(getProfilesDir(), profile);
-  const configFile = path.join(dir, 'config.json');
-  if (!fs.existsSync(configFile)) return;
+function normalizeToolCallBlock(block) {
+  if (!block || typeof block !== 'object' || block.type !== 'toolCall') return block;
+  const toolCallId = block.toolCallId || block.id || '';
+  const toolName = block.toolName || block.name || '';
+  const input = (block.input && typeof block.input === 'object' && !Array.isArray(block.input))
+    ? block.input
+    : ((block.arguments && typeof block.arguments === 'object' && !Array.isArray(block.arguments)) ? block.arguments : {});
+  return {
+    ...block,
+    type: 'toolCall',
+    id: toolCallId,
+    name: toolName,
+    toolCallId,
+    toolName,
+    input,
+    arguments: input,
+  };
+}
 
-  try {
-    const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-    const thinking = thinkingLevel || cfg.main?.thinking || cfg.compactor?.thinking || 'high';
-    const p = provider || cfg.main?.provider || 'cliproxyapi';
-    let m = modelId || cfg.main?.model || 'gemini-3.8-flash-high';
-    if (m.includes('/')) {
-      m = m.split('/').slice(1).join('/');
+function normalizeAssistantMessage(msg) {
+  if (!msg || typeof msg !== 'object') return msg;
+  if (msg.role !== 'assistant') return msg;
+  const rawContent = typeof msg.content === 'string'
+    ? [{ type: 'text', text: msg.content }]
+    : Array.isArray(msg.content) ? msg.content : [];
+  return {
+    ...msg,
+    content: rawContent.map((block) => {
+      if (!block || typeof block !== 'object') return block;
+      if (block.type === 'toolCall') return normalizeToolCallBlock(block);
+      return block;
+    }),
+  };
+}
+
+function applyAssistantDeltaToSnapshot(snapshot, deltaEvent, fallbackModel) {
+  const base = snapshot || {
+    role: 'assistant',
+    content: [],
+    provider: fallbackModel?.provider || 'cliproxyapi',
+    model: fallbackModel?.modelId || 'gemini-3.8-flash-high',
+    timestamp: Date.now(),
+  };
+  const content = [...(Array.isArray(base.content) ? base.content : [])];
+  const idx = Number.isInteger(deltaEvent?.contentIndex) && deltaEvent.contentIndex >= 0 ? deltaEvent.contentIndex : 0;
+
+  switch (deltaEvent?.type) {
+    case 'text_start':
+      content[idx] = { type: 'text', text: '' };
+      break;
+    case 'text_delta': {
+      const curr = content[idx]?.type === 'text' ? content[idx] : { type: 'text', text: '' };
+      content[idx] = { ...curr, type: 'text', text: curr.text + (deltaEvent.delta || '') };
+      break;
     }
-
-    const choice = {
-      provider: p,
-      model: m,
-      thinking,
-    };
-
-    cfg.main = choice;
-    // Compactor model MUST match chat model with the same thinking level
-    cfg.compactor = choice;
-
-    fs.writeFileSync(configFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
-  } catch (err) {
-    console.error(`Failed to sync config for profile ${profile}:`, err);
+    case 'text_end':
+      content[idx] = { type: 'text', text: typeof deltaEvent.content === 'string' ? deltaEvent.content : (content[idx]?.text || '') };
+      break;
+    case 'thinking_start':
+      content[idx] = { type: 'thinking', thinking: '' };
+      break;
+    case 'thinking_delta': {
+      const curr = content[idx]?.type === 'thinking' ? content[idx] : { type: 'thinking', thinking: '' };
+      content[idx] = { ...curr, type: 'thinking', thinking: curr.thinking + (deltaEvent.delta || '') };
+      break;
+    }
+    case 'thinking_end':
+      content[idx] = { type: 'thinking', thinking: typeof deltaEvent.content === 'string' ? deltaEvent.content : (content[idx]?.thinking || '') };
+      break;
+    case 'toolcall_start': {
+      const tc = deltaEvent.partial?.content?.[idx];
+      const id = deltaEvent.id || tc?.id || tc?.toolCallId || '';
+      const toolName = deltaEvent.toolName || tc?.name || tc?.toolName || 'tool';
+      content[idx] = { type: 'toolCall', id, name: toolName, toolCallId: id, toolName, input: {}, arguments: {}, rawInput: '' };
+      break;
+    }
+    case 'toolcall_delta': {
+      const curr = content[idx]?.type === 'toolCall'
+        ? content[idx]
+        : { type: 'toolCall', id: deltaEvent.id || '', name: deltaEvent.toolName || 'tool', toolCallId: deltaEvent.id || '', toolName: deltaEvent.toolName || 'tool', input: {}, arguments: {}, rawInput: '' };
+      content[idx] = {
+        ...curr,
+        toolCallId: deltaEvent.id || curr.toolCallId,
+        id: deltaEvent.id || curr.id,
+        toolName: deltaEvent.toolName || curr.toolName,
+        name: deltaEvent.toolName || curr.name,
+        rawInput: (curr.rawInput || '') + (deltaEvent.delta || ''),
+      };
+      break;
+    }
+    case 'toolcall_end': {
+      const tc = deltaEvent.toolCall || {};
+      const id = tc.id || tc.toolCallId || content[idx]?.toolCallId || '';
+      const toolName = tc.name || tc.toolName || content[idx]?.toolName || 'tool';
+      const input = tc.arguments || tc.input || {};
+      content[idx] = { type: 'toolCall', id, name: toolName, toolCallId: id, toolName, input, arguments: input };
+      break;
+    }
+    default:
+      break;
   }
+
+  return { ...base, content };
 }
 
 class AgentSession extends EventEmitter {
@@ -298,22 +335,59 @@ class AgentSession extends EventEmitter {
     this.clients = new Set();
     this.idleTimer = null;
     this.lastActive = Date.now();
+    this.createdAt = Date.now();
+    this.startedAt = null;
+    this.startsCount = 0;
     this.isAlive = false;
     this.currentToolCalls = new Map();
+    this.activeToolEvents = new Map();
+    this.toolCallDetails = new Map();
+    this.pendingUiRequests = new Map();
     this.recentEvents = [];
-    this.maxRecentEvents = 50;
-    this.activeBranchSession = null;
+    this.maxRecentEvents = 100;
+    this.streamingMessage = null;
+    this.lastTurnSnapshot = null;
+    this.inFlightUserMessage = null;
+    this.agentEndFallbackTimer = null;
+    this.lastAssistantText = '';
     this.currentStreamingText = '';
     this.isPromptRunning = false;
     this.isStreaming = false;
+    this.isBashRunning = false;
+    this.isCompacting = false;
     this.awaitingInput = false;
     this.externalActive = false;
     this.lastExternalActivityAt = 0;
+    this.lastRunAborted = false;
     this.heartbeatTimer = null;
+    this.requestSeq = 0;
+    this.pendingRequests = new Map();
+    this.queuedMessages = { steering: [], followUp: [] };
+    this.branchTurnCapture = null;
   }
 
   start() {
     if (this.process && this.isAlive) return;
+
+    const profileCwd = getProfileCwd(this.profile);
+    const spawnCwd = fs.existsSync(profileCwd) && fs.statSync(profileCwd).isDirectory()
+      ? profileCwd
+      : os.homedir();
+
+    const { model, thinkingLevel } = readProfileModelConfig(this.profile);
+    const pinnedTools = getProfileToolNames(this.profile);
+
+    const args = ['--mode', 'rpc', '--optchat-profile', this.profile];
+    if (model?.provider) args.push('--provider', model.provider);
+    if (model?.modelId) args.push('--model', model.modelId);
+    if (thinkingLevel) args.push('--thinking', thinkingLevel);
+    if (pinnedTools !== undefined) {
+      if (pinnedTools.length === 0) {
+        args.push('--no-builtin-tools');
+      } else {
+        args.push('--tools', pinnedTools.join(','));
+      }
+    }
 
     const env = {
       ...process.env,
@@ -321,15 +395,19 @@ class AgentSession extends EventEmitter {
       PI_CODING_AGENT_DIR: config.piAgentDir,
     };
 
-    this.process = spawn(config.piBin, ['--mode', 'rpc', '--optchat-profile', this.profile], {
+    const child = spawn(config.piBin, args, {
+      cwd: spawnCwd,
       env,
-      stdio: ['pipe', 'pipe', 'inherit'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
 
+    this.process = child;
     this.isAlive = true;
+    this.startedAt = Date.now();
+    this.startsCount += 1;
 
     const rl = readline.createInterface({
-      input: this.process.stdout,
+      input: child.stdout,
       terminal: false,
     });
 
@@ -338,150 +416,460 @@ class AgentSession extends EventEmitter {
       try {
         const event = JSON.parse(line);
         this.handleEvent(event);
-      } catch (err) {
-        // Non-JSON output
+      } catch {
+        // Ignore non-JSON output
       }
     });
 
-    this.process.on('error', (err) => {
+    child.stderr?.on('data', (chunk) => {
+      const text = chunk.toString();
+      if (text.trim()) {
+        process.stderr.write(`[pi-rpc:${this.profile}] ${text}`);
+      }
+    });
+
+    child.on('error', (err) => {
+      if (this.process !== child) return;
       this.isAlive = false;
+      this.isPromptRunning = false;
+      this.isStreaming = false;
+      this.rejectAllPending(err);
       this.emit('error', err);
     });
 
-    this.process.on('exit', (code, signal) => {
+    child.on('exit', (code, signal) => {
+      if (this.process !== child) return;
+      const wasRunning = this.isPromptRunning;
       this.isAlive = false;
       this.process = null;
+      this.isPromptRunning = false;
+      this.isStreaming = false;
+      this.isBashRunning = false;
+      this.isCompacting = false;
+      this.streamingMessage = null;
+      this.inFlightUserMessage = null;
+      this.activeToolEvents.clear();
+      this.pendingUiRequests.clear();
+      this.rejectAllPending(new Error(`Agent process exited (code=${code}, signal=${signal})`));
+      if (wasRunning) {
+        this.broadcast({ type: 'agent_end' });
+        this.broadcast({
+          type: 'agent_settled',
+          aborted: this.lastRunAborted,
+          subagentsActive: hasUnsettledSubagents(this.profile),
+        });
+        this.broadcast({
+          type: 'prompt_done',
+          aborted: this.lastRunAborted,
+          subagentsActive: hasUnsettledSubagents(this.profile),
+        });
+      }
       this.emit('exit', { code, signal });
     });
 
     this.touch();
   }
 
+  rejectAllPending(err) {
+    for (const [id, pending] of this.pendingRequests.entries()) {
+      clearTimeout(pending.timer);
+      pending.reject(err);
+      this.pendingRequests.delete(id);
+    }
+  }
+
   handleEvent(rawEvent) {
     this.touch();
+
+    // Correlated RPC command response
+    if (rawEvent.type === 'response') {
+      if (rawEvent.error && typeof rawEvent.error === 'string' && rawEvent.error.includes('Profile already running')) {
+        this.stop();
+      }
+      const pending = rawEvent.id ? this.pendingRequests.get(rawEvent.id) : null;
+      if (pending) {
+        this.pendingRequests.delete(rawEvent.id);
+        clearTimeout(pending.timer);
+        if (rawEvent.success === false) {
+          pending.reject(new Error(rawEvent.error || `Command ${rawEvent.command || 'rpc'} failed`));
+        } else {
+          pending.resolve(rawEvent.result ?? rawEvent.data ?? rawEvent);
+        }
+        return;
+      }
+      this.emit('event', rawEvent);
+      return;
+    }
+
     let event = rawEvent;
 
-    if (event.type === 'agent_start' || event.type === 'turn_start') {
+    if (event.type === 'agent_start') {
+      if (this.agentEndFallbackTimer) {
+        clearTimeout(this.agentEndFallbackTimer);
+        this.agentEndFallbackTimer = null;
+      }
       this.isPromptRunning = true;
-    } else if (event.type === 'agent_end' || event.type === 'agent_settled') {
-      this.isPromptRunning = false;
+      this.lastRunAborted = false;
+      this.streamingMessage = null;
+      this.lastTurnSnapshot = null;
+      this.toolCallDetails.clear();
+      this.currentStreamingText = '';
+    } else if (event.type === 'turn_start') {
+      this.isPromptRunning = true;
+      this.currentStreamingText = '';
+    } else if (event.type === 'agent_end') {
       this.isStreaming = false;
+      this.streamingMessage = null;
+      this.lastTurnSnapshot = null;
+      this.recordAndBroadcast({ type: 'agent_end' });
+      if (event.willRetry) {
+        return;
+      }
+      if (this.agentEndFallbackTimer) clearTimeout(this.agentEndFallbackTimer);
+      this.agentEndFallbackTimer = setTimeout(() => {
+        this.agentEndFallbackTimer = null;
+        if (this.isPromptRunning) {
+          this.settleRun(this.lastRunAborted);
+        }
+      }, 40);
+      this.agentEndFallbackTimer.unref?.();
+      return;
+    } else if (event.type === 'auto_retry_start') {
+      if (this.agentEndFallbackTimer) {
+        clearTimeout(this.agentEndFallbackTimer);
+        this.agentEndFallbackTimer = null;
+      }
+      this.isPromptRunning = true;
+      if (!this.branchTurnCapture) {
+        const branchState = readBranchState(path.join(getProfilesDir(), this.profile));
+        if (branchState.mode === 'branch' && branchState.activeLeafId) {
+          this.branchTurnCapture = {
+            userEntryId: branchState.activeLeafId,
+            entries: [],
+            wroteAny: false,
+            skipFirstUserMessage: false,
+          };
+        }
+      }
+    } else if (event.type === 'agent_settled') {
+      if (this.agentEndFallbackTimer) {
+        clearTimeout(this.agentEndFallbackTimer);
+        this.agentEndFallbackTimer = null;
+      }
+      this.settleRun(Boolean(event.aborted || this.lastRunAborted));
+      return;
     }
 
-    if (event.type === 'message_start' && event.message?.role === 'assistant') {
-      this.isStreaming = true;
-    } else if (event.type === 'message_end' && event.message?.role === 'assistant') {
-      this.isStreaming = false;
-    } else if (event.type === 'tool_execution_start') {
-      this.isPromptRunning = true;
-      this.isStreaming = false;
-    } else if (event.type === 'tool_execution_end') {
-      this.isPromptRunning = true;
-    }
-
-    // Fatal extension errors on startup (e.g. ProfileBusyError / lock held by another process).
-    // The Pi RPC process cannot recover because openProfile only runs once during session_start.
-    // Stop the process immediately so subsequent requests can retry with a fresh process.
-    if (event.type === 'extension_error' && (event.event === 'session_start' || (event.error && String(event.error).includes('Profile already running')))) {
+    // Fatal extension errors on startup
+    if (
+      event.type === 'extension_error' &&
+      (event.event === 'session_start' || (event.error && String(event.error).includes('Profile already running')))
+    ) {
       this.stop();
     }
 
     if (event.type === 'extension_ui_request') {
-      this.awaitingInput = true;
-    } else if (event.type === 'extension_ui_response' || event.type === 'turn_end') {
-      this.awaitingInput = false;
+      if (event.id && ['select', 'confirm', 'input', 'editor', 'custom'].includes(event.method)) {
+        this.pendingUiRequests.set(event.id, event);
+        this.awaitingInput = true;
+      }
+    } else if (event.type === 'extension_ui_response' || event.type === 'extension_ui_closed') {
+      if (event.id) this.pendingUiRequests.delete(event.id);
+      this.awaitingInput = this.pendingUiRequests.size > 0;
+    } else if (event.type === 'turn_end') {
+      this.awaitingInput = this.pendingUiRequests.size > 0;
     }
 
-    // Track streaming text to capture assistant response
-    if (event.type === 'message_update' && event.delta) {
-      this.currentStreamingText += event.delta;
-    } else if (event.type === 'turn_start') {
-      this.currentStreamingText = '';
+    if (event.type === 'compaction_start' || event.type === 'auto_compaction_start') {
+      this.isCompacting = true;
+    } else if (event.type === 'compaction_end' || event.type === 'auto_compaction_end') {
+      this.isCompacting = false;
+      bumpSessionListVersion();
     }
 
-    // Track tool execution to decorate subagents
-    if (event.type === 'tool_execution_start') {
+    if (event.type === 'queue_update') {
+      this.queuedMessages = {
+        steering: Array.isArray(event.steering) ? [...event.steering] : [],
+        followUp: Array.isArray(event.followUp) ? [...event.followUp] : [],
+      };
+    }
+
+    // Filter system transcript messages
+    if ((event.type === 'message_start' || event.type === 'message_end') && event.message?.role === 'system') {
+      return;
+    }
+
+    if (event.type === 'message_start') {
+      if (event.message?.role === 'assistant') {
+        this.isStreaming = true;
+        this.streamingMessage = normalizeAssistantMessage(event.message);
+        this.lastTurnSnapshot = this.streamingMessage;
+        event = { type: 'message_start', message: this.streamingMessage };
+      } else if (event.message?.role === 'user') {
+        this.inFlightUserMessage = event.message;
+        event = { type: 'message_start', message: { role: 'user' } };
+      }
+    } else if (event.type === 'message_update') {
+      this.isStreaming = true;
+      const { model } = readProfileModelConfig(this.profile);
+      const hadSnapshot = Boolean(this.streamingMessage);
+      if (event.assistantMessageEvent && typeof event.assistantMessageEvent === 'object') {
+        let ame = { ...event.assistantMessageEvent };
+        if ((ame.type === 'toolcall_start' || ame.type === 'toolcall_delta') && ame.partial?.content) {
+          const idx = ame.contentIndex ?? 0;
+          const blk = ame.partial.content[idx];
+          if (blk && typeof blk === 'object') {
+            if (blk.id || blk.toolCallId) ame.id = blk.id || blk.toolCallId;
+            if (blk.name || blk.toolName) ame.toolName = blk.name || blk.toolName;
+          }
+        }
+        delete ame.partial;
+        if (ame.type === 'text_delta' && typeof ame.delta === 'string') {
+          this.currentStreamingText += ame.delta;
+        }
+        this.streamingMessage = applyAssistantDeltaToSnapshot(this.streamingMessage, ame, model);
+        this.lastTurnSnapshot = this.streamingMessage;
+        if (!hadSnapshot) {
+          this.recordAndBroadcast({ type: 'message_start', message: this.streamingMessage });
+        }
+        event = {
+          type: 'message_update',
+          assistantMessageEvent: ame,
+        };
+      } else if (typeof event.delta === 'string') {
+        this.currentStreamingText += event.delta;
+        const ame = { type: 'text_delta', contentIndex: 0, delta: event.delta };
+        this.streamingMessage = applyAssistantDeltaToSnapshot(this.streamingMessage, ame, model);
+        this.lastTurnSnapshot = this.streamingMessage;
+        if (!hadSnapshot) {
+          this.recordAndBroadcast({ type: 'message_start', message: this.streamingMessage });
+        }
+        event = {
+          type: 'message_update',
+          assistantMessageEvent: ame,
+        };
+      }
+    } else if (event.type === 'message_end') {
+      if (event.message?.role === 'assistant') {
+        this.isStreaming = false;
+        this.streamingMessage = null;
+        const normalized = normalizeAssistantMessage(event.message);
+        const hasToolCalls = Array.isArray(normalized.content) && normalized.content.some((b) => b && b.type === 'toolCall');
+        this.lastTurnSnapshot = hasToolCalls ? normalized : null;
+        const textBlocks = (normalized.content || []).filter((b) => b && b.type === 'text');
+        if (textBlocks.length > 0) {
+          this.lastAssistantText = textBlocks.map((b) => b.text).join('\n');
+        }
+        if (this.branchTurnCapture) {
+          this.branchTurnCapture.entries.push({
+            type: 'message',
+            timestamp: new Date().toISOString(),
+            message: normalized,
+          });
+          this.flushBranchTurnCapture(true);
+        }
+        event = { ...event, message: normalized };
+      } else if (event.message?.role === 'toolResult') {
+        const callId = event.message.toolCallId || event.message.id;
+        const storedDetails = callId ? this.toolCallDetails.get(callId) : undefined;
+        const enrichedToolResult = storedDetails && !event.message.details
+          ? { ...event.message, details: storedDetails }
+          : event.message;
+        if (this.branchTurnCapture) {
+          this.branchTurnCapture.entries.push({
+            type: 'message',
+            timestamp: new Date().toISOString(),
+            message: enrichedToolResult,
+          });
+          this.flushBranchTurnCapture(true);
+        }
+        event = { ...event, message: enrichedToolResult };
+      } else if (event.message?.role === 'user') {
+        this.inFlightUserMessage = event.message;
+        if (this.branchTurnCapture) {
+          if (this.branchTurnCapture.skipFirstUserMessage) {
+            this.branchTurnCapture.skipFirstUserMessage = false;
+          } else {
+            this.branchTurnCapture.entries.push({
+              type: 'message',
+              timestamp: new Date().toISOString(),
+              message: event.message,
+            });
+            this.flushBranchTurnCapture(true);
+          }
+        }
+      }
+    } else if (event.type === 'tool_execution_start') {
+      this.isPromptRunning = true;
+      this.isStreaming = false;
       const callId = event.toolCallId || event.id;
       if (callId) {
         this.currentToolCalls.set(callId, {
           toolName: event.toolName,
           args: event.args || {},
         });
+        this.activeToolEvents.set(callId, event);
+      }
+    } else if (event.type === 'tool_execution_update') {
+      const callId = event.toolCallId || event.id;
+      if (callId) {
+        this.activeToolEvents.set(callId, event);
       }
     } else if (event.type === 'tool_execution_end') {
+      this.isPromptRunning = true;
       const callId = event.toolCallId || event.id;
       const tracked = callId ? this.currentToolCalls.get(callId) : null;
+      if (callId) {
+        this.activeToolEvents.delete(callId);
+        this.currentToolCalls.delete(callId);
+      }
 
+      let details = event.details;
       if (tracked?.toolName === 'spawn' || event.toolName === 'spawn') {
-        const text = typeof event.result === 'string' ? event.result : (event.result?.text || '');
-        const match = text.match(/Started:\s*([a-f0-9,\s]+)/i);
+        bumpSessionListVersion();
+        const text = typeof event.result === 'string'
+          ? event.result
+          : (Array.isArray(event.result?.content) ? event.result.content.map((c) => c.text || '').join('\n') : (event.result?.text || ''));
+        const match = text.match(/Started:\s*([a-zA-Z0-9-,\s]+)/i);
         if (match) {
-          const ids = match[1].split(',').map(s => s.trim()).filter(Boolean);
+          const ids = match[1].split(',').map((s) => s.trim()).filter(Boolean);
           if (ids.length > 0) {
             const firstId = ids[0];
             const info = getSubagentRunInfo(firstId);
             const task = tracked?.args?.tasks?.[0]?.task || tracked?.args?.task || 'Subagent task';
-            event = {
-              ...event,
-              details: {
-                kind: 'pi-web-subagent',
-                sessionId: firstId,
-                parentSessionId: this.profile,
-                description: task.slice(0, 100),
-                status: info?.status || 'running',
-                runInBackground: true,
-                createdAt: info?.createdAt || new Date().toISOString(),
-              },
+            details = {
+              kind: 'pi-web-subagent',
+              sessionId: firstId,
+              profile: 'optchat',
+              description: info?.description || task.slice(0, 100),
+              status: info?.status || 'running',
+              runInBackground: true,
+              createdAt: info?.createdAt || new Date().toISOString(),
             };
           }
         }
       }
 
-      if (callId) this.currentToolCalls.delete(callId);
+      if (callId && details) {
+        this.toolCallDetails.set(callId, details);
+      }
+
+      event = {
+        type: 'tool_execution_end',
+        toolCallId: callId,
+        toolName: event.toolName || tracked?.toolName || 'tool',
+        isError: Boolean(event.isError),
+        ...(details ? { details } : {}),
+      };
     }
 
-    // Keep buffer of recent events
+    if (event.type === 'turn_end') {
+      return;
+    }
+
+    this.recordAndBroadcast(event);
+  }
+
+  settleRun(aborted = false) {
+    if (this.agentEndFallbackTimer) {
+      clearTimeout(this.agentEndFallbackTimer);
+      this.agentEndFallbackTimer = null;
+    }
+    this.isPromptRunning = false;
+    this.isStreaming = false;
+    this.streamingMessage = null;
+    this.lastTurnSnapshot = null;
+    this.inFlightUserMessage = null;
+    this.activeToolEvents.clear();
+    this.toolCallDetails.clear();
+    this.flushBranchTurnCapture();
+    bumpSessionListVersion();
+    const settledPayload = {
+      type: 'agent_settled',
+      aborted: Boolean(aborted),
+      subagentsActive: hasUnsettledSubagents(this.profile),
+    };
+    const promptDonePayload = {
+      type: 'prompt_done',
+      aborted: Boolean(aborted),
+      subagentsActive: hasUnsettledSubagents(this.profile),
+    };
+    this.recordAndBroadcast(settledPayload);
+    this.recordAndBroadcast(promptDonePayload);
+  }
+
+  flushBranchTurnCapture(keepOpen = false) {
+    const capture = this.branchTurnCapture;
+    if (!keepOpen) {
+      this.branchTurnCapture = null;
+    }
+    if (!capture) return;
+
+    let parentId = capture.userEntryId;
+    if (capture.entries.length > 0) {
+      const pending = capture.entries.splice(0, capture.entries.length);
+      for (const item of pending) {
+        const entryId = `entry_b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        addBranchEntry(this.profile, {
+          id: entryId,
+          parentId,
+          type: item.type,
+          timestamp: item.timestamp,
+          message: item.message,
+        });
+        parentId = entryId;
+      }
+      capture.userEntryId = parentId;
+      capture.wroteAny = true;
+    } else if (!keepOpen && !capture.wroteAny && this.currentStreamingText.trim()) {
+      const entryId = `entry_b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      addBranchEntry(this.profile, {
+        id: entryId,
+        parentId,
+        type: 'message',
+        timestamp: new Date().toISOString(),
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: this.currentStreamingText.trim() }],
+          timestamp: Date.now(),
+        },
+      });
+    }
+  }
+
+  recordAndBroadcast(event) {
     this.recentEvents.push(event);
     if (this.recentEvents.length > this.maxRecentEvents) {
       this.recentEvents.shift();
     }
-
-    // Broadcast to SSE clients
-    for (const client of this.clients) {
-      this.sendSseToClient(client, event);
-    }
-
-    this.emit('event', event);
+    this.broadcast(event);
   }
 
-  rawSend(command) {
+  rawSend(command, timeoutMs = 30000) {
     this.touch();
     if (!this.process || !this.isAlive) {
       this.start();
     }
 
+    const id = `req_${++this.requestSeq}_${Date.now().toString(36)}`;
+    const payload = { ...command, id };
+
     return new Promise((resolve, reject) => {
-      const line = JSON.stringify(command) + '\n';
-      const onResponse = (event) => {
-        if (event.type === 'response' && event.command === command.type) {
-          this.off('event', onResponse);
-          if (event.error && typeof event.error === 'string' && event.error.includes('Profile already running')) {
-            this.stop();
-          }
-          resolve(event.result ?? event.data ?? event);
+      const timer = setTimeout(() => {
+        if (this.pendingRequests.has(id)) {
+          this.pendingRequests.delete(id);
+          reject(new Error(`Timeout waiting for response to ${command.type}`));
         }
-      };
+      }, timeoutMs);
+      timer.unref?.();
 
-      this.on('event', onResponse);
-      const timeout = setTimeout(() => {
-        this.off('event', onResponse);
-        resolve({ success: true, pending: true });
-      }, 5000);
+      this.pendingRequests.set(id, { resolve, reject, timer });
 
+      const line = JSON.stringify(payload) + '\n';
       this.process.stdin.write(line, (err) => {
         if (err) {
-          clearTimeout(timeout);
-          this.off('event', onResponse);
+          clearTimeout(timer);
+          this.pendingRequests.delete(id);
           reject(err);
         }
       });
@@ -491,35 +879,68 @@ class AgentSession extends EventEmitter {
   async send(command) {
     this.touch();
 
-    // 1. Tools tab support: mock get_tools / set_tools
+    // 1. Tools tab & preset support
     if (command.type === 'get_tools') {
-      return CORE_TOOLS;
+      return getToolsForProfile(this.profile);
     }
     if (command.type === 'set_tools') {
-      return { success: true };
+      setProfileToolNames(this.profile, command.toolNames);
+      let recreated = false;
+      if (this.process && this.isAlive && !this.isRunning()) {
+        this.stop();
+        this.start();
+        recreated = true;
+      }
+      return { sessionId: this.profile, recreated };
     }
 
     // 2. Tree navigation (Edit from here / branch switch)
     if (command.type === 'navigate_tree') {
+      if (this.isRunning()) {
+        throw new Error('Wait for the current response to finish before navigating the session tree.');
+      }
       const result = navigateProfileTree(this.profile, command.targetId);
-      return { cancelled: result.cancelled };
+      if (this.process && this.isAlive) {
+        await this.rawSend({ type: 'navigate_tree', targetId: command.targetId }, 5000).catch(() => {});
+      }
+      return { cancelled: Boolean(result.cancelled) };
     }
 
-    // 3. Model switching (sync main and compactor)
+    // 3. Forking (message-level fork, fork_branch, clone)
+    if (command.type === 'fork') {
+      if (this.isBashRunning) throw new Error('Cannot fork while a shell command is running');
+      const newSessionId = forkProfile(this.profile, { upToEntryId: command.entryId });
+      if (!newSessionId) return { cancelled: true };
+      return { cancelled: false, newSessionId };
+    }
+    if (command.type === 'fork_branch') {
+      if (this.isBashRunning) throw new Error('Cannot fork while a shell command is running');
+      const newSessionId = forkProfile(this.profile, { includeEntryId: command.entryId });
+      if (!newSessionId) return { cancelled: true };
+      return { cancelled: false, newSessionId };
+    }
+    if (command.type === 'clone') {
+      if (this.isRunning()) throw new Error('Cannot clone while the session is running');
+      const transcript = getProfileTranscript(this.profile);
+      const leafId = typeof command.leafId === 'string' ? command.leafId : transcript?.leafId;
+      if (!leafId || leafId === 'root') return { cancelled: true };
+      const newSessionId = forkProfile(this.profile, { includeEntryId: leafId });
+      if (!newSessionId) return { cancelled: true };
+      return { cancelled: false, newSessionId };
+    }
+
+    // 4. Model switching (sync main and compactor)
     if (command.type === 'set_model') {
       const p = command.provider || 'cliproxyapi';
       let m = command.modelId || 'gemini-3.8-flash-high';
       if (m.includes('/')) {
         m = m.split('/').slice(1).join('/');
       }
-      syncModelAndCompactor(this.profile, {
-        provider: p,
-        modelId: m,
-      });
+      syncModelAndCompactor(this.profile, { provider: p, modelId: m });
       let result = { provider: p, id: m };
       if (this.process && this.isAlive) {
         try {
-          const res = await this.rawSend({ type: 'set_model', provider: p, modelId: m });
+          const res = await this.rawSend({ type: 'set_model', provider: p, modelId: m }, 10000);
           if (res && (res.provider || res.id)) {
             result = { provider: res.provider || p, id: res.id || m };
           }
@@ -528,136 +949,228 @@ class AgentSession extends EventEmitter {
       return result;
     }
 
-    // 4. Thinking level change (sync main and compactor)
+    // 5. Thinking level change (sync main and compactor)
     if (command.type === 'set_thinking_level') {
-      syncModelAndCompactor(this.profile, {
-        thinkingLevel: command.level || command.thinkingLevel,
-      });
+      const level = command.level || command.thinkingLevel;
+      syncModelAndCompactor(this.profile, { thinkingLevel: level });
       if (this.process && this.isAlive) {
-        await this.rawSend(command).catch(() => {});
+        await this.rawSend({ type: 'set_thinking_level', level }, 10000).catch(() => {});
       }
-      return { success: true };
+      return null;
     }
 
-    // 5. System Prompt & State tab support
+    // 6. Session name, stats, last assistant text, commands
+    if (command.type === 'set_session_name') {
+      const name = String(command.name || '').trim();
+      if (!name) throw new Error('Session name cannot be empty');
+      renameProfile(this.profile, name);
+      if (this.process && this.isAlive) {
+        await this.rawSend({ type: 'set_session_name', name }, 5000).catch(() => {});
+      }
+      return null;
+    }
+
+    if (command.type === 'get_session_stats') {
+      const stats = getSessionStats(this.profile) || {};
+      const transcript = getProfileTranscript(this.profile, { tail: 1 });
+      return {
+        sessionId: this.profile,
+        sessionFile: path.join(getProfilesDir(), this.profile, 'main'),
+        sessionName: transcript?.info?.name,
+        ...(transcript?.stats || {}),
+        tokens: stats.tokens || { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+        cost: stats.cost || 0,
+        totalActiveMs: 0,
+      };
+    }
+
+    if (command.type === 'get_last_assistant_text') {
+      if (this.lastAssistantText) return { text: this.lastAssistantText };
+      const transcript = getProfileTranscript(this.profile, { tail: 20 });
+      const msgs = transcript?.context?.messages || [];
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'assistant' && Array.isArray(msgs[i].content)) {
+          const text = msgs[i].content.filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+          if (text) return { text };
+        }
+      }
+      return { text: '' };
+    }
+
+    if (command.type === 'get_commands') {
+      if (this.process && this.isAlive) {
+        try {
+          const res = await this.rawSend(command, 5000);
+          if (res && Array.isArray(res.commands)) return res;
+        } catch {}
+      }
+      return { commands: [] };
+    }
+
+    // 7. System Prompt & State tab support
     if (command.type === 'get_state') {
       let baseState = {};
       if (this.process && this.isAlive) {
         try {
-          baseState = await this.rawSend(command);
+          baseState = await this.rawSend(command, 10000);
         } catch {}
       }
 
-      const dir = path.join(getProfilesDir(), this.profile);
-      const configFile = path.join(dir, 'config.json');
-      let currentModel = baseState?.model || { id: 'gemini-3.8-flash-high', provider: 'cliproxyapi' };
-      let currentThinking = baseState?.thinkingLevel || 'high';
-
-      if (fs.existsSync(configFile)) {
-        try {
-          const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-          if (cfg.main?.model) {
-            const parts = cfg.main.model.split('/');
-            currentModel = parts.length > 1
-              ? { provider: parts[0], id: parts.slice(1).join('/') }
-              : { provider: cfg.main.provider || 'cliproxyapi', id: cfg.main.model };
-          }
-          if (cfg.main?.thinking) currentThinking = cfg.main.thinking;
-        } catch {}
-      }
+      const { model, thinkingLevel } = readProfileModelConfig(this.profile);
+      const currentModel = baseState?.model?.id
+        ? { provider: baseState.model.provider || model.provider, id: baseState.model.id }
+        : { provider: model.provider, id: model.modelId };
+      const currentThinking = baseState?.thinkingLevel || thinkingLevel;
 
       const running = this.isRunning();
-      const streaming = Boolean(baseState?.isStreaming || this.isStreaming);
+      const streaming = Boolean(baseState?.isStreaming || this.isStreaming || this.lastTurnSnapshot);
 
       return {
         ...baseState,
         sessionId: this.profile,
+        sessionFile: path.join(getProfilesDir(), this.profile, 'main'),
         model: currentModel,
         thinkingLevel: currentThinking,
-        tools: CORE_TOOLS,
+        tools: getToolsForProfile(this.profile),
         systemPrompt: getProfileSystemPrompt(this.profile),
         isStreaming: streaming,
         isPromptRunning: running,
+        isBashRunning: this.isBashRunning,
+        isCompacting: this.isCompacting,
+        autoCompactionEnabled: baseState?.autoCompactionEnabled ?? true,
+        queuedMessages: this.queuedMessages,
       };
     }
 
-    // 6. Prompt command (handling branching or trunk)
+    // 8. Abort / Cancel
+    if (command.type === 'abort') {
+      return await this.abort();
+    }
+
+    // 9. Bash execution
+    if (command.type === 'bash') {
+      this.isBashRunning = true;
+      try {
+        return await this.rawSend(command, 120000);
+      } finally {
+        this.isBashRunning = false;
+        bumpSessionListVersion();
+      }
+    }
+
+    // 10. Extension UI response
+    if (command.type === 'extension_ui_response') {
+      if (command.id) this.pendingUiRequests.delete(command.id);
+      this.awaitingInput = this.pendingUiRequests.size > 0;
+      if (this.process && this.isAlive) {
+        this.process.stdin.write(JSON.stringify(command) + '\n');
+      }
+      return null;
+    }
+
+    // 11. Prompt command (handling branching or trunk)
     if (command.type === 'prompt') {
+      const profileCwd = getProfileCwd(this.profile);
+      if (profileCwd && !fs.existsSync(profileCwd)) {
+        const err = Object.assign(new Error(`Directory does not exist: ${profileCwd}`), {
+          reason: 'cwd-missing',
+          cwd: profileCwd,
+          code: 'prompt_rejected',
+          accepted: false,
+        });
+        throw err;
+      }
+
+      const wasAlreadyRunning = this.isPromptRunning;
       this.isPromptRunning = true;
-      const transcript = getProfileTranscript(this.profile);
+      this.lastRunAborted = false;
+
+      const userMsgObj = {
+        role: 'user',
+        content: command.message,
+        timestamp: Date.now(),
+      };
+      if (!wasAlreadyRunning) {
+        this.inFlightUserMessage = userMsgObj;
+      }
+
       const profileDir = path.join(getProfilesDir(), this.profile);
       const branchState = readBranchState(profileDir);
-      const activeLeafId = branchState.activeLeafId;
 
-      // Check if prompt is branching from an earlier entry
-      const lastEntryId = transcript?.lastEntryId || transcript?.leafId;
-      const isBranching = activeLeafId && lastEntryId && activeLeafId !== lastEntryId;
-
-      if (isBranching) {
-        // Record user message on branch
+      if (branchState.mode === 'branch' && !command.streamingBehavior) {
         const userEntryId = `entry_b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const userEntry = {
           id: userEntryId,
-          parentId: activeLeafId,
+          parentId: branchState.activeLeafId ?? null,
           type: 'message',
           timestamp: new Date().toISOString(),
-          message: {
-            role: 'user',
-            content: command.message,
-            timestamp: Date.now(),
-          },
+          message: userMsgObj,
         };
         addBranchEntry(this.profile, userEntry);
-
-        // Send prompt to agent process and capture assistant reply
-        this.currentStreamingText = '';
-        const sendPromise = this.rawSend(command);
-
-        // When done, record assistant message on branch
-        sendPromise.then(() => {
-          const assistantText = this.currentStreamingText.trim();
-          if (assistantText) {
-            const assistantEntry = {
-              id: `entry_b_${Date.now().toString(36)}_resp`,
-              parentId: userEntryId,
-              type: 'message',
-              timestamp: new Date().toISOString(),
-              message: {
-                role: 'assistant',
-                content: [{ type: 'text', text: assistantText }],
-                timestamp: Date.now(),
-              },
-            };
-            addBranchEntry(this.profile, assistantEntry);
-          }
-        }).catch(() => {});
-
-        return sendPromise;
+        this.branchTurnCapture = {
+          userEntryId,
+          entries: [],
+          wroteAny: false,
+          skipFirstUserMessage: true,
+        };
       }
 
-      // Normal trunk prompt: clear stale activeLeafId so view follows trunk
-      if (branchState.activeLeafId && (!branchState.branchedEntries || branchState.branchedEntries.length === 0)) {
-        branchState.activeLeafId = null;
-        try { writeBranchState(profileDir, branchState); } catch {}
+      try {
+        const res = await this.rawSend(command, 30000);
+        return res;
+      } catch (err) {
+        if (!wasAlreadyRunning) {
+          this.isPromptRunning = false;
+          this.inFlightUserMessage = null;
+        }
+        throw err;
       }
-
-      return this.rawSend(command);
     }
 
     // Fallback for other commands
-    return this.rawSend(command);
+    return this.rawSend(command, 30000);
   }
 
-  abort() {
+  async abort() {
     this.touch();
-    this.isPromptRunning = false;
-    this.isStreaming = false;
-    this.externalActive = false;
+    this.lastRunAborted = true;
+    const wasRunning = this.isPromptRunning || this.isStreaming;
+
     if (this.process && this.isAlive) {
       try {
-        this.process.kill('SIGINT');
-      } catch {}
+        await this.rawSend({ type: 'abort' }, 2000);
+      } catch {
+        try {
+          this.process.kill('SIGINT');
+        } catch {}
+      }
     }
+
+    // Ensure UI settles promptly even if the underlying process was blocked
+    if (wasRunning && this.isPromptRunning) {
+      await new Promise((r) => setTimeout(r, 150));
+      if (this.isPromptRunning) {
+        this.isPromptRunning = false;
+        this.isStreaming = false;
+        this.streamingMessage = null;
+        this.inFlightUserMessage = null;
+        this.activeToolEvents.clear();
+        this.flushBranchTurnCapture();
+        this.recordAndBroadcast({ type: 'agent_end' });
+        this.recordAndBroadcast({
+          type: 'agent_settled',
+          aborted: true,
+          subagentsActive: hasUnsettledSubagents(this.profile),
+        });
+        this.recordAndBroadcast({
+          type: 'prompt_done',
+          aborted: true,
+          subagentsActive: hasUnsettledSubagents(this.profile),
+        });
+      }
+    }
+
+    return null;
   }
 
   broadcast(event) {
@@ -686,9 +1199,8 @@ class AgentSession extends EventEmitter {
     let debounceTimer = null;
     let lastSeenIndex = 0;
 
-    // Scan highest existing index and check if last turn is in progress
     try {
-      const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+      const files = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
       if (files.length > 0) {
         const lastFile = path.join(mainDir, files[files.length - 1]);
         const content = fs.readFileSync(lastFile, 'utf8');
@@ -717,20 +1229,18 @@ class AgentSession extends EventEmitter {
     } catch {}
 
     const checkNewEntries = () => {
-      // If we are actively running an internal process, it handles its own events
       if (this.process && this.isAlive && this.isPromptRunning) return;
 
       try {
-        const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+        const files = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
         if (files.length === 0) return;
         const lastFile = path.join(mainDir, files[files.length - 1]);
         const content = fs.readFileSync(lastFile, 'utf8');
         const lines = content.split('\n');
 
-        // Since new trunk entries appeared, ensure activeLeafId is reset if not on a virtual branch
         const profileDir = path.join(getProfilesDir(), this.profile);
         const branchState = readBranchState(profileDir);
-        if (branchState.activeLeafId && (!branchState.branchedEntries || branchState.branchedEntries.length === 0)) {
+        if (branchState.mode !== 'branch' && branchState.activeLeafId && (!branchState.branchedEntries || branchState.branchedEntries.length === 0)) {
           branchState.activeLeafId = null;
           try { writeBranchState(profileDir, branchState); } catch {}
         }
@@ -742,34 +1252,35 @@ class AgentSession extends EventEmitter {
           if (typeof row.i !== 'number' || row.i <= lastSeenIndex) continue;
 
           lastSeenIndex = row.i;
+          bumpSessionListVersion();
 
           if (row.kind === 'user') {
             this.externalActive = true;
             this.lastExternalActivityAt = Date.now();
             const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
-            const hashes = matches.map(m => m[1]);
+            const hashes = matches.map((m) => m[1]);
             const cleanText = (row.text || '')
               .replace(PI_IMAGE_NOTE_REGEX, '')
               .replace(IMAGE_REF_REGEX, '')
               .trim();
 
-            let content;
+            let msgContent;
             if (hashes.length > 0) {
-              const imageBlocks = hashes.map(hash => ({
+              const imageBlocks = hashes.map((hash) => ({
                 type: 'image',
                 source: {
                   type: 'url',
                   url: `/api/sessions/${encodeURIComponent(this.profile)}/images/${hash}`,
                 },
               }));
-              content = cleanText ? [{ type: 'text', text: cleanText }, ...imageBlocks] : imageBlocks;
+              msgContent = cleanText ? [{ type: 'text', text: cleanText }, ...imageBlocks] : imageBlocks;
             } else {
-              content = row.text || '';
+              msgContent = row.text || '';
             }
 
-            const userMsg = { role: 'user', content, timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
+            const userMsg = { role: 'user', content: msgContent, timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
             this.broadcast({ type: 'agent_start' });
-            this.broadcast({ type: 'message_start', message: userMsg });
+            this.broadcast({ type: 'message_start', message: { role: 'user' } });
             this.broadcast({ type: 'message_end', message: userMsg });
           } else if (row.kind === 'talk') {
             this.externalActive = false;
@@ -778,7 +1289,8 @@ class AgentSession extends EventEmitter {
             this.broadcast({ type: 'message_start', message: talkMsg });
             this.broadcast({ type: 'message_end', message: talkMsg });
             this.broadcast({ type: 'agent_end' });
-            this.broadcast({ type: 'agent_settled' });
+            this.broadcast({ type: 'agent_settled', aborted: false, subagentsActive: hasUnsettledSubagents(this.profile) });
+            this.broadcast({ type: 'prompt_done', aborted: false, subagentsActive: hasUnsettledSubagents(this.profile) });
           } else if (row.kind === 'tool') {
             this.externalActive = true;
             this.lastExternalActivityAt = Date.now();
@@ -803,7 +1315,8 @@ class AgentSession extends EventEmitter {
             this.broadcast({
               type: 'tool_execution_end',
               toolCallId: `call_${row.i - 1}`,
-              result: { text: row.text || '' },
+              toolName: 'tool',
+              isError: false,
             });
           }
         }
@@ -833,13 +1346,32 @@ class AgentSession extends EventEmitter {
     this.ensureHeartbeat();
     this.touch();
 
-    // Send connected event so client AgentEventConnection marks the stream as ready
+    const active = this.isRunning();
+
+    // 1. Send connected handshake matching pi-web AgentEventConnection
     this.sendSseToClient(res, {
       type: 'connected',
       sessionId: this.profile,
-      isStreaming: this.isRunning(),
-      pendingExtensionUiIds: [],
+      isStreaming: active,
+      pendingExtensionUiIds: [...this.pendingUiRequests.keys()],
     });
+
+    // 2. Replay active state for tab reload / reopen / multi-device sync
+    if (active) {
+      for (const uiReq of this.pendingUiRequests.values()) {
+        this.sendSseToClient(res, uiReq);
+      }
+      const snapshotToReplay = this.streamingMessage || this.lastTurnSnapshot;
+      if (snapshotToReplay) {
+        this.sendSseToClient(res, {
+          type: 'message_start',
+          message: snapshotToReplay,
+        });
+      }
+      for (const toolEv of this.activeToolEvents.values()) {
+        this.sendSseToClient(res, toolEv);
+      }
+    }
 
     res.on('close', () => {
       this.clients.delete(res);
@@ -879,7 +1411,7 @@ class AgentSession extends EventEmitter {
     if (this.idleTimer) clearTimeout(this.idleTimer);
 
     this.idleTimer = setTimeout(() => {
-      if (this.clients.size === 0 && this.isAlive) {
+      if (this.clients.size === 0 && this.isAlive && !this.isRunning()) {
         this.stop();
       }
     }, config.idleTimeoutMs);
@@ -887,20 +1419,35 @@ class AgentSession extends EventEmitter {
   }
 
   hasRecentDiskActivity(maxAgeMs = 30000) {
+    if (this.isAlive || this.lastRunAborted) return false;
     try {
       const mainDir = path.join(getProfilesDir(), this.profile, 'main');
       if (fs.existsSync(mainDir)) {
-        const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
+        const files = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
         if (files.length > 0) {
           const lastFilePath = path.join(mainDir, files[files.length - 1]);
           const stat = fs.statSync(lastFilePath);
-          if (Date.now() - stat.mtimeMs >= maxAgeMs) return false;
-          const content = fs.readFileSync(lastFilePath, 'utf8');
-          const lines = content.trim().split('\n');
-          if (lines.length > 0) {
-            const last = JSON.parse(lines[lines.length - 1]);
-            if (last.kind === 'talk') return false;
-            if (last.kind === 'user' || last.kind === 'tool' || last.kind === 'echo') return true;
+          if (Date.now() - stat.mtimeMs >= maxAgeMs || stat.size === 0) return false;
+          const readBytes = Math.min(stat.size, 8192);
+          const buf = Buffer.allocUnsafe(readBytes);
+          const fd = fs.openSync(lastFilePath, 'r');
+          let bytesRead = 0;
+          try {
+            bytesRead = fs.readSync(fd, buf, 0, readBytes, stat.size - readBytes);
+          } finally {
+            fs.closeSync(fd);
+          }
+          const tailText = buf.subarray(0, bytesRead).toString('utf8').trim();
+          const lines = tailText.split('\n');
+          for (let idx = lines.length - 1; idx >= 0; idx--) {
+            if (!lines[idx].trim()) continue;
+            try {
+              const last = JSON.parse(lines[idx]);
+              if (last.kind === 'talk') return false;
+              if (last.kind === 'user' || last.kind === 'tool' || last.kind === 'echo') return true;
+            } catch {
+              // Might have sliced mid-line at buffer boundary
+            }
           }
         }
       }
@@ -909,7 +1456,7 @@ class AgentSession extends EventEmitter {
   }
 
   isRunning() {
-    if (this.isAlive && this.isPromptRunning) return true;
+    if (this.isPromptRunning || this.isStreaming || this.isBashRunning || this.isCompacting) return true;
     if (this.externalActive && Date.now() - this.lastExternalActivityAt < 120000) return true;
     if (hasUnsettledSubagents(this.profile)) return true;
     if (this.hasRecentDiskActivity(30000)) return true;
@@ -922,6 +1469,10 @@ class AgentSession extends EventEmitter {
 
   stop() {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    if (this.agentEndFallbackTimer) {
+      clearTimeout(this.agentEndFallbackTimer);
+      this.agentEndFallbackTimer = null;
+    }
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -934,8 +1485,17 @@ class AgentSession extends EventEmitter {
     this.isAlive = false;
     this.isPromptRunning = false;
     this.isStreaming = false;
+    this.isBashRunning = false;
+    this.isCompacting = false;
+    this.streamingMessage = null;
+    this.lastTurnSnapshot = null;
+    this.inFlightUserMessage = null;
+    this.activeToolEvents.clear();
+    this.toolCallDetails.clear();
+    this.pendingUiRequests.clear();
     this.externalActive = false;
     this.process = null;
+    this.rejectAllPending(new Error('Agent session stopped'));
     if (proc) {
       try {
         proc.kill('SIGTERM');
@@ -956,6 +1516,9 @@ class AgentPool {
     let session = this.sessions.get(profile);
     if (!session && createIfMissing) {
       session = new AgentSession(profile);
+      session.on('error', (err) => {
+        console.error(`[AgentSession:${profile}] error:`, err);
+      });
       session.on('exit', () => {
         if (this.sessions.get(profile) === session) {
           this.sessions.delete(profile);
@@ -976,17 +1539,31 @@ class AgentPool {
       if (fs.existsSync(profilesDir)) {
         const entries = fs.readdirSync(profilesDir, { withFileTypes: true });
         for (const ent of entries) {
-          if (ent.isDirectory()) {
+          if (ent.isDirectory() && !ent.name.startsWith('.')) {
             const id = ent.name;
-            if (running.has(id)) continue;
-            if (hasUnsettledSubagents(id)) {
+            if (!running.has(id) && hasUnsettledSubagents(id)) {
               running.add(id);
             }
           }
         }
       }
     } catch {}
+    for (const subId of getRunningSubagentIds()) {
+      running.add(subId);
+    }
     return Array.from(running);
+  }
+
+  getAwaitingInputSessionIds() {
+    const awaiting = [];
+    for (const [id, session] of this.sessions.entries()) {
+      if (session.isAwaitingInput()) awaiting.push(id);
+    }
+    return awaiting;
+  }
+
+  getSubagentsActiveSessionIds() {
+    return getProfilesWithActiveSubagents();
   }
 
   stopAll() {

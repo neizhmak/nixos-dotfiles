@@ -19,9 +19,14 @@ in {
     ./modules/pi.nix
     ./pkgs/pi-stack/module.nix
     ./modules/antigravity-relay.nix
+    ./modules/deepseek-balancer.nix
   ]
   ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
   ++ lib.optional (builtins.pathExists ./hardware-configuration.nix) ./hardware-configuration.nix;
+
+  nixpkgs.overlays = [
+    (import ./pkgs/pi-stack/pi-coding-agent-overlay.nix { inherit inputs; })
+  ];
 
   system.stateVersion = "26.05";
   networking.hostName = cfg.hostname;

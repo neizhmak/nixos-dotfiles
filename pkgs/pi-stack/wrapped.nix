@@ -6,11 +6,18 @@
 , cliproxyProvider ? null
 , geminiApp ? null
 , appendBriefExtension ? ../../prime-agent-extensions/append-brief.ts
+, xonshToolExtension ? ../../prime-agent-extensions/xonsh-tool.ts
+, bridgeToolsExtension ? ../../prime-agent-extensions/bridge-tools.ts
+, autoContinueExtension ? ../../prime-agent-extensions/auto-continue.ts
 , cliproxyTemplate ? ../../cliproxyapi-template.json
 , modelsSeed ? ../../prime-agent-models.json
+, balancerPort ? 18990
 }:
 
 let
+  balancerProviderJq = ''
+    .providers = ((.providers // {}) + { "deepseek-balancer": { api: "openai-completions", apiKey: "local-balancer", baseUrl: $base, models: [ { id: "deepseek-v4.1-flash", name: "DeepSeek 4.1 Flash (balanced)", input: ["text"], contextWindow: 1048576, reasoning: true } ] } })
+  '';
   wrappedCli = writeShellScriptBin "pi-stack-cli" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
@@ -54,6 +61,41 @@ let
     fi
     ''}
 
+    # Overlay: xonsh-tool extension
+    ${lib.optionalString (xonshToolExtension != null) ''
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/xonsh-tool.ts" ]; then
+      ln -sfn "${xonshToolExtension}" "$PI_CODING_AGENT_DIR/extensions/xonsh-tool.ts"
+    fi
+    ''}
+
+    # Overlay: bridge-tools extension (publishes real active/registered tools to bridge)
+    ${lib.optionalString (bridgeToolsExtension != null) ''
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/bridge-tools.ts" ]; then
+      ln -sfn "${bridgeToolsExtension}" "$PI_CODING_AGENT_DIR/extensions/bridge-tools.ts"
+    fi
+    ''}
+
+    # Overlay: autonomous retries for transient provider failures
+    ${lib.optionalString (autoContinueExtension != null) ''
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts" ]; then
+      ln -sfn "${autoContinueExtension}" "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts"
+    fi
+    ''}
+
+    # Seed retry settings for both CLI and the long-running pi-stack service
+    if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
+      ${jq}/bin/jq -n '{ retry: { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000, provider: { timeoutMs: 3600000 } } }' > "$PI_CODING_AGENT_DIR/settings.json"
+      chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
+    else
+      tmp_settings=$(mktemp)
+      if ${jq}/bin/jq '.retry = ((.retry // {}) + { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000 }) | .retry.provider = ((.retry.provider // {}) + { timeoutMs: 3600000 })' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
+        mv "$tmp_settings" "$PI_CODING_AGENT_DIR/settings.json"
+        chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
+      else
+        rm -f "$tmp_settings"
+      fi
+    fi
+
     # Overlay: seed cliproxyapi.json template if missing
     ${lib.optionalString (cliproxyTemplate != null) ''
     if [ ! -e "$PI_CODING_AGENT_DIR/cliproxyapi.json" ]; then
@@ -67,6 +109,15 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/models.json" ]; then
       cp "${modelsSeed}" "$PI_CODING_AGENT_DIR/models.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
+    fi
+
+    # Overlay: ensure the local DeepSeek load balancer provider is present
+    tmp_models=$(mktemp)
+    if ${jq}/bin/jq --arg base "http://127.0.0.1:${toString balancerPort}/v1" '${balancerProviderJq}' "$PI_CODING_AGENT_DIR/models.json" > "$tmp_models" 2>/dev/null; then
+      mv "$tmp_models" "$PI_CODING_AGENT_DIR/models.json"
+      chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
+    else
+      rm -f "$tmp_models"
     fi
     ''}
 

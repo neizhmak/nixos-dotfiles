@@ -1,4 +1,4 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, inputs ? null, ... }:
 
 let
   inherit (lib) mkOption types mkIf;
@@ -33,13 +33,29 @@ let
 
   geminiApp = pkgs.callPackage ../gemini-app2api.nix {};
 
-  defaultBasePackage = pkgs.callPackage ./. {};
+  defaultBasePackage = pkgs.callPackage ./. { inherit inputs; };
+  # Local DeepSeek 4.1 Flash balancer port (see portable.deepseekBalancer)
+  deepseekBalancerPort =
+    if config.portable ? deepseekBalancer then config.portable.deepseekBalancer.port else 18990;
   defaultWrappedPackage = pkgs.callPackage ./wrapped.nix {
     piStack = cfg.package;
     inherit cliproxyProvider geminiApp;
+    balancerPort = deepseekBalancerPort;
     appendBriefExtension =
       if builtins.pathExists ../../prime-agent-extensions/append-brief.ts
       then ../../prime-agent-extensions/append-brief.ts
+      else null;
+    xonshToolExtension =
+      if builtins.pathExists ../../prime-agent-extensions/xonsh-tool.ts
+      then ../../prime-agent-extensions/xonsh-tool.ts
+      else null;
+    bridgeToolsExtension =
+      if builtins.pathExists ../../prime-agent-extensions/bridge-tools.ts
+      then ../../prime-agent-extensions/bridge-tools.ts
+      else null;
+    autoContinueExtension =
+      if builtins.pathExists ../../prime-agent-extensions/auto-continue.ts
+      then ../../prime-agent-extensions/auto-continue.ts
       else null;
     cliproxyTemplate =
       if builtins.pathExists ../../cliproxyapi-template.json

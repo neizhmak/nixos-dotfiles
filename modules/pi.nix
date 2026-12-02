@@ -1,6 +1,7 @@
-{ config, pkgs, lib, ... }:
+{ config, pkgs, lib, inputs ? null, ... }:
 let
   cfg = config.portable;
+  useOptchatInput = inputs != null && inputs ? pi-optchat-latest-json;
 
   cliproxyProviderData = builtins.fromJSON (builtins.readFile ../cliproxyapi-provider.json);
 
@@ -25,13 +26,17 @@ let
 
   geminiApp = pkgs.callPackage ../pkgs/gemini-app2api.nix {};
 
-  piOptchatData = builtins.fromJSON (builtins.readFile ../pi-optchat.json);
+  piOptchatData = if useOptchatInput
+    then builtins.fromJSON (builtins.readFile inputs.pi-optchat-latest-json)
+    else builtins.fromJSON (builtins.readFile ../pi-optchat.json);
+  piOptchatTarball = if piOptchatData ? dist && piOptchatData.dist ? tarball then piOptchatData.dist.tarball else piOptchatData.tarball;
+  piOptchatHash = if piOptchatData ? dist && piOptchatData.dist ? integrity then piOptchatData.dist.integrity else piOptchatData.hash;
   piOptchat = pkgs.stdenv.mkDerivation {
     pname = "pi-optchat";
     version = piOptchatData.version;
     src = pkgs.fetchurl {
-      url = piOptchatData.tarball;
-      hash = piOptchatData.hash;
+      url = piOptchatTarball;
+      hash = piOptchatHash;
     };
     nativeBuildInputs = [ pkgs.gnutar ] ++ lib.optional (cfg.piOptchat.patchFile != null) pkgs.patch;
     dontBuild = true;
@@ -45,9 +50,17 @@ let
 
   proxyTemplate = ../cliproxyapi-template.json;
   modelsSeed = ../prime-agent-models.json;
+  # Local OpenAI-compatible load balancer (scripts/deepseek-balancer.mjs) that
+  # spreads DeepSeek 4.1 Flash across several upstream providers.
+  balancerBaseUrl = "http://127.0.0.1:${toString (config.portable.deepseekBalancer.port or 18990)}/v1";
+  balancerProviderJq = ''
+    .providers = ((.providers // {}) + { "deepseek-balancer": { api: "openai-completions", apiKey: "local-balancer", baseUrl: $base, models: [ { id: "deepseek-v4.1-flash", name: "DeepSeek 4.1 Flash (balanced)", input: ["text"], contextWindow: 1048576, reasoning: true } ] } })
+  '';
   appendBriefExt = ../prime-agent-extensions/append-brief.ts;
   defaultTimeoutExt = ../prime-agent-extensions/default-timeout.ts;
   xonshToolExt = ../prime-agent-extensions/xonsh-tool.ts;
+  bridgeToolsExt = ../prime-agent-extensions/bridge-tools.ts;
+  autoContinueExt = ../prime-agent-extensions/auto-continue.ts;
 
   piCli = pkgs.writeShellScriptBin "pi" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -93,6 +106,12 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/default-timeout.ts" ]; then
       ln -sfn "${defaultTimeoutExt}" "$PI_CODING_AGENT_DIR/extensions/default-timeout.ts"
     fi
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/bridge-tools.ts" ]; then
+      ln -sfn "${bridgeToolsExt}" "$PI_CODING_AGENT_DIR/extensions/bridge-tools.ts"
+    fi
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts" ]; then
+      ln -sfn "${autoContinueExt}" "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts"
+    fi
 
     # Seed cliproxyapi.json if missing
     if [ ! -e "$PI_CODING_AGENT_DIR/cliproxyapi.json" ]; then
@@ -106,15 +125,24 @@ let
       chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
     fi
 
+    # Ensure the local DeepSeek load balancer provider is present
+    tmp_models=$(mktemp)
+    if ${pkgs.jq}/bin/jq --arg base "${balancerBaseUrl}" '${balancerProviderJq}' "$PI_CODING_AGENT_DIR/models.json" > "$tmp_models" 2>/dev/null; then
+      mv "$tmp_models" "$PI_CODING_AGENT_DIR/models.json"
+      chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
+    else
+      rm -f "$tmp_models"
+    fi
+
     # Seed or update settings.json with xonsh shellPath
     if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
       ${pkgs.jq}/bin/jq -n \
         --arg shell "${pkgs.xonsh}/bin/xonsh" \
-        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh", "+codemode"], codemode: { mode: "on" } }' > "$PI_CODING_AGENT_DIR/settings.json"
+        '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh", "+codemode"], codemode: { mode: "on" }, retry: { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000, provider: { timeoutMs: 3600000 } } }' > "$PI_CODING_AGENT_DIR/settings.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
     else
       tmp_settings=$(mktemp)
-      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = (if (.defaultTools // []) | index("+codemode") then .defaultTools else ((.defaultTools // ["-bash", "+xonsh"]) + ["+codemode"]) end) | .codemode.mode = "on"' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
+      if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = (if (.defaultTools // []) | index("+codemode") then .defaultTools else ((.defaultTools // ["-bash", "+xonsh"]) + ["+codemode"]) end) | .codemode.mode = "on" | .retry = ((.retry // {}) + { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000 }) | .retry.provider = ((.retry.provider // {}) + { timeoutMs: 3600000 })' "$PI_CODING_AGENT_DIR/settings.json" > "$tmp_settings" 2>/dev/null; then
         mv "$tmp_settings" "$PI_CODING_AGENT_DIR/settings.json"
         chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
       else
@@ -191,15 +219,25 @@ in {
         ${pkgs.coreutils}/bin/install -m 0600 -o ${lib.escapeShellArg cfg.user} -g users           ${modelsSeed} "$agent_dir/models.json"
       fi
 
+      # Ensure the local DeepSeek load balancer provider is present
+      tmp_models=$(mktemp)
+      if ${pkgs.jq}/bin/jq --arg base "${balancerBaseUrl}" '${balancerProviderJq}' "$agent_dir/models.json" > "$tmp_models" 2>/dev/null; then
+        mv "$tmp_models" "$agent_dir/models.json"
+        ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/models.json"
+        ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/models.json"
+      else
+        rm -f "$tmp_models"
+      fi
+
       if [ ! -e "$agent_dir/settings.json" ]; then
         ${pkgs.jq}/bin/jq -n \
           --arg shell "${pkgs.xonsh}/bin/xonsh" \
-          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh", "+codemode"], codemode: { mode: "on" } }' > "$agent_dir/settings.json"
+          '{ defaultProvider: "cliproxyapi", defaultModel: null, shellPath: $shell, defaultTools: ["-bash", "+xonsh", "+codemode"], codemode: { mode: "on" }, retry: { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000, provider: { timeoutMs: 3600000 } } }' > "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
         ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
       else
         tmp_settings=$(mktemp)
-        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = (if (.defaultTools // []) | index("+codemode") then .defaultTools else ((.defaultTools // ["-bash", "+xonsh"]) + ["+codemode"]) end) | .codemode.mode = "on"' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
+        if ${pkgs.jq}/bin/jq --arg shell "${pkgs.xonsh}/bin/xonsh" '.shellPath = $shell | .defaultTools = (if (.defaultTools // []) | index("+codemode") then .defaultTools else ((.defaultTools // ["-bash", "+xonsh"]) + ["+codemode"]) end) | .codemode.mode = "on" | .retry = ((.retry // {}) + { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000 }) | .retry.provider = ((.retry.provider // {}) + { timeoutMs: 3600000 })' "$agent_dir/settings.json" > "$tmp_settings" 2>/dev/null; then
           mv "$tmp_settings" "$agent_dir/settings.json"
           ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/settings.json"
           ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/settings.json"
@@ -233,6 +271,12 @@ in {
 
       ${pkgs.coreutils}/bin/ln -sfn "${xonshToolExt}" "$agent_dir/extensions/xonsh-tool.ts"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/xonsh-tool.ts"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${bridgeToolsExt}" "$agent_dir/extensions/bridge-tools.ts"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/bridge-tools.ts"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${autoContinueExt}" "$agent_dir/extensions/auto-continue.ts"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/auto-continue.ts"
 
       # Configure Exa MCP server in mcp.json
       exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"\''${KEY:-\$EXA_API_KEY}\""

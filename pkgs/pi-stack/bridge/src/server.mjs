@@ -1,8 +1,10 @@
+import os from 'node:os';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { URL } from 'node:url';
 import { config, getProfilesDir } from './config.mjs';
+import { getSessionListVersion, getSessionUiStateRevision } from './state-versions.mjs';
 import {
   listProfiles,
   getProfileInfo,
@@ -17,6 +19,7 @@ import {
   getSessionStats,
   autoNameProfile,
   exportSessionHtml,
+  getEntryThinkingBlock,
 } from './profiles.mjs';
 import {
   getSubagentRunInfo,
@@ -137,7 +140,7 @@ async function getDebugSnapshot(requestedSession) {
   let base = null;
   try {
     const upstreamUrl = `http://${config.upstreamHost}:${config.upstreamPort}/api/agent/debug${requestedSession ? `?session=${encodeURIComponent(requestedSession)}` : ''}`;
-    const resp = await fetch(upstreamUrl);
+    const resp = await fetch(upstreamUrl, { signal: AbortSignal.timeout(1500) });
     if (resp.ok) {
       base = await resp.json();
     }
@@ -166,7 +169,6 @@ async function getDebugSnapshot(requestedSession) {
   const poolSessions = agentPool.sessions;
   let aliveCount = 0;
 
-  // Collect all event streams across all sessions in agentPool
   const allStreams = [];
   for (const [sid, session] of poolSessions.entries()) {
     if (session && session.clients) {
@@ -203,7 +205,7 @@ async function getDebugSnapshot(requestedSession) {
       providers: 0,
       nextIdleCheckAt: null,
       forcedByStop: false,
-      starts: 1,
+      starts: session.startsCount || 1,
     });
   }
 
@@ -217,7 +219,6 @@ async function getDebugSnapshot(requestedSession) {
   };
   base.server.sseTotal = allStreams.length + (base.server.terminals?.listeners || 0) + (base.server.fileWatches || 0);
 
-  // Group pages from active event streams
   const pages = new Map();
   const countFor = (holder, address, client, kind) => {
     let page = pages.get(holder);
@@ -241,7 +242,7 @@ async function getDebugSnapshot(requestedSession) {
   }
   base.server.pages = [...pages.values()];
 
-  const existingIds = new Set(sessionSummaries.map(s => s.sessionId));
+  const existingIds = new Set(sessionSummaries.map((s) => s.sessionId));
   for (const s of (base.sessions || [])) {
     if (!existingIds.has(s.sessionId)) {
       sessionSummaries.push(s);
@@ -253,7 +254,7 @@ async function getDebugSnapshot(requestedSession) {
     const session = poolSessions.get(requestedSession);
     const isAlive = Boolean(session && session.isAlive);
     const clients = session && session.clients ? [...session.clients] : [];
-    const sessionStreams = allStreams.filter(s => s.sessionId === requestedSession);
+    const sessionStreams = allStreams.filter((s) => s.sessionId === requestedSession);
 
     base.session = {
       sessionId: requestedSession,
@@ -269,40 +270,40 @@ async function getDebugSnapshot(requestedSession) {
         extensions: 'none',
         run: {
           running: session.isRunning(),
-          streaming: session.isPromptRunning || false,
-          promptRunning: session.isPromptRunning || false,
+          streaming: Boolean(session.isStreaming || session.isPromptRunning),
+          promptRunning: Boolean(session.isPromptRunning),
           pendingPrompts: 0,
-          bashRunning: false,
-          compacting: false,
+          bashRunning: Boolean(session.isBashRunning),
+          compacting: Boolean(session.isCompacting),
           retrying: false,
           queuedMessages: 0,
           waitingForMcp: false,
-          runningTools: 0,
+          runningTools: session.activeToolEvents?.size || 0,
           mutatingCommands: 0,
           replacement: null,
         },
         idle: {
-          timeoutMs: session.idleTimeoutMs || 600000,
-          nextCheckAt: session.idleTimer ? (now + (session.idleTimeoutMs || 600000)) : null,
-          lastResetAt: session.lastTouch || now,
+          timeoutMs: config.idleTimeoutMs,
+          nextCheckAt: session.idleTimer ? (now + config.idleTimeoutMs) : null,
+          lastResetAt: session.lastActive || now,
           forcedByStop: false,
         },
         awaitingInput: session.isAwaitingInput(),
-        pendingUiRequests: 0,
+        pendingUiRequests: session.pendingUiRequests?.size || 0,
         customUis: 0,
         eventListeners: clients.length,
         lastEvent: null,
         lastCommand: null,
       } : (base.session?.wrapper || null),
       lifecycle: {
-        starts: 1,
+        starts: session?.startsCount || 1,
         firstStartedAt: session?.startedAt || (now - 60000),
         lastStartedAt: session?.startedAt || (now - 60000),
         lastClosedAt: null,
       },
       starting: false,
       providers: [],
-      eventStreams: sessionStreams.map(s => ({
+      eventStreams: sessionStreams.map((s) => ({
         holder: s.holder,
         address: s.address,
         client: s.client,
@@ -336,9 +337,9 @@ export function createServer() {
         const sessions = listProfiles();
         return sendJson(res, {
           sessions,
-          sessionListVersion: String(Date.now()),
+          sessionListVersion: getSessionListVersion(),
           runningSessionIds: agentPool.getRunningSessionIds(),
-          awaitingInputSessionIds: [],
+          awaitingInputSessionIds: agentPool.getAwaitingInputSessionIds(),
           completionNotificationSuppressedSessionIds: [],
         });
       }
@@ -346,25 +347,37 @@ export function createServer() {
       // 2. POST /api/sessions/delete
       if (pathname === '/api/sessions/delete' && method === 'POST') {
         const body = await readJsonBody(req);
-        const ids = Array.isArray(body.ids) ? body.ids : [];
+        const ids = Array.isArray(body?.ids) ? body.ids : [];
+        const deleted = [];
+        const missing = [];
+        const running = [];
+        const runningSet = new Set(agentPool.getRunningSessionIds());
+
         for (const id of ids) {
+          if (runningSet.has(id)) {
+            running.push(id);
+            continue;
+          }
           const session = agentPool.getSession(id, false);
           if (session) session.stop();
-          deleteProfile(id);
+          const deletedBatch = deleteProfile(id);
+          if (deletedBatch && deletedBatch.length > 0) {
+            deleted.push(...deletedBatch);
+          } else {
+            missing.push(id);
+          }
         }
-        return sendJson(res, { ok: true, deleted: ids.length });
+        return sendJson(res, { ok: true, deleted: [...new Set(deleted)], missing, running });
       }
 
       // 2a. GET /api/sessions/search
       if (pathname === '/api/sessions/search' && method === 'GET') {
         const q = (parsedUrl.searchParams.get('q') || '').trim();
         if (q.length > 200) {
-          res.writeHead(400, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-          return res.end(JSON.stringify({ error: 'Search query exceeds 200 characters' }));
+          return sendJson(res, { error: 'Search query exceeds 200 characters' }, 400);
         }
         const searchRes = searchProfiles(q);
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        return res.end(JSON.stringify(searchRes));
+        return sendJson(res, searchRes);
       }
 
       // 2b. POST /api/sessions/stats
@@ -376,15 +389,15 @@ export function createServer() {
           const summary = getSessionStats(id);
           if (summary) stats[id] = summary;
         }
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-        return res.end(JSON.stringify({ stats }));
+        return sendJson(res, { stats });
       }
 
       // 3. POST /api/sessions/:id/fork
       const forkMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/fork$/);
       if (forkMatch && method === 'POST') {
         const id = decodeURIComponent(forkMatch[1]);
-        const newSessionId = forkProfile(id);
+        const body = await readJsonBody(req).catch(() => ({}));
+        const newSessionId = forkProfile(id, body);
         if (!newSessionId) return sendJson(res, { error: 'Fork failed' }, 404);
         const info = getProfileInfo(newSessionId);
         return sendJson(res, { sessionId: newSessionId, session: info });
@@ -397,10 +410,10 @@ export function createServer() {
         const leafId = parsedUrl.searchParams.get('leafId') || undefined;
         const rawTail = parseInt(parsedUrl.searchParams.get('tail') || '50', 10);
         const tail = isNaN(rawTail) ? 50 : Math.min(Math.max(rawTail, 1), 1000);
-
         const before = parsedUrl.searchParams.get('before') || undefined;
+        const deferThinking = parsedUrl.searchParams.get('deferThinking') === '1';
 
-        const transcript = getProfileTranscript(id, { leafId, tail, before });
+        const transcript = getProfileTranscript(id, { leafId, tail, before, deferThinking });
         if (transcript) {
           return sendJson(res, {
             context: transcript.context,
@@ -435,7 +448,7 @@ export function createServer() {
         const session = agentPool.getSession(id, false);
         if (session && session.isAlive) {
           const state = await session.send({ type: 'get_state' });
-          const running = session.isRunning() || Boolean(session.isAlive);
+          const running = session.isRunning();
           return sendJson(res, { running, state });
         }
         const info = getProfileInfo(id);
@@ -488,6 +501,23 @@ export function createServer() {
         return stream.pipe(res);
       }
 
+      // 4e. GET /api/sessions/:id/entries/:entryId/thinking
+      const thinkingMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/entries\/([^/]+)\/thinking$/);
+      if (thinkingMatch && method === 'GET') {
+        const id = decodeURIComponent(thinkingMatch[1]);
+        const entryId = decodeURIComponent(thinkingMatch[2]);
+        const rawBlockIndex = parsedUrl.searchParams.get('blockIndex');
+        const blockIndex = rawBlockIndex === null ? NaN : Number(rawBlockIndex);
+        if (!Number.isSafeInteger(blockIndex) || blockIndex < 0) {
+          return sendJson(res, { error: 'Valid blockIndex is required' }, 400);
+        }
+        const thinking = getEntryThinkingBlock(id, entryId, blockIndex);
+        if (thinking === null) {
+          return sendJson(res, { error: 'Thinking block not found' }, 404);
+        }
+        return sendJson(res, { thinking });
+      }
+
       // 5. /api/sessions/:id
       const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (sessionMatch) {
@@ -497,15 +527,17 @@ export function createServer() {
           const leafId = parsedUrl.searchParams.get('leafId') || undefined;
           const tailParam = parsedUrl.searchParams.get('tail');
           const tail = tailParam ? parseInt(tailParam, 10) : 50;
+          const deferThinking = parsedUrl.searchParams.get('deferThinking') === '1';
 
-          // Check if profile
-          const transcript = getProfileTranscript(id, { leafId, tail });
-          if (transcript) return sendJson(res, transcript);
+          const transcript = getProfileTranscript(id, { leafId, tail, deferThinking });
+          if (transcript) {
+            const { allEntries: _allEntries, ...publicTranscript } = transcript;
+            return sendJson(res, publicTranscript);
+          }
 
-          // Check if subagent
           const found = findSubagent(id);
           if (found && found.sessionFile) {
-            const subSession = parseSubagentSessionFile(found.sessionFile, id, found.profile);
+            const subSession = parseSubagentSessionFile(found.sessionFile, id, found.profile, { deferThinking });
             if (subSession) return sendJson(res, subSession);
           }
 
@@ -522,44 +554,100 @@ export function createServer() {
         if (method === 'DELETE') {
           const session = agentPool.getSession(id, false);
           if (session) session.stop();
-          const ok = deleteProfile(id);
-          return ok ? sendJson(res, { ok: true }) : sendJson(res, { error: 'Not found' }, 404);
+          const deleted = deleteProfile(id);
+          return deleted ? sendJson(res, { ok: true }) : sendJson(res, { error: 'Not found' }, 404);
         }
       }
 
       // 6. POST /api/agent/new
       if (pathname === '/api/agent/new' && method === 'POST') {
         const body = await readJsonBody(req);
+        const commandType = body.type;
+        const cwd = body.cwd || os.homedir();
+
+        if (body.cwd !== undefined && (typeof body.cwd !== 'string' || !body.cwd.trim())) {
+          return sendJson(res, {
+            error: 'cwd is required',
+            ...(commandType === 'prompt' ? { code: 'prompt_rejected', accepted: false } : {}),
+          }, 400);
+        }
+
+        const resolvedCwd = path.resolve(cwd.startsWith('~') ? path.join(os.homedir(), cwd.slice(1)) : cwd);
+        if (!fs.existsSync(resolvedCwd) || !fs.statSync(resolvedCwd).isDirectory()) {
+          return sendJson(res, {
+            error: `Directory does not exist: ${resolvedCwd}`,
+            reason: 'cwd-missing',
+            cwd: resolvedCwd,
+            ...(commandType === 'prompt' ? { code: 'prompt_rejected', accepted: false } : {}),
+          }, 400);
+        }
+
         let name = body.name;
         if (!name && body.message) {
           name = sanitizeProfileName(body.message.slice(0, 30));
         }
-        if (!name) name = `chat_${Date.now().toString(36)}`;
 
-        const profileName = createProfile(name);
+        const profileName = createProfile({
+          name,
+          cwd: resolvedCwd,
+          provider: body.provider,
+          modelId: body.modelId,
+          thinkingLevel: body.thinkingLevel,
+          toolNames: body.toolNames,
+        });
+
         const session = agentPool.getSession(profileName, true);
+        const state = await session.send({ type: 'get_state' });
+
+        if (body.type === 'ensure_session') {
+          return sendJson(res, {
+            success: true,
+            sessionId: profileName,
+            realSessionId: profileName,
+            data: null,
+            model: state.model ? { provider: state.model.provider, modelId: state.model.id } : null,
+            thinkingLevel: state.thinkingLevel,
+          });
+        }
 
         if (body.type === 'prompt' && body.message) {
-          session.send({ type: 'prompt', message: body.message });
+          try {
+            const promptResult = await session.send(body);
+            return sendJson(res, {
+              success: true,
+              sessionId: profileName,
+              realSessionId: profileName,
+              data: promptResult,
+              model: state.model ? { provider: state.model.provider, modelId: state.model.id } : null,
+              thinkingLevel: state.thinkingLevel,
+            });
+          } catch (err) {
+            return sendJson(res, {
+              error: err.message || String(err),
+              code: 'prompt_rejected',
+              accepted: false,
+            }, 500);
+          }
         }
 
         return sendJson(res, {
           success: true,
+          sessionId: profileName,
           realSessionId: profileName,
-          model: 'default',
-          thinkingLevel: 'high',
+          model: state.model ? { provider: state.model.provider, modelId: state.model.id } : null,
+          thinkingLevel: state.thinkingLevel,
         });
       }
 
       // 7. GET /api/agent/running
       if (pathname === '/api/agent/running' && method === 'GET') {
         return sendJson(res, {
-          sessionListVersion: String(Date.now()),
+          sessionListVersion: getSessionListVersion(),
           runningSessionIds: agentPool.getRunningSessionIds(),
-          awaitingInputSessionIds: [],
+          awaitingInputSessionIds: agentPool.getAwaitingInputSessionIds(),
           completionNotificationSuppressedSessionIds: [],
-          subagentsActiveSessionIds: [],
-          sessionUiStateRevision: null,
+          subagentsActiveSessionIds: agentPool.getSubagentsActiveSessionIds(),
+          sessionUiStateRevision: getSessionUiStateRevision(),
         });
       }
 
@@ -589,24 +677,19 @@ export function createServer() {
       if (leaseMatch && method === 'POST') {
         const id = decodeURIComponent(leaseMatch[1]);
         const session = agentPool.getSession(id, false);
-        const alive = Boolean(session && session.isAlive);
-        if (alive) {
+        if (session && session.isAlive) {
           session.touch();
         }
         const running = session ? session.isRunning() : hasUnsettledSubagents(id);
         const awaitingInput = Boolean(session && session.isAwaitingInput());
         const subagentsActive = hasUnsettledSubagents(id);
 
-        res.writeHead(200, {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-store',
-        });
-        return res.end(JSON.stringify({
+        return sendJson(res, {
           success: true,
           running,
           awaitingInput,
           subagentsActive,
-        }));
+        });
       }
 
       // 8b. GET /api/agent/debug
@@ -627,7 +710,10 @@ export function createServer() {
         if (method === 'GET') {
           const session = agentPool.getSession(id, true);
           const state = await session.send({ type: 'get_state' });
-          const running = session.isRunning() || Boolean(session.isAlive);
+          if (parsedUrl.searchParams.get('systemPrompt') === '0') {
+            delete state.systemPrompt;
+          }
+          const running = session.isRunning();
           return sendJson(res, {
             running,
             state,
@@ -639,12 +725,19 @@ export function createServer() {
           const session = agentPool.getSession(id, true);
 
           if (body.type === 'abort') {
-            session.abort();
+            await session.abort();
             return sendJson(res, { success: true });
           }
 
-          const result = await session.send(body);
-          return sendJson(res, { success: true, data: result });
+          try {
+            const result = await session.send(body);
+            return sendJson(res, { success: true, data: result });
+          } catch (err) {
+            return sendJson(res, {
+              error: err.message || String(err),
+              ...(body.type === 'prompt' ? { code: 'prompt_rejected', accepted: false } : {}),
+            }, err.reason === 'cwd-missing' ? 400 : 500);
+          }
         }
       }
 
@@ -681,10 +774,10 @@ export function createServer() {
 
           if (body.action === 'steer') {
             await sendSocketAction(found.profile, { action: 'say', id, text: body.message || '' });
-            return sendJson(res, { ok: true });
+            return sendJson(res, { ok: true, run: getSubagentRunInfo(id) });
           } else if (body.action === 'abort') {
             await sendSocketAction(found.profile, { action: 'interrupt', id });
-            return sendJson(res, { ok: true });
+            return sendJson(res, { ok: true, run: getSubagentRunInfo(id) });
           }
           return sendJson(res, { error: 'Unknown action' }, 400);
         }
@@ -693,6 +786,7 @@ export function createServer() {
       // 13. Fallback: proxy all other requests to upstream Next.js
       return proxyToUpstream(req, res);
     } catch (err) {
+      console.error('SERVER CAUGHT ERROR:', err);
       if (!res.headersSent) {
         sendJson(res, { error: err.message || 'Internal Server Error' }, 500);
       }

@@ -2,7 +2,56 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+
+const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-bridge-unit-'));
+const isolatedOptchatHome = path.join(isolatedRoot, '.optchat');
+const isolatedPiAgentDir = path.join(isolatedRoot, '.pi', 'agent');
+process.env.OPTCHAT_HOME = isolatedOptchatHome;
+process.env.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
+
+const day = new Date().toISOString().slice(0, 10);
+fs.mkdirSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'main'), { recursive: true });
+fs.mkdirSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'runs'), { recursive: true });
+fs.mkdirSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'tree'), { recursive: true });
+fs.mkdirSync(path.join(isolatedOptchatHome, 'profiles', 'optchat', 'main'), { recursive: true });
+fs.mkdirSync(path.join(isolatedOptchatHome, 'profiles', 'optchat', 'images'), { recursive: true });
+fs.mkdirSync(isolatedPiAgentDir, { recursive: true });
+
+fs.writeFileSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'AGENTS.md'), '# Default Test Profile\n');
+fs.writeFileSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'config.json'), JSON.stringify({
+  main: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
+  compactor: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
+}, null, 2) + '\n');
+fs.writeFileSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'main', `${day}.jsonl`), [
+  JSON.stringify({ i: 1, kind: 'user', date: new Date(Date.now() - 2000).toISOString(), text: 'Seed user question' }),
+  JSON.stringify({ i: 2, kind: 'talk', date: new Date(Date.now() - 1000).toISOString(), text: 'Seed assistant reply' }),
+].join('\n') + '\n');
+fs.writeFileSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'runs', 'f96b9183.optchat.json'), JSON.stringify({
+  id: 'f96b9183',
+  task: 'Sample completed subagent task',
+  cwd: os.homedir(),
+  model: 'cliproxyapi/gemini-3.8-flash-high',
+  thinking: 'high',
+  parentSession: 'default',
+  depth: 1,
+  started: Date.now() - 5000,
+  ended: Date.now() - 1000,
+  state: 'completed',
+  report: 'Completed subagent work.',
+  guidance: [],
+}, null, 2) + '\n');
+
+const imgHash = '0123456789abcdef';
+fs.writeFileSync(path.join(isolatedOptchatHome, 'profiles', 'optchat', 'images', `${imgHash}.png`), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+fs.writeFileSync(path.join(isolatedOptchatHome, 'profiles', 'optchat', 'main', `${day}.jsonl`), [
+  JSON.stringify({ i: 1, kind: 'user', date: new Date(Date.now() - 4000).toISOString(), text: `Check image [image ${imgHash}]` }),
+  JSON.stringify({ i: 2, kind: 'tool', date: new Date(Date.now() - 3000).toISOString(), text: 'read {"path":"README.md"}' }),
+  JSON.stringify({ i: 3, kind: 'echo', date: new Date(Date.now() - 2000).toISOString(), text: 'read: README contents' }),
+  JSON.stringify({ i: 4, kind: 'talk', date: new Date(Date.now() - 1000).toISOString(), text: 'Done reading README.' }),
+].join('\n') + '\n');
+
 import { createServer } from '../src/server.mjs';
 import { agentPool, CORE_TOOLS } from '../src/agent-pool.mjs';
 import { config, getProfilesDir } from '../src/config.mjs';
@@ -45,6 +94,7 @@ test('Bridge API integration test suite', async (t) => {
   t.after(() => {
     agentPool.stopAll();
     server.close();
+    try { fs.rmSync(isolatedRoot, { recursive: true, force: true }); } catch {}
   });
 
   await t.test('GET /api/sessions returns profile sessions', async () => {
@@ -278,6 +328,32 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(runRes.status, 200);
     assert.equal(runRes.json.run.sessionId, 'f96b9183');
     assert.equal(runRes.json.run.parentSessionId, 'default');
+
+    // Orphaned 'waiting' subagent from a dead process (no listening lock.sock) must be treated as interrupted
+    const orphanFile = path.join(getProfilesDir(), 'default', 'runs', 'dead0001.optchat.json');
+    fs.writeFileSync(orphanFile, JSON.stringify({
+      id: 'dead0001',
+      task: 'Orphaned subagent task',
+      cwd: os.homedir(),
+      model: 'cliproxyapi/gemini-3.8-flash-high',
+      thinking: 'high',
+      parentSession: 'default',
+      depth: 1,
+      started: Date.now() - 3600_000,
+      state: 'waiting',
+      guidance: [],
+    }, null, 2) + '\n');
+    const oldTime = new Date(Date.now() - 3600_000);
+    fs.utimesSync(orphanFile, oldTime, oldTime);
+
+    const orphanRes = await request(server, '/api/subagents/dead0001');
+    assert.equal(orphanRes.status, 200);
+    assert.equal(orphanRes.json.run.status, 'interrupted');
+
+    const defState = await request(server, '/api/sessions/default/state');
+    assert.equal(defState.status, 200);
+    assert.equal(defState.json.running, false);
+    fs.rmSync(orphanFile, { force: true });
   });
 
   await t.test('GET /api/sessions/:id/state', async () => {
@@ -555,5 +631,291 @@ test('Bridge API integration test suite', async (t) => {
     assert.ok(heartbeat, 'Heartbeat event must be delivered to SSE client');
 
     clientReq.destroy();
+  });
+
+  await t.test('Standard pi RPC agent_end settles run without agent_settled', async () => {
+    const unique = `test_agent_end_${Date.now().toString(36)}`;
+    const newRes = await request(server, '/api/agent/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: unique },
+    });
+    const profileId = newRes.json.realSessionId;
+    const session = agentPool.getSession(profileId, true);
+
+    // Idle state check while process is alive
+    const idleState = await request(server, `/api/agent/${profileId}`);
+    assert.equal(idleState.status, 200);
+    assert.equal(idleState.json.running, false, 'Idle alive process must report running: false');
+
+    const idleSessionState = await request(server, `/api/sessions/${profileId}/state`);
+    assert.equal(idleSessionState.status, 200);
+    assert.equal(idleSessionState.json.running, false, 'Idle session state must report running: false');
+
+    const events = [];
+    const onEv = (ev) => events.push(ev);
+    session.on('event', onEv);
+
+    // Simulate standard pi --mode rpc stream (agent_start -> message_update without message_start -> message_end -> agent_end)
+    session.handleEvent({ type: 'agent_start' });
+    assert.equal(session.isRunning(), true);
+
+    session.handleEvent({
+      type: 'message_update',
+      assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'Streamed chunk' },
+    });
+    assert.equal(events[1].type, 'message_start', 'Bridge must synthesize message_start before orphan message_update');
+    assert.equal(events[2].type, 'message_update');
+
+    session.handleEvent({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'Streamed chunk' }],
+        timestamp: Date.now(),
+      },
+    });
+    session.handleEvent({ type: 'agent_end' });
+
+    // Wait > 50ms for agent_end fallback timer to settle the run
+    await new Promise((r) => setTimeout(r, 80));
+    session.off('event', onEv);
+
+    assert.equal(session.isPromptRunning, false, 'isPromptRunning must settle after agent_end');
+    assert.equal(session.isRunning(), false, 'isRunning must be false after agent_end settles');
+    assert.ok(events.some((e) => e.type === 'agent_settled'), 'agent_settled must be emitted');
+    assert.ok(events.some((e) => e.type === 'prompt_done'), 'prompt_done must be emitted');
+
+    await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
+  });
+
+  await t.test('SSE reattach mid-tool execution replays lastTurnSnapshot and activeToolEvents', async () => {
+    const unique = `test_reattach_${Date.now().toString(36)}`;
+    const newRes = await request(server, '/api/agent/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: unique },
+    });
+    const profileId = newRes.json.realSessionId;
+    const session = agentPool.getSession(profileId, true);
+    const addr = server.address();
+
+    // Simulate assistant toolCall message_end followed by active tool_execution_start and tool_execution_update
+    session.handleEvent({ type: 'agent_start' });
+    session.handleEvent({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: 'call_mid_1', name: 'bash', arguments: { command: 'sleep 5' } }],
+        timestamp: Date.now(),
+      },
+    });
+    session.handleEvent({
+      type: 'tool_execution_start',
+      toolCallId: 'call_mid_1',
+      toolName: 'bash',
+      args: { command: 'sleep 5' },
+    });
+    session.handleEvent({
+      type: 'tool_execution_update',
+      toolCallId: 'call_mid_1',
+      toolName: 'bash',
+      partialResult: { content: [{ type: 'text', text: 'partial progress 50%' }] },
+    });
+
+    // Connect a new SSE client mid-execution
+    const replayed = [];
+    await new Promise((resolve) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port: addr.port,
+        path: `/api/agent/${profileId}/events?holder=reattach-test`,
+        method: 'GET',
+      }, (res) => {
+        res.on('data', (chunk) => {
+          for (const line of chunk.toString().split('\n')) {
+            if (line.startsWith('data: ')) {
+              try { replayed.push(JSON.parse(line.slice(6))); } catch {}
+            }
+          }
+          if (replayed.length >= 3) {
+            req.destroy();
+            resolve();
+          }
+        });
+      });
+      req.end();
+    });
+
+    assert.equal(replayed[0].type, 'connected');
+    assert.equal(replayed[0].isStreaming, true);
+    assert.equal(replayed[1].type, 'message_start');
+    assert.equal(replayed[1].message.content[0].toolCallId, 'call_mid_1');
+    assert.equal(replayed[2].type, 'tool_execution_update');
+    assert.equal(replayed[2].toolCallId, 'call_mid_1');
+
+    session.handleEvent({ type: 'tool_execution_end', toolCallId: 'call_mid_1', toolName: 'bash', isError: false });
+    session.handleEvent({ type: 'agent_settled' });
+    await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
+  });
+
+  await t.test('Branched multi-tool turn preserves all tool calls across willRetry, auto_retry_start, and terminal error', async () => {
+    const unique = `test_branch_retry_${Date.now().toString(36)}`;
+    const newRes = await request(server, '/api/agent/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: unique },
+    });
+    const profileId = newRes.json.realSessionId;
+
+    // Seed trunk entry and switch to branch mode (simulating Edit from here)
+    addBranchEntry(profileId, {
+      id: 'entry_b_seed_root',
+      parentId: null,
+      type: 'message',
+      timestamp: new Date().toISOString(),
+      message: { role: 'user', content: 'Initial branched root' },
+    });
+
+    // Send a prompt in branch mode (bypassing real child process by inspecting session state)
+    const session = agentPool.getSession(profileId, true);
+    session.isPromptRunning = true;
+    session.branchTurnCapture = {
+      userEntryId: 'entry_b_seed_root',
+      entries: [],
+      wroteAny: false,
+      skipFirstUserMessage: false,
+    };
+
+    // Emit 7 tool calls before a transient 429 retry
+    for (let k = 1; k <= 7; k++) {
+      const callId = `call_pre_${k}`;
+      session.handleEvent({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: callId, name: 'bash', arguments: { command: `echo pre_${k}` } }],
+          timestamp: Date.now(),
+        },
+      });
+      session.handleEvent({
+        type: 'message_end',
+        message: {
+          role: 'toolResult',
+          toolCallId: callId,
+          toolName: 'bash',
+          content: [{ type: 'text', text: `pre_${k}_ok` }],
+          timestamp: Date.now(),
+        },
+      });
+    }
+
+    // Transient error + agent_end with willRetry: true + auto_retry_start
+    session.handleEvent({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [],
+        stopReason: 'error',
+        errorMessage: '429: GATEWAY_BUSY',
+        timestamp: Date.now(),
+      },
+    });
+    session.handleEvent({ type: 'agent_end', willRetry: true });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(session.isPromptRunning, true, 'willRetry agent_end must not settle the run');
+    assert.ok(session.branchTurnCapture, 'branchTurnCapture must stay active across willRetry');
+
+    session.handleEvent({ type: 'auto_retry_start', attempt: 1 });
+
+    // Emit 5 more tool calls after retry, followed by a terminal error without clean settle
+    for (let k = 8; k <= 12; k++) {
+      const callId = `call_post_${k}`;
+      session.handleEvent({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'toolCall', id: callId, name: 'bash', arguments: { command: `echo post_${k}` } }],
+          timestamp: Date.now(),
+        },
+      });
+      session.handleEvent({
+        type: 'message_end',
+        message: {
+          role: 'toolResult',
+          toolCallId: callId,
+          toolName: 'bash',
+          content: [{ type: 'text', text: `post_${k}_ok` }],
+          timestamp: Date.now(),
+        },
+      });
+    }
+    session.handleEvent({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [],
+        stopReason: 'error',
+        errorMessage: 'NATIVE_QUOTA_INSUFFICIENT',
+        timestamp: Date.now(),
+      },
+    });
+
+    // Even before settleRun (e.g. page reload right after error), all 12 tool calls must be persisted
+    const reloaded = await request(server, `/api/sessions/${profileId}?deferThinking=1&deferMedia=1&tree=summary`);
+    assert.equal(reloaded.status, 200);
+    assert.equal(reloaded.json.allEntries, undefined, 'GET /api/sessions/:id must not leak internal allEntries payload');
+    const toolCallCount = reloaded.json.context.messages.reduce(
+      (acc, m) => acc + (m.role === 'assistant' && Array.isArray(m.content) ? m.content.filter((b) => b.type === 'toolCall').length : 0),
+      0,
+    );
+    assert.equal(toolCallCount, 12, 'All 12 tool calls across retry boundary must be preserved in transcript');
+
+    session.handleEvent({ type: 'agent_settled' });
+    await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
+  });
+
+  await t.test('Cached /api/sessions, concurrent lease/debug responsiveness, and branch null-leaf fallback', async () => {
+    const unique = `test_cache_leaf_${Date.now().toString(36)}`;
+    const newRes = await request(server, '/api/agent/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: unique },
+    });
+    const profileId = newRes.json.realSessionId;
+    const profileDir = path.join(getProfilesDir(), profileId);
+    fs.mkdirSync(path.join(profileDir, 'main'), { recursive: true });
+    fs.writeFileSync(
+      path.join(profileDir, 'main', '2026-11-26.jsonl'),
+      [
+        JSON.stringify({ i: 0, kind: 'user', date: '2026-11-26T10:00:00.000Z', text: 'Root user message' }),
+        JSON.stringify({ i: 1, kind: 'talk', date: '2026-11-26T10:00:01.000Z', text: 'Root assistant reply' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    // Simulate branch mode with null activeLeafId (e.g. Edit from root entry_0)
+    fs.writeFileSync(
+      path.join(profileDir, 'branches.json'),
+      JSON.stringify({ mode: 'branch', activeLeafId: null, branches: {}, branchedEntries: [] }, null, 2) + '\n',
+      'utf8',
+    );
+
+    const txRes = await request(server, `/api/sessions/${profileId}`);
+    assert.equal(txRes.status, 200);
+    assert.equal(txRes.json.context.messages.length, 2, 'Branch mode with null activeLeafId must fall back to latest entry instead of blank transcript');
+
+    // Concurrent /api/sessions + /api/agent/:id/lease + /api/agent/debug must respond rapidly
+    const [listRes, leaseRes, dbgRes] = await Promise.all([
+      request(server, '/api/sessions'),
+      request(server, `/api/agent/${profileId}/lease`, { method: 'POST' }),
+      request(server, `/api/agent/debug?session=${encodeURIComponent(profileId)}`),
+    ]);
+    assert.equal(listRes.status, 200);
+    assert.equal(leaseRes.status, 200);
+    assert.equal(leaseRes.json.success, true);
+    assert.equal(dbgRes.status, 200);
+    assert.equal(dbgRes.json.session.sessionId, profileId);
+
+    await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
   });
 });

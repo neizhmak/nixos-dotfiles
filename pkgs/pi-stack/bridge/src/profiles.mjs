@@ -3,19 +3,536 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { config, getProfilesDir } from './config.mjs';
-import { findSubagent } from './subagents.mjs';
+import { resolveProjectInfo } from './project-info.mjs';
+import { bumpSessionListVersion, forgetSessionUiStateIds } from './state-versions.mjs';
+import {
+  findSubagent,
+  getSubagentRunInfo,
+  listAllSubagentSessions,
+  parseSubagentSessionFile,
+  getSubagentStats,
+  getSubagentThinkingBlock,
+} from './subagents.mjs';
 
 const execFileAsync = promisify(execFile);
 
-const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const IMAGE_REF_REGEX = /\[image\s+([0-9a-fA-F]{16})\]/g;
+export const PI_IMAGE_NOTE_REGEX = /\[Image:\s+original\s+\d+x\d+.*?\]/g;
+
+const FORK_NAME_BASE_MAX = 40;
+const FORK_SUFFIX_RE = / · [0-9a-f]{4}$/;
 
 export function sanitizeProfileName(raw) {
-  if (!raw) return `chat_${Date.now().toString(36)}`;
-  const clean = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 60);
+  if (!raw || typeof raw !== 'string') return `chat_${Date.now().toString(36)}`;
+  const clean = raw.toLowerCase().replace(/[^a-z0-9_-]/g, '_').replace(/_+/g, '_').replace(/^[_-]+|[_-]+$/g, '').slice(0, 60);
   if (/^[a-z0-9]/.test(clean)) return clean;
-  return `p_${clean}`;
+  return `p_${clean || Date.now().toString(36)}`;
+}
+
+export function getProfileDir(id) {
+  return path.join(getProfilesDir(), id);
+}
+
+export function getProfileCwd(id) {
+  const dir = getProfileDir(id);
+  const cwdFile = path.join(dir, 'cwd.txt');
+  if (fs.existsSync(cwdFile)) {
+    try {
+      const saved = fs.readFileSync(cwdFile, 'utf8').trim();
+      if (saved) return saved;
+    } catch {}
+  }
+  return os.homedir();
+}
+
+export function setProfileCwd(id, cwd) {
+  const dir = getProfileDir(id);
+  if (!fs.existsSync(dir) || !cwd || typeof cwd !== 'string') return;
+  fs.writeFileSync(path.join(dir, 'cwd.txt'), path.resolve(cwd) + '\n', 'utf8');
+}
+
+export function readProfileMeta(id) {
+  const metaFile = path.join(getProfileDir(id), 'meta.json');
+  if (!fs.existsSync(metaFile)) return {};
+  try {
+    const data = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeProfileMeta(id, meta) {
+  const dir = getProfileDir(id);
+  if (!fs.existsSync(dir)) return;
+  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n', 'utf8');
+}
+
+export function getProfileToolNames(id) {
+  const toolsFile = path.join(getProfileDir(id), 'tools.json');
+  if (!fs.existsSync(toolsFile)) return undefined;
+  try {
+    const data = JSON.parse(fs.readFileSync(toolsFile, 'utf8'));
+    if (data && data.pinned && Array.isArray(data.toolNames)) {
+      return data.toolNames.filter((t) => typeof t === 'string');
+    }
+  } catch {}
+  return undefined;
+}
+
+export function setProfileToolNames(id, toolNames) {
+  const dir = getProfileDir(id);
+  if (!fs.existsSync(dir)) return;
+  const toolsFile = path.join(dir, 'tools.json');
+  if (toolNames === undefined) {
+    try { fs.rmSync(toolsFile, { force: true }); } catch {}
+  } else {
+    const clean = [...new Set((Array.isArray(toolNames) ? toolNames : []).filter((t) => typeof t === 'string'))];
+    fs.writeFileSync(toolsFile, JSON.stringify({ pinned: true, toolNames: clean }, null, 2) + '\n', 'utf8');
+  }
+  bumpSessionListVersion();
+}
+
+export function readProfileModelConfig(id) {
+  const configFile = path.join(getProfileDir(id), 'config.json');
+  let model = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
+  let thinkingLevel = 'high';
+  if (fs.existsSync(configFile)) {
+    try {
+      const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+      if (cfg.main?.model) {
+        const slash = cfg.main.model.indexOf('/');
+        if (slash > 0) {
+          model = { provider: cfg.main.model.slice(0, slash), modelId: cfg.main.model.slice(slash + 1) };
+        } else {
+          model = { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
+        }
+      }
+      if (cfg.main?.thinking) thinkingLevel = cfg.main.thinking;
+    } catch {}
+  }
+  return { model, thinkingLevel };
+}
+
+export function syncModelAndCompactor(id, { provider, modelId, thinkingLevel }) {
+  const dir = getProfileDir(id);
+  const configFile = path.join(dir, 'config.json');
+  if (!fs.existsSync(configFile)) return;
+
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    const thinking = thinkingLevel || cfg.main?.thinking || cfg.compactor?.thinking || 'high';
+    const p = provider || cfg.main?.provider || 'cliproxyapi';
+    let m = modelId || cfg.main?.model || 'gemini-3.8-flash-high';
+    if (m.includes('/')) {
+      m = m.split('/').slice(1).join('/');
+    }
+    const choice = { provider: p, model: m, thinking };
+    cfg.main = choice;
+    cfg.compactor = choice;
+    fs.writeFileSync(configFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+    bumpSessionListVersion();
+  } catch (err) {
+    console.error(`Failed to sync config for profile ${id}:`, err);
+  }
+}
+
+export function getProfileSystemPrompt(id) {
+  const dir = getProfileDir(id);
+  const agentsFile = path.join(dir, 'AGENTS.md');
+  const cwd = getProfileCwd(id);
+  let instructions = `This is the ${id} profile.`;
+  if (fs.existsSync(agentsFile)) {
+    try {
+      const content = fs.readFileSync(agentsFile, 'utf8').trim();
+      if (content) instructions = content;
+    } catch {}
+  }
+  const toolNames = getProfileToolNames(id);
+  const toolsLine = toolNames !== undefined
+    ? `Active tools: ${toolNames.length > 0 ? toolNames.join(', ') : 'none'}`
+    : 'Active tools: configured defaults';
+
+  return `You are OptChat, an AI agent that works for one user in a single chat that never ends.
+
+<cwd>
+${cwd}
+</cwd>
+
+<tools>
+${toolsLine}
+</tools>
+
+<instructions>
+${instructions}
+</instructions>`;
+}
+
+const branchStateCache = new Map();
+const mainJsonlRowsCache = new Map();
+const trunkEntriesCache = new Map();
+const profileInfoCache = new Map();
+const sessionStatsCache = new Map();
+
+function statFingerprint(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function readMainJsonlRows(filePath) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return [];
+  }
+  const cached = mainJsonlRowsCache.get(filePath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.rows;
+  }
+  const rows = [];
+  try {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const lines = content.split('\n');
+    for (const l of lines) {
+      if (!l.trim()) continue;
+      try {
+        rows.push(JSON.parse(l));
+      } catch {}
+    }
+  } catch {}
+  mainJsonlRowsCache.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, rows });
+  return rows;
+}
+
+export function readBranchState(dir) {
+  const file = path.join(dir, 'branches.json');
+  try {
+    const stat = fs.statSync(file);
+    const cached = branchStateCache.get(file);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return {
+        mode: cached.state.mode,
+        activeLeafId: cached.state.activeLeafId,
+        branches: { ...cached.state.branches },
+        branchedEntries: [...cached.state.branchedEntries],
+      };
+    }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const state = {
+      mode: parsed.mode === 'branch' ? 'branch' : 'trunk',
+      activeLeafId: parsed.activeLeafId ?? null,
+      branches: parsed.branches && typeof parsed.branches === 'object' ? parsed.branches : {},
+      branchedEntries: Array.isArray(parsed.branchedEntries) ? parsed.branchedEntries : [],
+    };
+    branchStateCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, state });
+    return {
+      mode: state.mode,
+      activeLeafId: state.activeLeafId,
+      branches: { ...state.branches },
+      branchedEntries: [...state.branchedEntries],
+    };
+  } catch {}
+  return {
+    mode: 'trunk',
+    activeLeafId: null,
+    branches: {},
+    branchedEntries: [],
+  };
+}
+
+export function writeBranchState(dir, state) {
+  const file = path.join(dir, 'branches.json');
+  fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  branchStateCache.delete(file);
+}
+
+function parseTrunkEntries(dir, profileName) {
+  const mainDir = path.join(dir, 'main');
+  if (!fs.existsSync(mainDir)) return [];
+
+  const mainFiles = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
+  const fpParts = mainFiles.map((f) => `${f}:${statFingerprint(path.join(mainDir, f))}`);
+  const cacheKey = `${dir}|${profileName}|${fpParts.join('|')}`;
+  const cached = trunkEntriesCache.get(cacheKey);
+  if (cached) return cached;
+
+  const trunkEntries = [];
+  let prevEntryId = null;
+  let lastToolCallId = null;
+  let lastToolName = null;
+
+  for (const f of mainFiles) {
+    try {
+      const rows = readMainJsonlRows(path.join(mainDir, f));
+      for (const row of rows) {
+
+        const ts = row.date ? new Date(row.date).getTime() : Date.now();
+        const entryId = `entry_${row.i ?? trunkEntries.length + 1}`;
+
+        if (row.kind === 'user') {
+          const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
+          const hashes = matches.map((m) => m[1]);
+          const cleanText = (row.text || '')
+            .replace(PI_IMAGE_NOTE_REGEX, '')
+            .replace(IMAGE_REF_REGEX, '')
+            .trim();
+
+          let msgContent;
+          if (hashes.length > 0) {
+            const imageBlocks = hashes.map((hash) => ({
+              type: 'image',
+              source: {
+                type: 'url',
+                url: `/api/sessions/${encodeURIComponent(profileName)}/images/${hash}`,
+              },
+            }));
+            msgContent = cleanText ? [{ type: 'text', text: cleanText }, ...imageBlocks] : imageBlocks;
+          } else {
+            msgContent = row.text || '';
+          }
+
+          trunkEntries.push({
+            id: entryId,
+            parentId: prevEntryId,
+            type: 'message',
+            timestamp: new Date(ts).toISOString(),
+            message: { role: 'user', content: msgContent, timestamp: ts },
+          });
+          prevEntryId = entryId;
+        } else if (row.kind === 'tool') {
+          let toolName = 'tool';
+          let input = {};
+          const firstSpace = (row.text || '').indexOf(' ');
+          if (firstSpace !== -1) {
+            toolName = row.text.slice(0, firstSpace).trim();
+            const rest = row.text.slice(firstSpace + 1).trim();
+            try { input = JSON.parse(rest); } catch { input = { command: rest }; }
+          } else {
+            toolName = (row.text || '').trim();
+          }
+          const toolCallId = `call_${row.i ?? trunkEntries.length + 1}`;
+          lastToolCallId = toolCallId;
+          lastToolName = toolName;
+
+          trunkEntries.push({
+            id: entryId,
+            parentId: prevEntryId,
+            type: 'message',
+            timestamp: new Date(ts).toISOString(),
+            message: {
+              role: 'assistant',
+              content: [{ type: 'toolCall', toolCallId, toolName, input }],
+              timestamp: ts,
+            },
+          });
+          prevEntryId = entryId;
+        } else if (row.kind === 'echo') {
+          const echoHashes = [...(row.text || '').matchAll(IMAGE_REF_REGEX)].map((m) => m[1]);
+          const echoCleanText = (row.text || '').replace(IMAGE_REF_REGEX, '').trim();
+          const echoContent = [];
+          if (echoCleanText) echoContent.push({ type: 'text', text: echoCleanText });
+          for (const h of echoHashes) {
+            echoContent.push({
+              type: 'image',
+              source: {
+                type: 'url',
+                url: `/api/sessions/${encodeURIComponent(profileName)}/images/${h}`,
+              },
+            });
+          }
+          if (echoContent.length === 0) echoContent.push({ type: 'text', text: row.text || '' });
+
+          let echoDetails;
+          if ((lastToolName || 'tool') === 'spawn') {
+            const subMatch = (row.text || '').match(/Started:\s*([a-zA-Z0-9-,\s]+)/i);
+            if (subMatch) {
+              const ids = subMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+              if (ids.length > 0) {
+                const subId = ids[0];
+                const subInfo = getSubagentRunInfo(subId);
+                echoDetails = {
+                  kind: 'pi-web-subagent',
+                  sessionId: subId,
+                  profile: 'optchat',
+                  description: subInfo?.description || `Subagent ${subId}`,
+                  status: subInfo?.status || 'completed',
+                  runInBackground: true,
+                  createdAt: subInfo?.createdAt || new Date(ts).toISOString(),
+                };
+              }
+            }
+          }
+
+          trunkEntries.push({
+            id: entryId,
+            parentId: prevEntryId,
+            type: 'message',
+            timestamp: new Date(ts).toISOString(),
+            message: {
+              role: 'toolResult',
+              toolCallId: lastToolCallId || `call_${row.i ?? trunkEntries.length + 1}`,
+              toolName: lastToolName || 'tool',
+              content: echoContent,
+              ...(echoDetails ? { details: echoDetails } : {}),
+              timestamp: ts,
+            },
+          });
+          prevEntryId = entryId;
+        } else if (row.kind === 'talk') {
+          trunkEntries.push({
+            id: entryId,
+            parentId: prevEntryId,
+            type: 'message',
+            timestamp: new Date(ts).toISOString(),
+            message: {
+              role: 'assistant',
+              content: [{ type: 'text', text: row.text || '' }],
+              timestamp: ts,
+            },
+          });
+          prevEntryId = entryId;
+        } else if (row.kind === 'work') {
+          trunkEntries.push({
+            id: entryId,
+            parentId: prevEntryId,
+            type: 'custom_message',
+            timestamp: new Date(ts).toISOString(),
+            message: {
+              role: 'custom',
+              customType: 'optchat-report',
+              display: true,
+              content: row.text || '',
+              timestamp: ts,
+            },
+          });
+          prevEntryId = entryId;
+        } else if (row.kind === 'note') {
+          trunkEntries.push({
+            id: entryId,
+            parentId: prevEntryId,
+            type: 'custom_message',
+            timestamp: new Date(ts).toISOString(),
+            message: {
+              role: 'custom',
+              customType: 'memory_note',
+              display: true,
+              content: row.text || '',
+              timestamp: ts,
+            },
+          });
+          prevEntryId = entryId;
+        }
+      }
+    } catch {}
+  }
+
+  if (trunkEntriesCache.size > 64) trunkEntriesCache.clear();
+  trunkEntriesCache.set(cacheKey, trunkEntries);
+  return trunkEntries;
+}
+
+export function getProfileInfo(name) {
+  const dir = getProfileDir(name);
+  if (!fs.existsSync(dir)) return null;
+
+  const stat = fs.statSync(dir);
+  const mainDir = path.join(dir, 'main');
+  let mainFiles = [];
+  if (fs.existsSync(mainDir)) {
+    try {
+      mainFiles = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
+    } catch {}
+  }
+
+  const fingerprint = [
+    `${stat.mtimeMs}:${stat.size}`,
+    statFingerprint(path.join(dir, 'name.txt')),
+    statFingerprint(path.join(dir, 'cwd.txt')),
+    statFingerprint(path.join(dir, 'meta.json')),
+    statFingerprint(path.join(dir, 'branches.json')),
+    ...mainFiles.map((f) => `${f}:${statFingerprint(path.join(mainDir, f))}`),
+  ].join('|');
+
+  const cachedInfo = profileInfoCache.get(dir);
+  if (cachedInfo && cachedInfo.fingerprint === fingerprint) {
+    return cachedInfo.info;
+  }
+
+  let created = stat.birthtime.toISOString();
+  let modified = stat.mtime.toISOString();
+  let messageCount = 0;
+  let firstMessage = '';
+
+  const nameFile = path.join(dir, 'name.txt');
+  let explicitName;
+  if (fs.existsSync(nameFile)) {
+    try {
+      const saved = fs.readFileSync(nameFile, 'utf8').trim();
+      if (saved) explicitName = saved;
+    } catch {}
+  }
+
+  if (mainFiles.length > 0) {
+    for (const f of mainFiles) {
+      const rows = readMainJsonlRows(path.join(mainDir, f));
+      for (const row of rows) {
+        if (row.kind === 'user' && !firstMessage) {
+          firstMessage = (row.text || '').replace(PI_IMAGE_NOTE_REGEX, '').replace(IMAGE_REF_REGEX, '').slice(0, 120).trim();
+          if (row.date) created = new Date(row.date).toISOString();
+        }
+        if (row.kind === 'user' || row.kind === 'talk') {
+          messageCount++;
+          if (row.date) modified = new Date(row.date).toISOString();
+        }
+      }
+    }
+  }
+
+  const branchState = readBranchState(dir);
+  if (branchState.branchedEntries?.length) {
+    for (const be of branchState.branchedEntries) {
+      if (be.type === 'message' && (be.message?.role === 'user' || be.message?.role === 'assistant')) {
+        messageCount++;
+        if (be.timestamp) modified = be.timestamp;
+        if (!firstMessage && be.message.role === 'user') {
+          const c = be.message.content;
+          const txt = typeof c === 'string' ? c : (Array.isArray(c) ? (c.find((b) => b.type === 'text')?.text || '') : '');
+          if (txt) firstMessage = txt.slice(0, 120).trim();
+        }
+      }
+    }
+  }
+
+  const cwd = getProfileCwd(name);
+  const projectInfo = resolveProjectInfo(cwd);
+  const meta = readProfileMeta(name);
+
+  const info = {
+    path: dir,
+    id: name,
+    cwd,
+    projectRoot: projectInfo.projectRoot,
+    projectKey: projectInfo.projectKey,
+    ...(projectInfo.branch ? { branch: projectInfo.branch } : {}),
+    ...(projectInfo.isWorktree ? { isWorktree: true } : {}),
+    ...(explicitName ? { name: explicitName } : {}),
+    created,
+    modified,
+    messageCount,
+    firstMessage: firstMessage || explicitName || '(no messages)',
+    ...(meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
+    ...(meta.relation ? { relation: meta.relation } : {}),
+  };
+
+  profileInfoCache.set(dir, { fingerprint, info });
+  return info;
 }
 
 export function listProfiles() {
@@ -31,115 +548,67 @@ export function listProfiles() {
     if (info) profiles.push(info);
   }
 
-  // Sort descending by modified date
-  profiles.sort((a, b) => new Date(b.modified).getTime() - new Date(a.modified).getTime());
-  return profiles;
+  const subagents = listAllSubagentSessions();
+  const all = [...profiles, ...subagents];
+  all.sort((a, b) => new Date(b.modified).getTime() - new Date(a.modified).getTime());
+  return all;
 }
 
-export function getProfileInfo(name) {
-  const dir = path.join(getProfilesDir(), name);
-  if (!fs.existsSync(dir)) return null;
+export function createProfile(rawNameOrOptions, extraOptions = {}) {
+  const opts = typeof rawNameOrOptions === 'object' && rawNameOrOptions !== null
+    ? rawNameOrOptions
+    : { name: rawNameOrOptions, ...extraOptions };
 
-  const stat = fs.statSync(dir);
-  let created = stat.birthtime.toISOString();
-  let modified = stat.mtime.toISOString();
-  let messageCount = 0;
-  let firstMessage = '';
-
-  const nameFile = path.join(dir, 'name.txt');
-  let displayName = name;
-  if (fs.existsSync(nameFile)) {
-    try {
-      const saved = fs.readFileSync(nameFile, 'utf8').trim();
-      if (saved) displayName = saved;
-    } catch {}
+  let baseId = opts.id ? sanitizeProfileName(opts.id) : (opts.name ? sanitizeProfileName(opts.name) : `chat_${Date.now().toString(36)}`);
+  let name = baseId;
+  let dir = getProfileDir(name);
+  if (!opts.id && !opts.reuseExisting && fs.existsSync(dir)) {
+    name = `${baseId}_${randomBytes(2).toString('hex')}`;
+    dir = getProfileDir(name);
   }
-
-  const mainDir = path.join(dir, 'main');
-  if (fs.existsSync(mainDir)) {
-    const mainFiles = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
-    if (mainFiles.length > 0) {
-      // Read first file for first user message
-      const firstFilePath = path.join(mainDir, mainFiles[0]);
-      try {
-        const lines = fs.readFileSync(firstFilePath, 'utf8').split('\n');
-        for (const l of lines) {
-          if (!l.trim()) continue;
-          try {
-            const row = JSON.parse(l);
-            if (row.kind === 'user' && !firstMessage) {
-              firstMessage = (row.text || '').slice(0, 120).trim();
-              if (row.date) created = new Date(row.date).toISOString();
-              break;
-            }
-          } catch {}
-        }
-      } catch {}
-
-      // Fast line count across all main files
-      for (const f of mainFiles) {
-        try {
-          const content = fs.readFileSync(path.join(mainDir, f), 'utf8');
-          const lines = content.split('\n');
-          for (const l of lines) {
-            if (!l.trim()) continue;
-            try {
-              const row = JSON.parse(l);
-              if (row.kind === 'user' || row.kind === 'talk') {
-                messageCount++;
-                if (row.date) modified = new Date(row.date).toISOString();
-              }
-            } catch {}
-          }
-        } catch {}
-      }
+  if (fs.existsSync(dir)) {
+    if (opts.cwd) setProfileCwd(name, opts.cwd);
+    if (opts.provider || opts.modelId || opts.thinkingLevel) {
+      syncModelAndCompactor(name, { provider: opts.provider, modelId: opts.modelId, thinkingLevel: opts.thinkingLevel });
     }
+    if (opts.toolNames !== undefined) setProfileToolNames(name, opts.toolNames);
+    return name;
   }
-
-  // Account for branched entries in messageCount
-  const branchState = readBranchState(dir);
-  if (branchState.branchedEntries?.length) {
-    messageCount += branchState.branchedEntries.length;
-  }
-
-  return {
-    path: dir,
-    id: name,
-    cwd: os.homedir(),
-    projectRoot: os.homedir(),
-    projectKey: os.homedir(),
-    name: displayName,
-    created,
-    modified,
-    messageCount,
-    firstMessage: firstMessage || displayName,
-  };
-}
-
-export function createProfile(rawName) {
-  const name = sanitizeProfileName(rawName);
-  const dir = path.join(getProfilesDir(), name);
-  if (fs.existsSync(dir)) return name;
 
   fs.mkdirSync(dir, { recursive: true });
   fs.mkdirSync(path.join(dir, 'main'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'tree'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'runs'), { recursive: true });
 
+  const provider = opts.provider || 'cliproxyapi';
+  let model = opts.modelId || 'gemini-3.8-flash-high';
+  if (model.includes('/')) model = model.split('/').slice(1).join('/');
+  const thinking = opts.thinkingLevel || 'high';
+  const choice = { provider, model, thinking };
+
   const defaultConfig = {
-    compactor: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
-    subagent: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
-    main: { provider: 'cliproxyapi', model: 'gemini-3.8-flash-high', thinking: 'high' },
+    compactor: choice,
+    subagent: choice,
+    main: choice,
   };
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(defaultConfig, null, 2) + '\n');
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(defaultConfig, null, 2) + '\n', 'utf8');
 
   const defaultAgents = `# OptChat profile: ${name}\n\nThis is the ${name} profile.\n`;
-  fs.writeFileSync(path.join(dir, 'AGENTS.md'), defaultAgents);
+  fs.writeFileSync(path.join(dir, 'AGENTS.md'), defaultAgents, 'utf8');
 
-  if (rawName && rawName !== name) {
-    fs.writeFileSync(path.join(dir, 'name.txt'), rawName.trim() + '\n', 'utf8');
+  if (opts.cwd) {
+    setProfileCwd(name, opts.cwd);
   }
 
+  if (opts.toolNames !== undefined) {
+    setProfileToolNames(name, opts.toolNames);
+  }
+
+  if (opts.name && typeof opts.name === 'string' && opts.name.trim()) {
+    fs.writeFileSync(path.join(dir, 'name.txt'), opts.name.trim() + '\n', 'utf8');
+  }
+
+  bumpSessionListVersion();
   return name;
 }
 
@@ -147,103 +616,221 @@ export function deleteProfile(name) {
   const baseDir = getProfilesDir();
   const dir = path.join(baseDir, name);
   if (!fs.existsSync(dir)) return false;
+
+  const deletedIds = [name];
+  const runsDir = path.join(dir, 'runs');
+  if (fs.existsSync(runsDir)) {
+    try {
+      for (const f of fs.readdirSync(runsDir)) {
+        if (f.endsWith('.optchat.json')) {
+          deletedIds.push(f.replace(/\.optchat\.json$/, ''));
+        }
+      }
+    } catch {}
+  }
+
   fs.rmSync(dir, { recursive: true, force: true });
 
-  // Clean up any branch profiles
   try {
     const entries = fs.readdirSync(baseDir);
     for (const ent of entries) {
       if (ent.startsWith(`${name}__b_`)) {
         fs.rmSync(path.join(baseDir, ent), { recursive: true, force: true });
+        deletedIds.push(ent);
       }
     }
   } catch {}
 
-  return true;
+  forgetSessionUiStateIds(deletedIds);
+  bumpSessionListVersion();
+  return deletedIds;
 }
 
 export function renameProfile(id, newDisplayName) {
-  const dir = path.join(getProfilesDir(), id);
+  const dir = getProfileDir(id);
   if (!fs.existsSync(dir)) return false;
+  const trimmed = String(newDisplayName || '').trim();
+  if (!trimmed) return false;
   const nameFile = path.join(dir, 'name.txt');
-  fs.writeFileSync(nameFile, newDisplayName.trim() + '\n', 'utf8');
+  fs.writeFileSync(nameFile, trimmed + '\n', 'utf8');
+  bumpSessionListVersion();
   return true;
 }
 
-export function forkProfile(sourceId, newTitle) {
-  const sourceDir = path.join(getProfilesDir(), sourceId);
+function buildForkTitle(sourceInfo, sourceId, explicitTitle) {
+  if (explicitTitle && explicitTitle.trim()) return explicitTitle.trim();
+  const rawTitle = (sourceInfo?.name || sourceInfo?.firstMessage || sourceId.slice(0, 12)).replace(/\s+/g, ' ').trim();
+  const sourceIsFork = sourceInfo?.relation?.kind === 'fork';
+  let base = sourceIsFork ? rawTitle.replace(FORK_SUFFIX_RE, '').trimEnd() : rawTitle;
+  const points = Array.from(base);
+  if (points.length > FORK_NAME_BASE_MAX) {
+    base = `${points.slice(0, FORK_NAME_BASE_MAX - 1).join('').trimEnd()}…`;
+  }
+  const suffix = randomBytes(2).toString('hex');
+  return base ? `${base} · ${suffix}` : suffix;
+}
+
+export function forkProfile(sourceId, options = {}) {
+  const opts = typeof options === 'string' ? { newTitle: options } : options;
+  const sourceDir = getProfileDir(sourceId);
   if (!fs.existsSync(sourceDir)) return null;
 
-  const newId = sanitizeProfileName(`${sourceId}_fork_${Date.now().toString(36)}`);
-  const newDir = path.join(getProfilesDir(), newId);
+  const transcript = getProfileTranscript(sourceId, { tail: 10000 });
+  if (!transcript) return null;
+
+  const allEntries = transcript.allEntries || [];
+  const entryLookup = new Map(allEntries.map((e) => [e.id, e]));
+
+  let targetLeafId = null;
+  if (opts.upToEntryId) {
+    const targetEntry = entryLookup.get(opts.upToEntryId);
+    if (!targetEntry) return null;
+    targetLeafId = targetEntry.parentId || null;
+  } else if (opts.includeEntryId) {
+    if (!entryLookup.has(opts.includeEntryId)) return null;
+    targetLeafId = opts.includeEntryId;
+  } else if (opts.leafId !== undefined) {
+    targetLeafId = opts.leafId;
+  } else {
+    targetLeafId = transcript.leafId === 'root' ? null : transcript.leafId;
+  }
+
+  const selectedEntries = [];
+  if (targetLeafId) {
+    let curr = entryLookup.get(targetLeafId);
+    const seen = new Set();
+    while (curr && !seen.has(curr.id)) {
+      seen.add(curr.id);
+      selectedEntries.unshift(curr);
+      curr = curr.parentId ? entryLookup.get(curr.parentId) : null;
+    }
+  }
+
+  const newId = sanitizeProfileName(`${sourceId}_fork_${randomBytes(3).toString('hex')}`);
+  const newDir = getProfileDir(newId);
 
   fs.mkdirSync(newDir, { recursive: true });
   for (const sub of ['main', 'tree', 'runs']) {
     fs.mkdirSync(path.join(newDir, sub), { recursive: true });
   }
 
-  for (const file of ['config.json', 'AGENTS.md']) {
+  for (const file of ['config.json', 'AGENTS.md', 'cwd.txt', 'tools.json']) {
     const src = path.join(sourceDir, file);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(newDir, file));
   }
 
-  const srcView = path.join(sourceDir, 'view.json');
-  if (fs.existsSync(srcView)) fs.copyFileSync(srcView, path.join(newDir, 'view.json'));
+  const srcImages = path.join(sourceDir, 'images');
+  if (fs.existsSync(srcImages)) {
+    fs.cpSync(srcImages, path.join(newDir, 'images'), { recursive: true });
+  }
 
-  const srcMain = path.join(sourceDir, 'main');
-  if (fs.existsSync(srcMain)) {
-    for (const f of fs.readdirSync(srcMain)) {
-      if (f.endsWith('.jsonl')) fs.copyFileSync(path.join(srcMain, f), path.join(newDir, 'main', f));
+  // Write selected branch entries into new profile's main log
+  if (selectedEntries.length > 0) {
+    const day = new Date().toISOString().slice(0, 10);
+    const mainLines = [];
+    let idx = 1;
+    for (const entry of selectedEntries) {
+      const date = entry.timestamp || new Date().toISOString();
+      if (entry.type === 'message' && entry.message) {
+        const msg = entry.message;
+        if (msg.role === 'user') {
+          const text = typeof msg.content === 'string'
+            ? msg.content
+            : (Array.isArray(msg.content) ? msg.content.map((b) => b.type === 'text' ? b.text : '').filter(Boolean).join('\n') : '');
+          mainLines.push(JSON.stringify({ i: idx++, kind: 'user', date, text }));
+        } else if (msg.role === 'assistant' && Array.isArray(msg.content)) {
+          for (const block of msg.content) {
+            if (block.type === 'text' && block.text) {
+              mainLines.push(JSON.stringify({ i: idx++, kind: 'talk', date, text: block.text }));
+            } else if (block.type === 'toolCall') {
+              mainLines.push(JSON.stringify({ i: idx++, kind: 'tool', date, text: `${block.toolName || block.name} ${JSON.stringify(block.input || block.arguments || {})}` }));
+            }
+          }
+        } else if (msg.role === 'toolResult') {
+          const text = Array.isArray(msg.content)
+            ? msg.content.map((b) => b.type === 'text' ? b.text : '').filter(Boolean).join('\n')
+            : String(msg.content || '');
+          mainLines.push(JSON.stringify({ i: idx++, kind: 'echo', date, text }));
+        }
+      } else if (entry.type === 'custom_message' && entry.message) {
+        const kind = entry.message.customType === 'memory_note' ? 'note' : 'work';
+        mainLines.push(JSON.stringify({ i: idx++, kind, date, text: String(entry.message.content || '') }));
+      }
+    }
+    if (mainLines.length > 0) {
+      fs.writeFileSync(path.join(newDir, 'main', `${day}.jsonl`), mainLines.join('\n') + '\n', 'utf8');
     }
   }
 
-  const title = newTitle || `${getProfileInfo(sourceId)?.name || sourceId} (Fork)`;
+  writeProfileMeta(newId, {
+    parentSessionId: sourceId,
+    relation: { kind: 'fork', originSessionId: sourceId },
+  });
+
+  const title = buildForkTitle(transcript.info, sourceId, opts.newTitle);
   fs.writeFileSync(path.join(newDir, 'name.txt'), title + '\n', 'utf8');
 
+  bumpSessionListVersion();
   return newId;
 }
 
-export function readBranchState(dir) {
-  const file = path.join(dir, 'branches.json');
-  if (fs.existsSync(file)) {
-    try {
-      return JSON.parse(fs.readFileSync(file, 'utf8'));
-    } catch {}
-  }
-  return {
-    activeLeafId: null,
-    branches: {},
-    branchedEntries: [],
-  };
-}
-
-export function writeBranchState(dir, state) {
-  const file = path.join(dir, 'branches.json');
-  fs.writeFileSync(file, JSON.stringify(state, null, 2) + '\n', 'utf8');
-}
-
 export function navigateProfileTree(name, targetId) {
-  const dir = path.join(getProfilesDir(), name);
+  const dir = getProfileDir(name);
   if (!fs.existsSync(dir)) return { cancelled: true };
+
+  const transcript = getProfileTranscript(name, { tail: 10000 });
+  const allEntries = transcript?.allEntries || [];
+  const entryLookup = new Map(allEntries.map((e) => [e.id, e]));
+
   const state = readBranchState(dir);
-  state.activeLeafId = targetId;
+  if (targetId === null) {
+    state.mode = 'branch';
+    state.activeLeafId = null;
+    writeBranchState(dir, state);
+    bumpSessionListVersion();
+    return { cancelled: false, leafId: null };
+  }
+
+  const targetEntry = entryLookup.get(targetId);
+  if (!targetEntry) {
+    state.mode = 'branch';
+    state.activeLeafId = targetId;
+    writeBranchState(dir, state);
+    bumpSessionListVersion();
+    return { cancelled: false, leafId: targetId };
+  }
+
+  if (targetEntry.type === 'message' && targetEntry.message?.role === 'user') {
+    state.mode = 'branch';
+    state.activeLeafId = targetEntry.parentId ?? null;
+  } else {
+    const lastTrunkId = transcript?.lastTrunkEntryId || null;
+    if (targetId === lastTrunkId && (!state.branchedEntries || state.branchedEntries.length === 0)) {
+      state.mode = 'trunk';
+      state.activeLeafId = null;
+    } else {
+      state.mode = 'branch';
+      state.activeLeafId = targetId;
+    }
+  }
+
   writeBranchState(dir, state);
-  return { cancelled: false, leafId: targetId };
+  bumpSessionListVersion();
+  return { cancelled: false, leafId: state.activeLeafId };
 }
 
 export function addBranchEntry(name, entry) {
-  const dir = path.join(getProfilesDir(), name);
+  const dir = getProfileDir(name);
   if (!fs.existsSync(dir)) return null;
   const state = readBranchState(dir);
   if (!state.branchedEntries) state.branchedEntries = [];
+  state.mode = 'branch';
   state.branchedEntries.push(entry);
   state.activeLeafId = entry.id;
   writeBranchState(dir, state);
+  bumpSessionListVersion();
   return entry;
 }
-
-export const IMAGE_REF_REGEX = /\[image\s+([0-9a-fA-F]{16})\]/g;
-export const PI_IMAGE_NOTE_REGEX = /\[Image:\s+original\s+\d+x\d+.*?\]/g;
 
 export function contractTree(allEntries) {
   if (!allEntries || allEntries.length === 0) return [];
@@ -256,13 +843,14 @@ export function contractTree(allEntries) {
     }
   }
 
-  const entryMap = new Map(allEntries.map(e => [e.id, e]));
+  const entryMap = new Map(allEntries.map((e) => [e.id, e]));
 
   function getPreview(entry) {
     if (!entry?.message?.content) return undefined;
     const c = entry.message.content;
-    const txt = typeof c === 'string' ? c : (Array.isArray(c) ? (c[0]?.text || '') : '');
-    return txt ? { text: txt.slice(0, 40) } : undefined;
+    const txt = typeof c === 'string' ? c : (Array.isArray(c) ? (c.find((b) => b.type === 'text')?.text || '') : '');
+    const role = entry.message.role === 'user' || entry.message.role === 'assistant' ? entry.message.role : undefined;
+    return txt ? { ...(role ? { role } : {}), text: txt.slice(0, 40) } : undefined;
   }
 
   function buildProjectedNode(entryId, visited = new Set()) {
@@ -305,24 +893,27 @@ export function contractTree(allEntries) {
         type: entry.type,
         timestamp: entry.timestamp,
       },
-      children: childrenIds.map(cId => buildProjectedNode(cId, visited)).filter(Boolean),
+      children: childrenIds.map((cId) => buildProjectedNode(cId, visited)).filter(Boolean),
       ...(getPreview(entry) ? { branchPreview: getPreview(entry) } : {}),
     };
   }
 
-  const rootEntries = allEntries.filter(e => !e.parentId || !entryMap.has(e.parentId));
-  return rootEntries.map(r => buildProjectedNode(r.id)).filter(Boolean);
+  const rootEntries = allEntries.filter((e) => !e.parentId || !entryMap.has(e.parentId));
+  return rootEntries.map((r) => buildProjectedNode(r.id)).filter(Boolean);
 }
 
 export function getProfileImageFile(profileName, hash) {
   const sanitized = sanitizeProfileName(profileName);
-  const dir = path.join(getProfilesDir(), sanitized, 'images');
-  if (fs.existsSync(dir)) {
-    try {
-      const files = fs.readdirSync(dir);
-      const match = files.find(f => f.startsWith(`${hash}.`));
-      if (match) return path.join(dir, match);
-    } catch {}
+  const candidates = [profileName, sanitized];
+  for (const cand of candidates) {
+    const dir = path.join(getProfilesDir(), cand, 'images');
+    if (fs.existsSync(dir)) {
+      try {
+        const files = fs.readdirSync(dir);
+        const match = files.find((f) => f.startsWith(`${hash}.`));
+        if (match) return path.join(dir, match);
+      } catch {}
+    }
   }
   const baseDir = getProfilesDir();
   try {
@@ -331,7 +922,7 @@ export function getProfileImageFile(profileName, hash) {
       const pImages = path.join(baseDir, p, 'images');
       if (fs.existsSync(pImages)) {
         const files = fs.readdirSync(pImages);
-        const match = files.find(f => f.startsWith(`${hash}.`));
+        const match = files.find((f) => f.startsWith(`${hash}.`));
         if (match) return path.join(pImages, match);
       }
     }
@@ -339,232 +930,64 @@ export function getProfileImageFile(profileName, hash) {
   return null;
 }
 
+function getThinkingPreview(thinking) {
+  return String(thinking || '').trimStart().match(/^[^\r\n]{0,240}/u)?.[0].trimEnd() ?? '';
+}
+
+function formatMessageForContext(msg, options = {}) {
+  if (!msg || typeof msg !== 'object') return msg;
+  if (!options.deferThinking || msg.role !== 'assistant' || !Array.isArray(msg.content)) return msg;
+  return {
+    ...msg,
+    content: msg.content.map((block) => (
+      block && block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim() !== ''
+        ? { ...block, thinking: getThinkingPreview(block.thinking), deferred: true }
+        : block
+    )),
+  };
+}
+
 export function getProfileTranscript(name, options = {}) {
   const info = getProfileInfo(name);
-  if (!info) return null;
-
-  const dir = path.join(getProfilesDir(), name);
-  const mainDir = path.join(dir, 'main');
-  const trunkEntries = [];
-  let trunkLeafId = null;
-
-  if (fs.existsSync(mainDir)) {
-    const mainFiles = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort();
-    let prevEntryId = null;
-    let lastToolCallId = null;
-    let lastToolName = null;
-
-    for (const f of mainFiles) {
-      try {
-        const content = fs.readFileSync(path.join(mainDir, f), 'utf8');
-        const lines = content.split('\n');
-        for (const l of lines) {
-          if (!l.trim()) continue;
-          let row;
-          try { row = JSON.parse(l); } catch { continue; }
-
-          const ts = row.date ? new Date(row.date).getTime() : Date.now();
-          const entryId = `entry_${row.i ?? trunkEntries.length + 1}`;
-
-          if (row.kind === 'user') {
-            const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
-            const hashes = matches.map(m => m[1]);
-            const cleanText = (row.text || '')
-              .replace(PI_IMAGE_NOTE_REGEX, '')
-              .replace(IMAGE_REF_REGEX, '')
-              .trim();
-
-            let content;
-            if (hashes.length > 0) {
-              const imageBlocks = hashes.map(hash => ({
-                type: 'image',
-                source: {
-                  type: 'url',
-                  url: `/api/sessions/${encodeURIComponent(name)}/images/${hash}`,
-                },
-              }));
-              content = cleanText ? [{ type: 'text', text: cleanText }, ...imageBlocks] : imageBlocks;
-            } else {
-              content = row.text || '';
-            }
-
-            const msg = {
-              role: 'user',
-              content,
-              timestamp: ts,
-            };
-            trunkEntries.push({
-              id: entryId,
-              parentId: prevEntryId,
-              type: 'message',
-              timestamp: new Date(ts).toISOString(),
-              message: msg,
-            });
-            prevEntryId = entryId;
-            trunkLeafId = entryId;
-          } else if (row.kind === 'tool') {
-            let toolName = 'tool';
-            let input = {};
-            const firstSpace = (row.text || '').indexOf(' ');
-            if (firstSpace !== -1) {
-              toolName = row.text.slice(0, firstSpace).trim();
-              const rest = row.text.slice(firstSpace + 1).trim();
-              try { input = JSON.parse(rest); } catch { input = { command: rest }; }
-            } else {
-              toolName = (row.text || '').trim();
-            }
-            const toolCallId = `call_${row.i ?? trunkEntries.length + 1}`;
-            lastToolCallId = toolCallId;
-            lastToolName = toolName;
-
-            const msg = {
-              role: 'assistant',
-              content: [
-                {
-                  type: 'toolCall',
-                  toolCallId,
-                  toolName,
-                  input,
-                }
-              ],
-              timestamp: ts,
-            };
-            trunkEntries.push({
-              id: entryId,
-              parentId: prevEntryId,
-              type: 'message',
-              timestamp: new Date(ts).toISOString(),
-              message: msg,
-            });
-            prevEntryId = entryId;
-            trunkLeafId = entryId;
-          } else if (row.kind === 'echo') {
-            const echoHashes = [...(row.text || '').matchAll(IMAGE_REF_REGEX)].map(m => m[1]);
-            const echoCleanText = (row.text || '').replace(IMAGE_REF_REGEX, '').trim();
-            const echoContent = [];
-            if (echoCleanText) {
-              echoContent.push({ type: 'text', text: echoCleanText });
-            }
-            for (const h of echoHashes) {
-              echoContent.push({
-                type: 'image',
-                source: {
-                  type: 'url',
-                  url: `/api/sessions/${encodeURIComponent(name)}/images/${h}`,
-                },
-              });
-            }
-            if (echoContent.length === 0) {
-              echoContent.push({ type: 'text', text: row.text || '' });
-            }
-
-            const msg = {
-              role: 'toolResult',
-              toolCallId: lastToolCallId || `call_${row.i ?? trunkEntries.length + 1}`,
-              toolName: lastToolName || 'tool',
-              content: echoContent,
-              timestamp: ts,
-            };
-            trunkEntries.push({
-              id: entryId,
-              parentId: prevEntryId,
-              type: 'message',
-              timestamp: new Date(ts).toISOString(),
-              message: msg,
-            });
-            prevEntryId = entryId;
-            trunkLeafId = entryId;
-          } else if (row.kind === 'talk') {
-            const msg = {
-              role: 'assistant',
-              content: [{ type: 'text', text: row.text || '' }],
-              timestamp: ts,
-            };
-            trunkEntries.push({
-              id: entryId,
-              parentId: prevEntryId,
-              type: 'message',
-              timestamp: new Date(ts).toISOString(),
-              message: msg,
-            });
-            prevEntryId = entryId;
-            trunkLeafId = entryId;
-          } else if (row.kind === 'work') {
-            const msg = {
-              role: 'custom',
-              customType: 'subagent_report',
-              content: row.text || '',
-              timestamp: ts,
-            };
-            trunkEntries.push({
-              id: entryId,
-              parentId: prevEntryId,
-              type: 'custom_message',
-              timestamp: new Date(ts).toISOString(),
-              message: msg,
-            });
-            prevEntryId = entryId;
-            trunkLeafId = entryId;
-          } else if (row.kind === 'note') {
-            const msg = {
-              role: 'custom',
-              customType: 'memory_note',
-              content: row.text || '',
-              timestamp: ts,
-            };
-            trunkEntries.push({
-              id: entryId,
-              parentId: prevEntryId,
-              type: 'custom_message',
-              timestamp: new Date(ts).toISOString(),
-              message: msg,
-            });
-            prevEntryId = entryId;
-            trunkLeafId = entryId;
-          }
-        }
-      } catch {}
+  if (!info) {
+    const found = findSubagent(name);
+    if (found) {
+      return parseSubagentSessionFile(found.sessionFile, found.id, found.profile, options);
     }
+    return null;
   }
 
-  // Load branched entries
+  const dir = getProfileDir(name);
+  const trunkEntries = parseTrunkEntries(dir, name);
+  const lastTrunkEntryId = trunkEntries[trunkEntries.length - 1]?.id || null;
+
   const branchState = readBranchState(dir);
   const branchedEntries = branchState.branchedEntries || [];
   const allEntries = [...trunkEntries, ...branchedEntries];
+  const { model, thinkingLevel } = readProfileModelConfig(name);
+  const toolNames = getProfileToolNames(name);
 
   if (allEntries.length === 0) {
-    let emptyModel = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
-    let emptyThinking = 'high';
-    const configFile = path.join(dir, 'config.json');
-    if (fs.existsSync(configFile)) {
-      try {
-        const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-        if (cfg.main?.model) {
-          const parts = cfg.main.model.split('/');
-          emptyModel = parts.length > 1
-            ? { provider: parts[0], modelId: parts.slice(1).join('/') }
-            : { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
-        }
-        if (cfg.main?.thinking) emptyThinking = cfg.main.thinking;
-      } catch {}
-    }
-
     return {
       sessionId: name,
       filePath: path.join(dir, 'main'),
       info,
       leafId: null,
+      lastEntryId: null,
+      lastTrunkEntryId: null,
+      allEntries: [],
       tree: [],
       treeFormat: 'summary',
       snapshotRevision: `${info.modified}:0:null`,
+      ...(toolNames !== undefined ? { toolNames } : {}),
       context: {
         messages: [],
         entryIds: [],
         oldestEntryId: null,
         hasMore: false,
         turnsBefore: 0,
-        model: emptyModel,
-        thinkingLevel: emptyThinking,
+        model,
+        thinkingLevel,
       },
       stats: {
         userMessages: 0,
@@ -579,43 +1002,41 @@ export function getProfileTranscript(name, options = {}) {
     };
   }
 
-  // Build contracted summary tree
   const roots = contractTree(allEntries);
-  const entryLookup = new Map(allEntries.map(e => [e.id, e]));
+  const entryLookup = new Map(allEntries.map((e) => [e.id, e]));
 
-  // Determine active leaf
-  let selectedLeafId = options.leafId;
-  if (!selectedLeafId) {
-    const isVirtualBranch = branchState.activeLeafId && branchedEntries.some(e => e.id === branchState.activeLeafId);
-    if (isVirtualBranch) {
-      selectedLeafId = branchState.activeLeafId;
+  let selectedLeafId = options.leafId !== undefined ? options.leafId : undefined;
+  if (selectedLeafId === undefined) {
+    if (branchState.mode === 'branch') {
+      if (branchState.activeLeafId && entryLookup.has(branchState.activeLeafId)) {
+        selectedLeafId = branchState.activeLeafId;
+      } else {
+        selectedLeafId = allEntries[allEntries.length - 1]?.id || null;
+      }
     } else {
       selectedLeafId = allEntries[allEntries.length - 1]?.id || null;
-      if (branchState.activeLeafId && branchState.activeLeafId !== selectedLeafId && (!branchedEntries || branchedEntries.length === 0)) {
+      if (branchState.activeLeafId && !branchedEntries.length) {
         branchState.activeLeafId = null;
         try { writeBranchState(dir, branchState); } catch {}
       }
     }
   }
 
-  // Build active branch path from selectedLeafId back to root
   const activePath = [];
-  let curr = entryLookup.get(selectedLeafId) || allEntries[allEntries.length - 1];
-  const seen = new Set();
-
-  while (curr && !seen.has(curr.id)) {
-    seen.add(curr.id);
-    activePath.unshift(curr);
-    curr = curr.parentId ? entryLookup.get(curr.parentId) : null;
+  if (selectedLeafId !== null) {
+    let curr = entryLookup.get(selectedLeafId) || allEntries[allEntries.length - 1];
+    const seen = new Set();
+    while (curr && !seen.has(curr.id)) {
+      seen.add(curr.id);
+      activePath.unshift(curr);
+      curr = curr.parentId ? entryLookup.get(curr.parentId) : null;
+    }
   }
 
-  // Pagination (tail cap & before walk)
-  const beforeIdx = options.before ? activePath.findIndex(e => e.id === options.before) : -1;
+  const beforeIdx = options.before ? activePath.findIndex((e) => e.id === options.before) : -1;
   const candidates = beforeIdx !== -1 ? activePath.slice(0, beforeIdx) : activePath;
   const tail = typeof options.tail === 'number' && options.tail > 0 ? options.tail : 50;
 
-  // Visible turn count: user messages, talk assistant messages, custom messages
-  // Tool calls and results are grouped inside turns, capped at rawCap.
   const rawCap = Math.max(200, tail * 10);
   let visibleCount = 0;
   let sliceStart = 0;
@@ -623,7 +1044,7 @@ export function getProfileTranscript(name, options = {}) {
   for (let i = candidates.length - 1; i >= 0; i--) {
     const e = candidates[i];
     const isVisible = e.type === 'custom_message'
-      || (e.type === 'message' && (e.message?.role === 'user' || (e.message?.role === 'assistant' && e.message.content?.some(b => b.type === 'text'))));
+      || (e.type === 'message' && (e.message?.role === 'user' || (e.message?.role === 'assistant' && e.message.content?.some((b) => b.type === 'text'))));
     if (isVisible) {
       visibleCount++;
       if (visibleCount >= tail) {
@@ -638,34 +1059,17 @@ export function getProfileTranscript(name, options = {}) {
   }
 
   const tailEntries = candidates.slice(sliceStart);
-  const tailMessages = tailEntries.map(e => e.message);
-  const tailEntryIds = tailEntries.map(e => e.id);
+  const tailMessages = tailEntries.map((e) => formatMessageForContext(e.message, options));
+  const tailEntryIds = tailEntries.map((e) => e.id);
   const hasMore = sliceStart > 0;
   const turnsBefore = sliceStart;
   const oldestEntryId = tailEntryIds[0] || null;
 
-  // Read config for model and thinking level
-  let model = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
-  let thinkingLevel = 'high';
-  const configFile = path.join(dir, 'config.json');
-  if (fs.existsSync(configFile)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-      if (cfg.main?.model) {
-        const parts = cfg.main.model.split('/');
-        model = parts.length > 1
-          ? { provider: parts[0], modelId: parts.slice(1).join('/') }
-          : { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
-      }
-      if (cfg.main?.thinking) thinkingLevel = cfg.main.thinking;
-    } catch {}
-  }
-
   const sessionStats = getSessionStats(name) || {};
-  const userCount = allEntries.filter(e => e.message?.role === 'user').length;
-  const assistantCount = allEntries.filter(e => e.message?.role === 'assistant' && e.message.content?.some(b => b.type === 'text')).length;
-  const toolCallCount = allEntries.filter(e => e.message?.role === 'assistant' && e.message.content?.some(b => b.type === 'toolCall')).length;
-  const toolResultCount = allEntries.filter(e => e.message?.role === 'toolResult').length;
+  const userCount = allEntries.filter((e) => e.message?.role === 'user').length;
+  const assistantCount = allEntries.filter((e) => e.message?.role === 'assistant' && e.message.content?.some((b) => b.type === 'text')).length;
+  const toolCallCount = allEntries.filter((e) => e.message?.role === 'assistant' && e.message.content?.some((b) => b.type === 'toolCall')).length;
+  const toolResultCount = allEntries.filter((e) => e.message?.role === 'toolResult').length;
   const stats = {
     userMessages: userCount,
     assistantMessages: assistantCount,
@@ -680,11 +1084,14 @@ export function getProfileTranscript(name, options = {}) {
     sessionId: name,
     filePath: path.join(dir, 'main'),
     info,
-    leafId: selectedLeafId || 'root',
+    leafId: selectedLeafId,
     lastEntryId: allEntries[allEntries.length - 1]?.id || null,
+    lastTrunkEntryId,
+    allEntries,
     tree: roots,
     treeFormat: 'summary',
     snapshotRevision: `${info.modified}:${allEntries.length}:${selectedLeafId}`,
+    ...(toolNames !== undefined ? { toolNames } : {}),
     context: {
       messages: tailMessages,
       entryIds: tailEntryIds,
@@ -699,6 +1106,22 @@ export function getProfileTranscript(name, options = {}) {
   };
 }
 
+export function getEntryThinkingBlock(id, entryId, blockIndex) {
+  const dir = getProfileDir(id);
+  if (!fs.existsSync(dir)) {
+    return getSubagentThinkingBlock(id, entryId, blockIndex);
+  }
+  const transcript = getProfileTranscript(id, { tail: 10000, deferThinking: false });
+  if (!transcript) return null;
+  const entry = transcript.allEntries?.find((e) => e.id === entryId);
+  if (!entry || entry.type !== 'message' || entry.message?.role !== 'assistant' || !Array.isArray(entry.message.content)) {
+    return null;
+  }
+  const block = entry.message.content[blockIndex];
+  if (!block || block.type !== 'thinking') return null;
+  return typeof block.thinking === 'string' ? block.thinking : '';
+}
+
 export function searchProfiles(query) {
   const needle = (query || '').trim();
   if (!needle) return { results: [], truncated: false };
@@ -708,7 +1131,7 @@ export function searchProfiles(query) {
   const results = [];
   let truncated = false;
 
-  const profiles = listProfiles();
+  const profiles = listProfiles().filter((p) => p.relation?.kind !== 'subagent');
 
   for (const session of profiles) {
     if (results.length >= 30) {
@@ -716,12 +1139,12 @@ export function searchProfiles(query) {
       break;
     }
 
-    const dir = path.join(getProfilesDir(), session.id);
+    const dir = getProfileDir(session.id);
     const mainDir = path.join(dir, 'main');
     let found = false;
 
     if (fs.existsSync(mainDir)) {
-      const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl')).sort().reverse();
+      const files = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort().reverse();
       for (const file of files) {
         if (found || results.length >= 30) break;
         try {
@@ -773,25 +1196,35 @@ export function searchProfiles(query) {
 }
 
 export function getSessionStats(id) {
-  const dir = path.join(getProfilesDir(), id);
+  const dir = getProfileDir(id);
   if (!fs.existsSync(dir)) {
-    const sub = findSubagent(id);
-    if (!sub) return null;
-    return {
-      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      cost: 0,
-      toolCalls: 0,
-      totalActiveMs: 0,
-      model: { modelId: sub.run?.model || 'gemini-3.8-flash-high', provider: 'cliproxyapi' },
-      thinkingLevel: sub.run?.thinking || 'high',
-    };
+    return getSubagentStats(id);
+  }
+
+  const usageFile = path.join(dir, 'usage.jsonl');
+  const mainDir = path.join(dir, 'main');
+  let mainFiles = [];
+  if (fs.existsSync(mainDir)) {
+    try {
+      mainFiles = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
+    } catch {}
+  }
+
+  const fingerprint = [
+    statFingerprint(usageFile),
+    statFingerprint(path.join(dir, 'config.json')),
+    ...mainFiles.map((f) => `${f}:${statFingerprint(path.join(mainDir, f))}`),
+  ].join('|');
+
+  const cached = sessionStatsCache.get(dir);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.stats;
   }
 
   const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
   let cost = 0;
   let toolCalls = 0;
 
-  const usageFile = path.join(dir, 'usage.jsonl');
   if (fs.existsSync(usageFile)) {
     try {
       const content = fs.readFileSync(usageFile, 'utf8');
@@ -805,7 +1238,7 @@ export function getSessionStats(id) {
             tokens.output += row.usage.output || 0;
             tokens.cacheRead += row.usage.cacheRead || 0;
             tokens.cacheWrite += row.usage.cacheWrite || 0;
-            tokens.total += row.usage.totalTokens || ((row.usage.input || 0) + (row.usage.output || 0));
+            tokens.total += row.usage.totalTokens || ((row.usage.input || 0) + (row.usage.output || 0) + (row.usage.cacheRead || 0) + (row.usage.cacheWrite || 0));
             if (row.usage.cost?.total) {
               cost += row.usage.cost.total;
             }
@@ -815,41 +1248,15 @@ export function getSessionStats(id) {
     } catch {}
   }
 
-  const mainDir = path.join(dir, 'main');
-  if (fs.existsSync(mainDir)) {
-    try {
-      const files = fs.readdirSync(mainDir).filter(f => f.endsWith('.jsonl'));
-      for (const f of files) {
-        try {
-          const content = fs.readFileSync(path.join(mainDir, f), 'utf8');
-          const lines = content.split('\n');
-          for (const l of lines) {
-            if (l.includes('"kind":"tool"')) {
-              toolCalls++;
-            }
-          }
-        } catch {}
-      }
-    } catch {}
+  for (const f of mainFiles) {
+    const rows = readMainJsonlRows(path.join(mainDir, f));
+    for (const row of rows) {
+      if (row.kind === 'tool') toolCalls++;
+    }
   }
 
-  let model = { provider: 'cliproxyapi', modelId: 'gemini-3.8-flash-high' };
-  let thinkingLevel = 'high';
-  const configFile = path.join(dir, 'config.json');
-  if (fs.existsSync(configFile)) {
-    try {
-      const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-      if (cfg.main?.model) {
-        const parts = cfg.main.model.split('/');
-        model = parts.length > 1
-          ? { provider: parts[0], modelId: parts.slice(1).join('/') }
-          : { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
-      }
-      if (cfg.main?.thinking) thinkingLevel = cfg.main.thinking;
-    } catch {}
-  }
-
-  return {
+  const { model, thinkingLevel } = readProfileModelConfig(id);
+  const stats = {
     tokens,
     cost: Number(cost.toFixed(6)),
     toolCalls,
@@ -857,31 +1264,30 @@ export function getSessionStats(id) {
     model,
     thinkingLevel,
   };
+  sessionStatsCache.set(dir, { fingerprint, stats });
+  return stats;
 }
 
 export function autoNameProfile(id) {
-  const dir = path.join(getProfilesDir(), id);
+  const dir = getProfileDir(id);
   if (!fs.existsSync(dir)) return null;
 
   const info = getProfileInfo(id);
   let title = `Profile ${id}`;
 
-  if (info?.firstMessage) {
+  if (info?.firstMessage && info.firstMessage !== '(no messages)') {
     const raw = info.firstMessage.replace(/[\r\n]+/g, ' ').trim();
     const words = raw.split(/\s+/).slice(0, 8).join(' ');
     title = words.length > 50 ? words.slice(0, 50).trim() + '...' : words;
   }
 
   title = title.replace(/[,;:\-\s]+$/, '').trim() || `Profile ${id}`;
-
-  const nameFile = path.join(dir, 'name.txt');
-  fs.writeFileSync(nameFile, title + '\n', 'utf8');
-
+  renameProfile(id, title);
   return { title, usage: null };
 }
 
 export async function exportSessionHtml(id, inline, res) {
-  const dir = path.join(getProfilesDir(), id);
+  const dir = getProfileDir(id);
   let sessionJsonl = null;
   let isTemp = false;
 
@@ -902,7 +1308,7 @@ export async function exportSessionHtml(id, inline, res) {
     isTemp = true;
 
     const lines = [
-      JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString() })
+      JSON.stringify({ type: 'session', version: 3, id, timestamp: new Date().toISOString() }),
     ];
     let prevId = null;
     for (let i = 0; i < transcript.context.messages.length; i++) {
