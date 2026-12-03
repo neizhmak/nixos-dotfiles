@@ -29,6 +29,7 @@ import {
   renameProfile,
   getProfileTranscript,
   getSessionStats,
+  takeMatchingToolCall,
   IMAGE_REF_REGEX,
   PI_IMAGE_NOTE_REGEX,
 } from './profiles.mjs';
@@ -1459,6 +1460,7 @@ class AgentSession extends EventEmitter {
 
     let debounceTimer = null;
     let lastSeenIndex = 0;
+    const pendingExternalToolCalls = [];
 
     try {
       const files = fs.readdirSync(mainDir).filter((f) => f.endsWith('.jsonl')).sort();
@@ -1476,6 +1478,15 @@ class AgentSession extends EventEmitter {
               lastSeenIndex = row.i;
               lastKind = row.kind;
               lastDate = row.date;
+              if (row.kind === 'user' || row.kind === 'talk') {
+                pendingExternalToolCalls.length = 0;
+              } else if (row.kind === 'tool') {
+                const firstSpace = (row.text || '').indexOf(' ');
+                const toolName = firstSpace !== -1 ? row.text.slice(0, firstSpace).trim() : (row.text || '').trim();
+                pendingExternalToolCalls.push({ toolCallId: `call_${row.i}`, toolName: toolName || 'tool' });
+              } else if (row.kind === 'echo') {
+                takeMatchingToolCall(pendingExternalToolCalls, row.text || '');
+              }
             }
           } catch {}
         }
@@ -1516,6 +1527,7 @@ class AgentSession extends EventEmitter {
           bumpSessionListVersion();
 
           if (row.kind === 'user') {
+            pendingExternalToolCalls.length = 0;
             this.externalActive = true;
             this.lastExternalActivityAt = Date.now();
             const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
@@ -1544,6 +1556,7 @@ class AgentSession extends EventEmitter {
             this.broadcast({ type: 'message_start', message: { role: 'user' } });
             this.broadcast({ type: 'message_end', message: userMsg });
           } else if (row.kind === 'talk') {
+            pendingExternalToolCalls.length = 0;
             this.externalActive = false;
             this.lastExternalActivityAt = Date.now();
             const talkMsg = { role: 'assistant', content: [{ type: 'text', text: row.text || '' }], timestamp: row.date ? new Date(row.date).getTime() : Date.now() };
@@ -1564,21 +1577,37 @@ class AgentSession extends EventEmitter {
             } else {
               toolName = (row.text || '').trim();
             }
+            const toolCallId = `call_${row.i}`;
+            pendingExternalToolCalls.push({ toolCallId, toolName: toolName || 'tool' });
             this.broadcast({
               type: 'tool_execution_start',
-              toolCallId: `call_${row.i}`,
+              toolCallId,
               toolName,
               args,
             });
           } else if (row.kind === 'echo') {
             this.externalActive = true;
             this.lastExternalActivityAt = Date.now();
-            this.broadcast({
-              type: 'tool_execution_end',
-              toolCallId: `call_${row.i - 1}`,
-              toolName: 'tool',
-              isError: false,
-            });
+            const matchedCall = takeMatchingToolCall(pendingExternalToolCalls, row.text || '');
+            if (matchedCall) {
+              this.broadcast({
+                type: 'tool_execution_end',
+                toolCallId: matchedCall.toolCallId,
+                toolName: matchedCall.toolName,
+                result: { content: [{ type: 'text', text: row.text || '' }] },
+                isError: false,
+              });
+            } else {
+              const customMsg = {
+                role: 'custom',
+                customType: /^Agent (?:error|aborted):/.test(row.text || '') ? 'agent-error' : 'echo',
+                display: true,
+                content: row.text || '',
+                timestamp: row.date ? new Date(row.date).getTime() : Date.now(),
+              };
+              this.broadcast({ type: 'message_start', message: customMsg });
+              this.broadcast({ type: 'message_end', message: customMsg });
+            }
           }
         }
       } catch {}

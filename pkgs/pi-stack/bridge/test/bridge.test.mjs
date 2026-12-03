@@ -241,21 +241,66 @@ test('Bridge API integration test suite', async (t) => {
 
   await t.test('Tools tab: get_tools and set_tools', async () => {
     assert.ok(testProfileId);
-    const res = await request(server, `/api/agent/${testProfileId}`, {
+    // Unit check: before any runtime snapshot exists, get_state falls back to CORE_TOOLS
+    const initialState = await request(server, `/api/agent/${testProfileId}`);
+    assert.equal(initialState.status, 200);
+    assert.equal(initialState.json.state.tools.length, CORE_TOOLS.length);
+
+    // get_tools starts the agent session when no snapshot exists yet and returns real runtime tools
+    const toolsRes = await request(server, `/api/agent/${testProfileId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: { type: 'get_tools' },
     });
-    assert.equal(res.status, 200);
-    assert.ok(Array.isArray(res.json.data));
-    assert.equal(res.json.data.length, CORE_TOOLS.length);
+    assert.equal(toolsRes.status, 200);
+    assert.ok(Array.isArray(toolsRes.json.data));
 
+    const stateBefore = await request(server, `/api/agent/${testProfileId}`);
+    assert.equal(stateBefore.status, 200);
+    const liveTools = stateBefore.json.state.tools;
+    assert.ok(Array.isArray(liveTools));
+    assert.ok(liveTools.some((t) => t.name === 'xonsh' && t.active === true), 'xonsh should be active');
+    assert.ok(liveTools.some((t) => t.name === 'codemode' && t.active === true), 'codemode should be active');
+    assert.ok(liveTools.some((t) => t.name === 'mcp__exa__web_search_exa' && t.active === true), 'Exa MCP tool should be active');
+    assert.ok(liveTools.some((t) => t.name === 'bash' && t.active === false), 'bash should be registered but inactive');
+    assert.ok(liveTools.some((t) => t.name === 'grep' && t.active === false), 'grep should be registered but inactive');
+    assert.ok(!liveTools.some((t) => t.name === 'internal_hidden_tool'), 'hidden tools must be filtered out');
+    assert.ok(stateBefore.json.state.systemPrompt.includes('xonsh'));
+    assert.ok(!stateBefore.json.state.systemPrompt.includes('Active tools: configured defaults'));
+
+    // Switching preset to ['read', 'write'] deactivates xonsh while keeping extension/MCP tools
     const setRes = await request(server, `/api/agent/${testProfileId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: { type: 'set_tools', toolNames: ['read', 'write'] },
     });
     assert.equal(setRes.status, 200);
+
+    const afterPreset = await request(server, `/api/agent/${testProfileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'get_tools' },
+    });
+    assert.equal(afterPreset.status, 200);
+    const byName = new Map(afterPreset.json.data.map((t) => [t.name, t]));
+    assert.equal(byName.get('read')?.active, true);
+    assert.equal(byName.get('write')?.active, true);
+    assert.equal(byName.get('xonsh')?.active, false);
+    assert.equal(byName.get('spawn')?.active, true);
+
+    // Resetting to configured defaults restores xonsh
+    const resetRes = await request(server, `/api/agent/${testProfileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'set_tools' },
+    });
+    assert.equal(resetRes.status, 200);
+    const afterReset = await request(server, `/api/agent/${testProfileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'get_tools' },
+    });
+    assert.equal(afterReset.json.data.find((t) => t.name === 'xonsh')?.active, true);
   });
 
   await t.test('System Prompt & State tab: GET /api/agent/:id', async () => {
@@ -295,6 +340,61 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(cfg.compactor.provider, 'custom-provider');
     assert.equal(cfg.compactor.model, 'custom-model');
     assert.equal(cfg.compactor.thinking, 'xhigh');
+
+    // Slash-containing model IDs (e.g. OpenRouter/numes vendor/model:tier) must keep provider intact
+    const slashRes = await request(server, `/api/agent/${testProfileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'set_model', provider: 'new-provider-1', modelId: 'dealignai/glm-5.3-uncensored-fp8:free' },
+    });
+    assert.equal(slashRes.status, 200);
+    assert.equal(slashRes.json.data.provider, 'new-provider-1');
+    assert.equal(slashRes.json.data.id, 'dealignai/glm-5.3-uncensored-fp8:free');
+
+    const slashState = await request(server, `/api/agent/${testProfileId}`);
+    assert.equal(slashState.status, 200);
+    assert.equal(slashState.json.state.model.provider, 'new-provider-1');
+    assert.equal(slashState.json.state.model.id, 'dealignai/glm-5.3-uncensored-fp8:free');
+  });
+
+  await t.test('Rejected model switch is reported and leaves config alone', async () => {
+    assert.ok(testProfileId);
+    const profileDir = path.join(getProfilesDir(), testProfileId);
+    const cfgFile = path.join(profileDir, 'config.json');
+    const readModel = () => {
+      const st = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+      return { main: st.main, compactor: st.compactor };
+    };
+    const before = readModel();
+
+    // Pi rejects unknown models; the bridge must not report success nor persist the bogus choice.
+    const bad = await request(server, `/api/agent/${testProfileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'set_model', provider: 'cliproxyapi', modelId: 'no-such-model-xyz' },
+    });
+    assert.equal(bad.status, 500);
+    assert.match(bad.json.error, /Model switch failed in Pi/);
+
+    const after = readModel();
+    assert.deepEqual(after, before);
+
+    const state = await request(server, `/api/agent/${testProfileId}`);
+    assert.equal(state.json.state.model.provider, 'new-provider-1');
+    assert.equal(state.json.state.model.id, 'dealignai/glm-5.3-uncensored-fp8:free');
+
+    // Thinking level travels with the model and is stored from live Pi state.
+    const withLevel = await request(server, `/api/agent/${testProfileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'set_model', provider: 'new-provider-2', modelId: 'gemini-hydrogen', thinkingLevel: 'xhigh' },
+    });
+    assert.equal(withLevel.status, 200);
+    const switched = readModel();
+    assert.equal(switched.main.provider, 'new-provider-2');
+    assert.equal(switched.main.model, 'gemini-hydrogen');
+    assert.equal(switched.main.thinking, 'xhigh');
+    assert.deepEqual(switched.compactor, switched.main);
   });
 
   await t.test('POST /api/sessions/delete batch deletes profiles', async () => {
@@ -915,6 +1015,51 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(leaseRes.json.success, true);
     assert.equal(dbgRes.status, 200);
     assert.equal(dbgRes.json.session.sessionId, profileId);
+
+    await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
+  });
+
+  await t.test('Parallel trunk tool calls match FIFO echo results and isolate Agent error entries', async () => {
+    const unique = `test_parallel_tools_${Date.now().toString(36)}`;
+    const newRes = await request(server, '/api/agent/new', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { name: unique },
+    });
+    const profileId = newRes.json.realSessionId;
+    const profileDir = path.join(getProfilesDir(), profileId);
+    fs.mkdirSync(path.join(profileDir, 'main'), { recursive: true });
+    fs.writeFileSync(
+      path.join(profileDir, 'main', '2026-12-02.jsonl'),
+      [
+        JSON.stringify({ i: 55, kind: 'tool', date: '2026-12-02T19:30:14.936Z', text: 'xonsh {"command":"echo one"}' }),
+        JSON.stringify({ i: 56, kind: 'tool', date: '2026-12-02T19:30:14.936Z', text: 'xonsh {"command":"echo two"}' }),
+        JSON.stringify({ i: 57, kind: 'tool', date: '2026-12-02T19:30:14.936Z', text: 'mcp__exa__web_search_exa {"query":"q1"}' }),
+        JSON.stringify({ i: 58, kind: 'tool', date: '2026-12-02T19:30:14.936Z', text: 'mcp__exa__web_search_exa {"query":"q2"}' }),
+        JSON.stringify({ i: 59, kind: 'echo', date: '2026-12-02T19:30:48.769Z', text: 'xonsh: first output' }),
+        JSON.stringify({ i: 60, kind: 'echo', date: '2026-12-02T19:30:48.780Z', text: 'xonsh: second output' }),
+        JSON.stringify({ i: 61, kind: 'echo', date: '2026-12-02T19:30:48.787Z', text: 'mcp__exa__web_search_exa: exa one result' }),
+        JSON.stringify({ i: 62, kind: 'echo', date: '2026-12-02T19:30:48.795Z', text: 'mcp__exa__web_search_exa: exa two result' }),
+        JSON.stringify({ i: 63, kind: 'echo', date: '2026-12-02T19:30:59.012Z', text: 'Agent error: 429: {"code":429,"message":"GATEWAY_BUSY"}' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const txRes = await request(server, `/api/sessions/${profileId}`);
+    assert.equal(txRes.status, 200);
+    const messages = txRes.json.context.messages;
+    const toolResults = new Map(
+      messages.filter((m) => m.role === 'toolResult').map((m) => [m.toolCallId, m]),
+    );
+    assert.equal(toolResults.size, 4, 'All 4 parallel tool calls must have distinct toolResult entries');
+    assert.equal(toolResults.get('call_55')?.content?.[0]?.text, 'xonsh: first output');
+    assert.equal(toolResults.get('call_56')?.content?.[0]?.text, 'xonsh: second output');
+    assert.equal(toolResults.get('call_57')?.content?.[0]?.text, 'mcp__exa__web_search_exa: exa one result');
+    assert.equal(toolResults.get('call_58')?.content?.[0]?.text, 'mcp__exa__web_search_exa: exa two result');
+
+    const errMsg = messages.find((m) => m.role === 'custom' && m.customType === 'agent-error');
+    assert.ok(errMsg, 'Agent error echo entry must be rendered as custom message, not toolResult');
+    assert.match(errMsg.content, /GATEWAY_BUSY/);
 
     await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
   });

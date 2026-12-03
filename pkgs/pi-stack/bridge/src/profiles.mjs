@@ -70,6 +70,50 @@ export function writeProfileMeta(id, meta) {
   fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 2) + '\n', 'utf8');
 }
 
+const runtimeToolsCache = new Map();
+
+export function getProfileRuntimeTools(id) {
+  const snapshotFile = path.join(getProfileDir(id), 'runtime-tools.json');
+  const fp = statFingerprint(snapshotFile);
+  const cached = runtimeToolsCache.get(id);
+  if (cached && cached.fp === fp) {
+    return cached.tools;
+  }
+  if (fp === 'missing') {
+    runtimeToolsCache.delete(id);
+    return null;
+  }
+  try {
+    const data = JSON.parse(fs.readFileSync(snapshotFile, 'utf8'));
+    if (Array.isArray(data)) {
+      const tools = data
+        .filter((t) => t && typeof t === 'object' && typeof t.name === 'string' && t.exposure !== 'hidden')
+        .map((t) => ({
+          name: t.name,
+          description: typeof t.description === 'string' ? t.description : '',
+          parameters: (t.parameters && typeof t.parameters === 'object') ? t.parameters : { type: 'object', properties: {} },
+          ...(Array.isArray(t.promptGuidelines) && t.promptGuidelines.length > 0 ? { promptGuidelines: t.promptGuidelines } : {}),
+          ...(typeof t.exposure === 'string' ? { exposure: t.exposure } : {}),
+          ...(typeof t.namespace === 'string' ? { namespace: t.namespace } : {}),
+          active: Boolean(t.active),
+          declarationHidden: Boolean(t.declarationHidden),
+        }));
+      runtimeToolsCache.set(id, { fp, tools });
+      return tools;
+    }
+  } catch {}
+  return null;
+}
+
+export function getProfileToolsPinnedMtime(id) {
+  const toolsFile = path.join(getProfileDir(id), 'tools.json');
+  try {
+    return fs.statSync(toolsFile).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
 export function getProfileToolNames(id) {
   const toolsFile = path.join(getProfileDir(id), 'tools.json');
   if (!fs.existsSync(toolsFile)) return undefined;
@@ -103,11 +147,17 @@ export function readProfileModelConfig(id) {
     try {
       const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
       if (cfg.main?.model) {
-        const slash = cfg.main.model.indexOf('/');
-        if (slash > 0) {
-          model = { provider: cfg.main.model.slice(0, slash), modelId: cfg.main.model.slice(slash + 1) };
+        if (typeof cfg.main.provider === 'string' && cfg.main.provider.trim()) {
+          const p = cfg.main.provider.trim();
+          const m = cfg.main.model.startsWith(`${p}/`) ? cfg.main.model.slice(p.length + 1) : cfg.main.model;
+          model = { provider: p, modelId: m };
         } else {
-          model = { provider: cfg.main.provider || 'cliproxyapi', modelId: cfg.main.model };
+          const slash = cfg.main.model.indexOf('/');
+          if (slash > 0) {
+            model = { provider: cfg.main.model.slice(0, slash), modelId: cfg.main.model.slice(slash + 1) };
+          } else {
+            model = { provider: 'cliproxyapi', modelId: cfg.main.model };
+          }
         }
       }
       if (cfg.main?.thinking) thinkingLevel = cfg.main.thinking;
@@ -124,15 +174,23 @@ export function syncModelAndCompactor(id, { provider, modelId, thinkingLevel }) 
   try {
     const cfg = JSON.parse(fs.readFileSync(configFile, 'utf8'));
     const thinking = thinkingLevel || cfg.main?.thinking || cfg.compactor?.thinking || 'high';
-    const p = provider || cfg.main?.provider || 'cliproxyapi';
+    let p = provider || cfg.main?.provider || 'cliproxyapi';
     let m = modelId || cfg.main?.model || 'gemini-3.8-flash-high';
-    if (m.includes('/')) {
-      m = m.split('/').slice(1).join('/');
+    if (!provider && modelId && modelId.includes('/')) {
+      const slash = modelId.indexOf('/');
+      p = modelId.slice(0, slash);
+      m = modelId.slice(slash + 1);
+    } else if (p && m.startsWith(`${p}/`)) {
+      m = m.slice(p.length + 1);
     }
     const choice = { provider: p, model: m, thinking };
     cfg.main = choice;
     cfg.compactor = choice;
-    fs.writeFileSync(configFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+    // Write-and-rename: a reader (pi-optchat restores the model on open) must never see a
+    // half-written config, and a crash must not leave an empty file.
+    const tmpFile = `${configFile}.tmp-${process.pid}`;
+    fs.writeFileSync(tmpFile, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmpFile, configFile);
     bumpSessionListVersion();
   } catch (err) {
     console.error(`Failed to sync config for profile ${id}:`, err);
@@ -150,10 +208,17 @@ export function getProfileSystemPrompt(id) {
       if (content) instructions = content;
     } catch {}
   }
+  const runtimeTools = getProfileRuntimeTools(id);
   const toolNames = getProfileToolNames(id);
-  const toolsLine = toolNames !== undefined
-    ? `Active tools: ${toolNames.length > 0 ? toolNames.join(', ') : 'none'}`
-    : 'Active tools: configured defaults';
+  let toolsLine;
+  if (Array.isArray(runtimeTools) && runtimeTools.length > 0) {
+    const activeNames = runtimeTools.filter((t) => t.active && !t.declarationHidden).map((t) => t.name);
+    toolsLine = `Active tools: ${activeNames.length > 0 ? activeNames.join(', ') : 'none'}`;
+  } else if (toolNames !== undefined) {
+    toolsLine = `Active tools: ${toolNames.length > 0 ? toolNames.join(', ') : 'none'}`;
+  } else {
+    toolsLine = 'Active tools: configured defaults';
+  }
 
   return `You are OptChat, an AI agent that works for one user in a single chat that never ends.
 
@@ -253,6 +318,22 @@ export function writeBranchState(dir, state) {
   branchStateCache.delete(file);
 }
 
+export function takeMatchingToolCall(pendingCalls, echoText) {
+  if (!Array.isArray(pendingCalls) || pendingCalls.length === 0) return null;
+  const text = typeof echoText === 'string' ? echoText : '';
+  const first = pendingCalls[0];
+  if (first && text.startsWith(`${first.toolName}:`)) {
+    pendingCalls.shift();
+    return first;
+  }
+  const idx = pendingCalls.findIndex((c) => c && text.startsWith(`${c.toolName}:`));
+  if (idx !== -1) {
+    const [matched] = pendingCalls.splice(idx, 1);
+    return matched;
+  }
+  return null;
+}
+
 function parseTrunkEntries(dir, profileName) {
   const mainDir = path.join(dir, 'main');
   if (!fs.existsSync(mainDir)) return [];
@@ -265,8 +346,7 @@ function parseTrunkEntries(dir, profileName) {
 
   const trunkEntries = [];
   let prevEntryId = null;
-  let lastToolCallId = null;
-  let lastToolName = null;
+  const pendingToolCalls = [];
 
   for (const f of mainFiles) {
     try {
@@ -277,6 +357,7 @@ function parseTrunkEntries(dir, profileName) {
         const entryId = `entry_${row.i ?? trunkEntries.length + 1}`;
 
         if (row.kind === 'user') {
+          pendingToolCalls.length = 0;
           const matches = [...(row.text || '').matchAll(IMAGE_REF_REGEX)];
           const hashes = matches.map((m) => m[1]);
           const cleanText = (row.text || '')
@@ -318,8 +399,7 @@ function parseTrunkEntries(dir, profileName) {
             toolName = (row.text || '').trim();
           }
           const toolCallId = `call_${row.i ?? trunkEntries.length + 1}`;
-          lastToolCallId = toolCallId;
-          lastToolName = toolName;
+          pendingToolCalls.push({ toolCallId, toolName });
 
           trunkEntries.push({
             id: entryId,
@@ -334,6 +414,25 @@ function parseTrunkEntries(dir, profileName) {
           });
           prevEntryId = entryId;
         } else if (row.kind === 'echo') {
+          const matchedCall = takeMatchingToolCall(pendingToolCalls, row.text || '');
+          if (!matchedCall) {
+            trunkEntries.push({
+              id: entryId,
+              parentId: prevEntryId,
+              type: 'custom_message',
+              timestamp: new Date(ts).toISOString(),
+              message: {
+                role: 'custom',
+                customType: /^Agent (?:error|aborted):/.test(row.text || '') ? 'agent-error' : 'echo',
+                display: true,
+                content: row.text || '',
+                timestamp: ts,
+              },
+            });
+            prevEntryId = entryId;
+            continue;
+          }
+
           const echoHashes = [...(row.text || '').matchAll(IMAGE_REF_REGEX)].map((m) => m[1]);
           const echoCleanText = (row.text || '').replace(IMAGE_REF_REGEX, '').trim();
           const echoContent = [];
@@ -350,7 +449,7 @@ function parseTrunkEntries(dir, profileName) {
           if (echoContent.length === 0) echoContent.push({ type: 'text', text: row.text || '' });
 
           let echoDetails;
-          if ((lastToolName || 'tool') === 'spawn') {
+          if (matchedCall.toolName === 'spawn') {
             const subMatch = (row.text || '').match(/Started:\s*([a-zA-Z0-9-,\s]+)/i);
             if (subMatch) {
               const ids = subMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
@@ -377,8 +476,8 @@ function parseTrunkEntries(dir, profileName) {
             timestamp: new Date(ts).toISOString(),
             message: {
               role: 'toolResult',
-              toolCallId: lastToolCallId || `call_${row.i ?? trunkEntries.length + 1}`,
-              toolName: lastToolName || 'tool',
+              toolCallId: matchedCall.toolCallId,
+              toolName: matchedCall.toolName,
               content: echoContent,
               ...(echoDetails ? { details: echoDetails } : {}),
               timestamp: ts,
@@ -386,6 +485,7 @@ function parseTrunkEntries(dir, profileName) {
           });
           prevEntryId = entryId;
         } else if (row.kind === 'talk') {
+          pendingToolCalls.length = 0;
           trunkEntries.push({
             id: entryId,
             parentId: prevEntryId,
@@ -580,9 +680,15 @@ export function createProfile(rawNameOrOptions, extraOptions = {}) {
   fs.mkdirSync(path.join(dir, 'tree'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'runs'), { recursive: true });
 
-  const provider = opts.provider || 'cliproxyapi';
+  let provider = opts.provider || 'cliproxyapi';
   let model = opts.modelId || 'gemini-3.8-flash-high';
-  if (model.includes('/')) model = model.split('/').slice(1).join('/');
+  if (!opts.provider && opts.modelId && model.includes('/')) {
+    const slash = model.indexOf('/');
+    provider = model.slice(0, slash);
+    model = model.slice(slash + 1);
+  } else if (provider && model.startsWith(`${provider}/`)) {
+    model = model.slice(provider.length + 1);
+  }
   const thinking = opts.thinkingLevel || 'high';
   const choice = { provider, model, thinking };
 
