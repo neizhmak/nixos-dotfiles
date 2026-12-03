@@ -28,6 +28,26 @@ function messageErrorText(message: any): string {
   return parts.join(" ").trim();
 }
 
+function hasSubstantiveOutput(message: any): boolean {
+  if (!message) return false;
+  if (typeof message.content === "string") return message.content.trim().length > 0;
+  if (!Array.isArray(message.content)) return false;
+  return message.content.some(
+    (block: any) =>
+      block?.type === "toolCall" ||
+      (block?.type === "text" && typeof block.text === "string" && block.text.trim().length > 0),
+  );
+}
+
+function sanitizeSuppressedMessage(message: any) {
+  const { errorMessage: _errorMessage, rawStopReason: _rawStopReason, ...rest } = message;
+  return {
+    ...rest,
+    content: [],
+    stopReason: "stop",
+  };
+}
+
 function latestAssistantError(messages: any[] | undefined): string {
   if (!Array.isArray(messages)) return "";
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -39,7 +59,7 @@ function latestAssistantError(messages: any[] | undefined): string {
   return "";
 }
 
-export function omissionDrafts(event: any): any[] {
+export function omissionDrafts(event: any, suppressedMessages?: WeakSet<object>): any[] {
   const projected = event.context?.contextEntries;
   if (!Array.isArray(projected)) return [];
 
@@ -47,7 +67,11 @@ export function omissionDrafts(event: any): any[] {
   let failedMessage: any;
   for (let i = projected.length - 1; i >= 0; i--) {
     const source = projected[i]?.sourceEntry;
-    if (source?.type === "message" && source.message?.role === "assistant" && source.message.stopReason === "error") {
+    if (
+      source?.type === "message" &&
+      source.message?.role === "assistant" &&
+      (source.message.stopReason === "error" || Boolean(suppressedMessages?.has(source.message)))
+    ) {
       failedIndex = i;
       failedMessage = source.message;
       break;
@@ -105,6 +129,8 @@ function wait(ms: number, signal?: AbortSignal): Promise<boolean> {
 export default function (pi: ExtensionAPI) {
   let fallbackAttempt = 0;
   let lastTransientError = "";
+  let hasSuppressedAttempt = false;
+  const suppressedMessages = new WeakSet<object>();
 
   const setStatus = (ctx: any, text?: string) => {
     try {
@@ -117,11 +143,41 @@ export default function (pi: ExtensionAPI) {
   const clearState = (ctx?: any) => {
     fallbackAttempt = 0;
     lastTransientError = "";
+    hasSuppressedAttempt = false;
     setStatus(ctx, undefined);
   };
 
   pi.on("before_agent_start", async (_event, ctx) => {
     clearState(ctx);
+  });
+
+  pi.on("message_end", async (event, ctx) => {
+    const message = event?.message;
+    if (!message || message.role !== "assistant") return;
+
+    if (message.stopReason !== "error") {
+      hasSuppressedAttempt = false;
+      return;
+    }
+
+    const error = messageErrorText(message);
+    if (ctx.signal?.aborted || !isRetryableTransientError(error)) {
+      clearState(ctx);
+      return;
+    }
+
+    lastTransientError = error;
+    setStatus(ctx, "Retrying transient provider failure");
+
+    // Rewrite empty transient failures to stopReason "stop" before pi-optchat sees them
+    // so failed retry attempts do not pollute long-term memory or trigger compaction.
+    if (!hasSubstantiveOutput(message)) {
+      suppressedMessages.add(message);
+      hasSuppressedAttempt = true;
+      return { message: sanitizeSuppressedMessage(message) };
+    }
+
+    hasSuppressedAttempt = false;
   });
 
   pi.on("agent_end", async (event, ctx) => {
@@ -134,9 +190,16 @@ export default function (pi: ExtensionAPI) {
       : undefined;
     if (!assistant) return;
 
+    if (suppressedMessages.has(assistant)) {
+      hasSuppressedAttempt = true;
+      setStatus(ctx, "Retrying transient provider failure");
+      return;
+    }
+
     const error = assistant.stopReason === "error" ? messageErrorText(assistant) : "";
     if (error && isRetryableTransientError(error)) {
       lastTransientError = error;
+      hasSuppressedAttempt = false;
       setStatus(ctx, "Retrying transient provider failure");
     } else {
       clearState(ctx);
@@ -144,12 +207,14 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("agent_before_settle", async (event, ctx) => {
-    if (event.outcome !== "error" || ctx.signal?.aborted) return;
+    if (ctx.signal?.aborted) return;
+    if (event.outcome !== "error" && !hasSuppressedAttempt) return;
 
     const contextualError = latestAssistantError(event.context?.contextMessages);
     const error = contextualError || lastTransientError;
     if (!isRetryableTransientError(error)) return;
 
+    hasSuppressedAttempt = false;
     lastTransientError = error;
     fallbackAttempt++;
     const delayMs = Math.min(BASE_DELAY_MS * 2 ** Math.min(fallbackAttempt - 1, 20), MAX_DELAY_MS);
@@ -157,7 +222,7 @@ export default function (pi: ExtensionAPI) {
     const waited = await wait(delayMs, ctx.signal);
     if (!waited || ctx.signal?.aborted) return;
 
-    const edits = omissionDrafts(event);
+    const edits = omissionDrafts(event, suppressedMessages);
     if (!event.context?.canContinue && edits.length === 0) return;
     return { entries: [...event.entries, ...edits], continue: true };
   });
