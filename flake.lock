@@ -72,7 +72,7 @@
     "pi-coding-agent-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-dKMKjHQBzHvw6NI4v9r02VzdlaqSbpMJmT20MoseIyE=",
+        "narHash": "sha256-fl8m6Ht1oAjNgDbCI9onl/UHfcEtgk/j0D/+MrzbIrs=",
         "type": "file",
         "url": "https://registry.npmjs.org/@earendil-works%2Fpi-coding-agent/latest"
       },
@@ -84,7 +84,7 @@
     "pi-optchat-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-B/nKMv8qsd1Um/kSaMvPe7G67fF4AB2p0esxxdGTWfs=",
+        "narHash": "sha256-S1CVr9Hi9SpXnjffqvHtjeDR7I+0swbrv46f5dE+xoE=",
         "type": "file",
         "url": "https://registry.npmjs.org/pi-optchat/latest"
       },
