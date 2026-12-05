@@ -55,11 +55,11 @@
     },
     "nixpkgs-stable": {
       "locked": {
-        "lastModified": 1796214477,
-        "narHash": "sha256-3bA0YD6HvigPzB3zsjIM2Q7KxflxFDV/+CqQG3n7F08=",
+        "lastModified": 1796369363,
+        "narHash": "sha256-ZFSdGT2a6iMRkmZY7tVc6Tuxuh2+udijk/COzwU+9Uo=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "02c2b5b48355961ddce5bb2b7d5dd1a56449ed65",
+        "rev": "64ac961a07ffd23b52f06ae9f6e6fc84dad7906e",
         "type": "github"
       },
       "original": {
@@ -84,7 +84,7 @@
     "pi-optchat-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-S1CVr9Hi9SpXnjffqvHtjeDR7I+0swbrv46f5dE+xoE=",
+        "narHash": "sha256-FmIuVQpHbxDQLKVaGZfc8NdudL7Z+rBi5dcaxQxnFLs=",
         "type": "file",
         "url": "https://registry.npmjs.org/pi-optchat/latest"
       },
@@ -96,7 +96,7 @@
     "pi-web-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-C/2P1KJuiYcBZlqnepCQWmpE6uEzIS5lQKks4Ftzofc=",
+        "narHash": "sha256-PTc4SJ469NyREgE128HhMdfjwBQd6ZMZ8mgiqPbag3g=",
         "type": "file",
         "url": "https://registry.npmjs.org/@agegr%2Fpi-web/latest"
       },
