@@ -19,6 +19,10 @@ stdenv.mkDerivation rec {
   postPatch = ''
     substituteInPlace src/openai-contract.mjs \
       --replace-warn '!/^[A-Za-z0-9_-]{1,256}$/.test(value)' '!/^[A-Za-z0-9_:.#@/+=|-]{1,256}$/.test(value)'
+
+    substituteInPlace src/native-provider.mjs \
+      --replace-warn 'attempt < 2 && Date.now() + 250 < deadline' 'attempt < 4 && Date.now() + 500 < deadline' \
+      --replace-warn "setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, 200)" "setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, (attempt + 1) * 350)"
   '';
 
   nativeBuildInputs = [ makeWrapper ];
