@@ -7,14 +7,19 @@
 
 stdenv.mkDerivation rec {
   pname = "gemini-app2api";
-  version = "1.6.3";
+  version = "1.8.0";
 
   src = fetchFromGitHub {
     owner = "ShawTim";
     repo = "gemini-app2api";
     rev = "v${version}";
-    hash = "sha256-sAxG+sScbgsWbh1Kxysuldo0d8T1uJ81/p+2g95Ltvk=";
+    hash = "sha256-7fy0IGfHv3HwuPeyuc381fqdvpoEcex404T+69XoGds=";
   };
+
+  postPatch = ''
+    substituteInPlace src/openai-contract.mjs \
+      --replace-warn '!/^[A-Za-z0-9_-]{1,256}$/.test(value)' '!/^[A-Za-z0-9_:.#@/+=|-]{1,256}$/.test(value)'
+  '';
 
   nativeBuildInputs = [ makeWrapper ];
   buildInputs = [ nodejs_22 ];
@@ -37,6 +42,10 @@ stdenv.mkDerivation rec {
     cp -r bin src native-wire .env.example package.json $out/lib/gemini-app2api/
 
     makeWrapper ${nodejs_22}/bin/node $out/bin/gemini-gateway \
+      --run 'export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"' \
+      --run 'export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"' \
+      --run 'export NO_PROXY="localhost,127.0.0.1,::1''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"' \
+      --run 'export https_proxy="$HTTPS_PROXY" http_proxy="$HTTP_PROXY" no_proxy="$NO_PROXY"' \
       --add-flags "$out/lib/gemini-app2api/bin/gemini-gateway"
 
     runHook postInstall
