@@ -1,5 +1,17 @@
 {
   "nodes": {
+    "cliproxyapi-provider-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-vSRoWOXPdmhmqmiKd6AJaQlzfqsByG4MSZkmrDFgGhc=",
+        "type": "file",
+        "url": "https://registry.npmjs.org/@router-for-me%2Fpi-cliproxyapi-provider/latest"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://registry.npmjs.org/@router-for-me%2Fpi-cliproxyapi-provider/latest"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -14,6 +26,18 @@
         "owner": "edolstra",
         "repo": "flake-compat",
         "type": "github"
+      }
+    },
+    "freehand-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-+Br4VK3ymn3D4tA6bU5Mq8X/hLKps8+SLWYnQuaYrE0=",
+        "type": "file",
+        "url": "https://pypi.org/pypi/freehand-ai/json"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://pypi.org/pypi/freehand-ai/json"
       }
     },
     "nixos-wsl": {
@@ -55,11 +79,11 @@
     },
     "nixpkgs-stable": {
       "locked": {
-        "lastModified": 1796497007,
-        "narHash": "sha256-OLXAYm7X3o5DT6GcQrD/RzZ5EzR1gPrAja/KVTvVoYI=",
+        "lastModified": 1796799557,
+        "narHash": "sha256-rrW2cA6jM5VYd2NOOsqf+MhcY+SbEPWKqzGN5HQ7pIY=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "3c1b4aef12b6d7161428c0a4caf721a9ebc69277",
+        "rev": "1a679097240bd2402722c2ee3340320ee9b770c5",
         "type": "github"
       },
       "original": {
@@ -72,7 +96,7 @@
     "pi-coding-agent-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-OBq8L7Jn5MyjlRIGK3EzoQvl4f4lkQJ3XezDqjCrT+E=",
+        "narHash": "sha256-+91kLeMdUikqu2hhMIcBxBJm6NvbdSFgMfEKXIuHk5Q=",
         "type": "file",
         "url": "https://registry.npmjs.org/@earendil-works%2Fpi-coding-agent/latest"
       },
@@ -96,7 +120,7 @@
     "pi-web-latest-json": {
       "flake": false,
       "locked": {
-        "narHash": "sha256-PTc4SJ469NyREgE128HhMdfjwBQd6ZMZ8mgiqPbag3g=",
+        "narHash": "sha256-bunNv9VgqNwyr+kqk+rEJu8IOK8Hs+RFaX4ym+9Z2dw=",
         "type": "file",
         "url": "https://registry.npmjs.org/@agegr%2Fpi-web/latest"
       },
@@ -117,15 +141,30 @@
         "url": "https://github.com/PrimeIntellect-ai/prime-agent/releases/latest/download/latest.json"
       }
     },
+    "rea-latest-json": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-jHoikjRNEO3X8ogxyI96IIQt5jxqEGxFTwm+lLoSVqE=",
+        "type": "file",
+        "url": "https://registry.npmjs.org/rea-agents/latest"
+      },
+      "original": {
+        "type": "file",
+        "url": "https://registry.npmjs.org/rea-agents/latest"
+      }
+    },
     "root": {
       "inputs": {
+        "cliproxyapi-provider-latest-json": "cliproxyapi-provider-latest-json",
+        "freehand-latest-json": "freehand-latest-json",
         "nixos-wsl": "nixos-wsl",
         "nixpkgs": "nixpkgs",
         "nixpkgs-stable": "nixpkgs-stable",
         "pi-coding-agent-latest-json": "pi-coding-agent-latest-json",
         "pi-optchat-latest-json": "pi-optchat-latest-json",
         "pi-web-latest-json": "pi-web-latest-json",
-        "prime-agent-latest-json": "prime-agent-latest-json"
+        "prime-agent-latest-json": "prime-agent-latest-json",
+        "rea-latest-json": "rea-latest-json"
       }
     }
   },
