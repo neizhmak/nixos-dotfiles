@@ -15,22 +15,24 @@ in {
     ./modules/wsl-stability.nix
     ./modules/resource-tuning.nix
     ./modules/codex-plan.nix
-    ./prime-agent.nix
-    ./modules/pi.nix
-    ./pkgs/pi-stack/module.nix
+    ./modules/prime-agent.nix
+    ./modules/freehand.nix
+    ./modules/easycliproxyapi.nix
     ./modules/antigravity-relay.nix
-    ./modules/deepseek-balancer.nix
+    ./modules/gemini-gateway.nix
+    ./modules/agent-browser.nix
+    ./pkgs/pi-stack/module.nix
+    ./modules/system-update.nix
   ]
-  ++ lib.optional (inputs == null && builtins.pathExists ./sources.nix) ((import ./sources.nix).nixosWsl + "/modules")
   ++ lib.optional (builtins.pathExists ./hardware-configuration.nix) ./hardware-configuration.nix;
 
   nixpkgs.overlays = [
-    (import ./pkgs/pi-stack/pi-coding-agent-overlay.nix { inherit inputs; })
+    (import ./pkgs/pi-stack/pi-coding-agent-overlay.nix)
   ];
 
   system.stateVersion = "26.05";
   networking.hostName = cfg.hostname;
-  
+
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
     trusted-users = [ "root" "@wheel" ];
@@ -47,22 +49,12 @@ in {
     fallback = true;
   };
 
-  system.autoUpgrade = {
-    enable = true;
-    flake = "/etc/nixos#nixos";
-    flags = [
-      "--recreate-lock-file"
-      "--commit-lock-file"
-    ];
-    dates = "daily";
-    allowReboot = false;
-  };
-
   users.users.${cfg.user} = {
     isNormalUser = true;
     extraGroups = [ "wheel" "docker" ];
     openssh.authorizedKeys.keys = cfg.sshAuthorizedKeys;
   };
+
   programs.tmux.enable = true;
   programs.nix-ld.enable = true;
   virtualisation.docker = {
@@ -76,6 +68,9 @@ in {
     defaultUser = cfg.user;
     wslConf.network.generateResolvConf = true;
   };
-  environment.systemPackages = [ pkgs.go ];
+
+  environment.systemPackages = with pkgs; [ go jq ripgrep fd xonsh ];
   networking.firewall.enable = lib.mkIf (cfg.platform == "wsl") false;
+  portable.agentBrowser.proxyServer = "http://127.0.0.1:10809";
+  services.pi-stack.enable = true;
 }
