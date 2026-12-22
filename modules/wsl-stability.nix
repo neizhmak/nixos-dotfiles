@@ -40,7 +40,7 @@ in {
       extraArgs = [
         "-g"
         "--prefer" "(^|/)(rustc|cargo|next-build|node|npm|webpack|esbuild|tsc)$"
-        "--avoid" "(^|/)(systemd|init|login|sshd|tailscaled|pi-web|code-server|bash|zsh|xonsh)$"
+        "--avoid" "(^|/)(systemd|init|login|sshd|tailscaled|code-server|bash|zsh|xonsh)$"
       ];
     };
 

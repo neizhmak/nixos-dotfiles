@@ -59,6 +59,6 @@ in py.buildPythonApplication rec {
     homepage = "https://github.com/github/spec-kit";
     license = lib.licenses.mit;
     mainProgram = "specify";
-    platforms = [ "x86_64-linux" "aarch64-linux" ];
+    platforms = [ "x86_64-linux" ];
   };
 }

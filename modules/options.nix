@@ -18,53 +18,6 @@ in {
       enable = mkOption { type = types.bool; default = cfg.platform == "wsl"; };
       reconcileOnSwitch = mkOption { type = types.bool; default = true; };
     };
-    piOptchat = {
-      packageDir = mkOption {
-        type = types.nullOr types.str;
-        default = null;
-        description = "Optional path to pi-optchat workspace override";
-      };
-      patchFile = mkOption {
-        type = types.nullOr types.path;
-        default = null;
-        description = "Optional patch for pi-optchat";
-      };
-    };
-    piWeb = {
-      enable = mkOption { type = types.bool; default = true; description = "Enable Pi Web UI service"; };
-      port = mkOption { type = types.port; default = 30141; description = "Pi Web UI port"; };
-      hostname = mkOption { type = types.str; default = "0.0.0.0"; description = "Pi Web UI bind hostname"; };
-      packageDir = mkOption {
-        type = types.str;
-        default = "/home/${cfg.user}/workspaces/pi-web";
-        description = "Path to pi-web package or workspace fork";
-      };
-      allowedHosts = mkOption {
-        type = types.listOf types.str;
-        default = [ "nixos" "nixos.example.ts.net" "localhost" "127.0.0.1" ];
-        description = "Additional allowed Host header names for Pi Web API requests";
-      };
-      idleTimeoutMs = mkOption {
-        type = types.int;
-        default = 600000;
-        description = "Pi Web session idle timeout in milliseconds (0 disables)";
-      };
-      upstreamRef = mkOption {
-        type = types.str;
-        default = "v0.13.0";
-        description = "Target upstream git ref / tag / branch to track and patch";
-      };
-      autoUpdate = mkOption {
-        type = types.bool;
-        default = false;
-        description = "Automatically fetch and patch upstream pi-web on service start";
-      };
-      patchFile = mkOption {
-        type = types.path;
-        default = ../patches/pi-web-optchat.patch;
-        description = "OptChat integration patch file for pi-web";
-      };
-    };
   };
   config.assertions = [
     { assertion = builtins.match "[a-z_][a-z0-9_-]*" cfg.user != null; message = "portable.user must be a Linux login name"; }

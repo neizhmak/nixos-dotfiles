@@ -12,9 +12,26 @@ in {
     wants = [ "network-online.target" ];
     environment = {
       TS_FORCE_NOISE_443 = "1";
-      HTTPS_PROXY = "http://127.0.0.1:10809";
-      HTTP_PROXY = "http://127.0.0.1:10809";
-      NO_PROXY = "localhost,127.0.0.1,::1,100.*";
+    };
+    serviceConfig = {
+      ExecStartPre = pkgs.writeShellScript "tailscaled-proxy-probe" ''
+        set -eu
+        env_file="/run/tailscale/proxy.env"
+        ${pkgs.coreutils}/bin/mkdir -p /run/tailscale
+        ${pkgs.coreutils}/bin/rm -f "$env_file"
+        # Prefer direct Tailscale connectivity; fall back to local HTTP proxy only when direct fails and proxy passes TLS.
+        if ${pkgs.curl}/bin/curl -sf --max-time 3 --noproxy '*' https://controlplane.tailscale.com/key?v=152 >/dev/null 2>&1; then
+          exit 0
+        fi
+        if ${pkgs.curl}/bin/curl -sf --max-time 4 -x http://127.0.0.1:10809 https://controlplane.tailscale.com/key?v=152 >/dev/null 2>&1; then
+          ${pkgs.coreutils}/bin/cat > "$env_file" <<'EOF'
+HTTPS_PROXY=http://127.0.0.1:10809
+HTTP_PROXY=http://127.0.0.1:10809
+NO_PROXY=localhost,127.0.0.1,::1,100.*
+EOF
+        fi
+      '';
+      EnvironmentFile = "-/run/tailscale/proxy.env";
     };
     postStart = ''
       ${pkgs.systemd}/bin/udevadm trigger --sysname-match=${config.services.tailscale.interfaceName} || true
@@ -33,7 +50,7 @@ in {
       Restart = "on-failure";
       RestartSec = "30s";
       TimeoutStartSec = 120;
-      ExecStart = "${pkgs.python3}/bin/python3 ${reconcile} --tailscale ${lib.getExe ts} funnel --backend http://127.0.0.1:${toString cfg.codePort} --https-port ${toString cfg.funnelPort} --route http://127.0.0.1:30141 10000 --route http://127.0.0.1:8765 8443";
+      ExecStart = "${pkgs.python3}/bin/python3 ${reconcile} --tailscale ${lib.getExe ts} funnel --backend http://127.0.0.1:${toString cfg.codePort} --https-port ${toString cfg.funnelPort} --route http://127.0.0.1:${toString cfg.easycliproxyapi.webPort} 10000 --route http://127.0.0.1:8765 8443";
     };
   };
   systemd.timers.tailscale-funnel = {

@@ -12,16 +12,18 @@ def desired_config(dns_name,backend,https_port=443,extra_routes=None):
         routes = [(backend, int(https_port))]
     if extra_routes:
         routes.extend(extra_routes)
-        
+
     tcp = {}
     web = {}
     allow_funnel = {}
-    for b, p in routes:
+    for route in routes:
+        b, p = route[0], int(route[1])
+        path = route[2] if len(route) > 2 else '/'
         key = f'{host}:{p}'
         tcp[str(p)] = {'HTTPS': True}
-        web[key] = {'Handlers': {'/': {'Proxy': b}}}
+        web.setdefault(key, {'Handlers': {}})['Handlers'][path] = {'Proxy': b}
         allow_funnel[key] = True
-        
+
     return {'TCP': tcp, 'Web': web, 'AllowFunnel': allow_funnel}
 
 def normalized_config(config):
@@ -80,8 +82,10 @@ def reconcile(ts,backend,https_port=443,extra_routes=None):
         print('Reconciling exclusively owned node Funnel configuration',flush=True)
         # Exclusive node routing ownership is required. Do not change login/node keys.
         run(ts,['serve','reset'],timeout=15)
-        for b, p in routes:
-            run(ts,['funnel','--bg','--yes',f'--https={p}','--set-path=/',b],timeout=45)
+        for route in routes:
+            b, p = route[0], int(route[1])
+            path = route[2] if len(route) > 2 else '/'
+            run(ts,['funnel','--bg','--yes',f'--https={p}',f'--set-path={path}',b],timeout=45)
         # A node rename may race with reconciliation. Verify its current name,
         # not the stale name captured before CLI commands. The timer retries drift.
         current=node_status(ts)
@@ -91,18 +95,20 @@ def reconcile(ts,backend,https_port=443,extra_routes=None):
         wanted=desired_config(dns_name,backend,https_port,extra_routes=extra_routes)
         if normalized_config(serve_status(ts))!=wanted:
             raise RuntimeError('Funnel postcondition failed; check hostname and tailnet HTTPS/Funnel permission')
-    for b, p in routes:
+    for route in routes:
+        b, p = route[0], int(route[1])
+        path = route[2] if len(route) > 2 else '/'
         suffix = f':{p}' if p != 443 else ''
-        print(f'Funnel verified: https://{dns_name.rstrip(".")}{suffix}/',flush=True)
+        print(f'Funnel verified: https://{dns_name.rstrip(".")}{suffix}{path}',flush=True)
 
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser();parser.add_argument('--tailscale',required=True)
     sub=parser.add_subparsers(dest='command',required=True)
     funnel=sub.add_parser('funnel');funnel.add_argument('--backend',required=True);funnel.add_argument('--https-port',type=int,default=443)
-    funnel.add_argument('--route',action='append',nargs=2,metavar=('BACKEND','PORT'),default=[])
+    funnel.add_argument('--route',action='append',nargs='+',metavar='ROUTE',default=[])
     args=parser.parse_args()
-    extra=[(r[0], int(r[1])) for r in args.route]
+    extra=[(r[0], int(r[1]), (r[2] if len(r) > 2 else '/')) for r in args.route]
     try:
         reconcile(args.tailscale,args.backend,args.https_port,extra_routes=extra)
     except Exception as exc:

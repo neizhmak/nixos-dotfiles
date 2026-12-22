@@ -14,10 +14,9 @@ sudo nixos-rebuild switch --flake /etc/nixos#nixos
 nix build /etc/nixos#checks.x86_64-linux.helpers --no-link
 ```
 
-ARM64 uses `#nixos-arm64` and `checks.aarch64-linux.helpers`. This profile is defined,
-but was not built on the current x86_64 host. Current package revisions avoid an
-unrelated upgrade. Unstable and later revisions are allowed; update `sources.nix`
-and the public package records separately.
+The configuration targets `x86_64-linux` (`#nixos`). Run `nixos-rebuild-latest`
+(or `nixos-rebuild-latest --check-only`) to refresh `flake.lock` and upstream
+packages via `nix-update` with automatic per-package rollback on build failure.
 
 ## Authenticated public editor
 

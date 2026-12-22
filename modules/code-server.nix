@@ -2,7 +2,7 @@
 let
   cfg = config.portable;
   python = pkgs.python3.withPackages (p: [
-    (p.pyyaml.override { libyaml = null; })
+    p.pyyaml
   ]);
   credentials = pkgs.writeText "nixos-credentials.py" (builtins.readFile ../scripts/credentials.py);
   secretsCLI = pkgs.writeShellScriptBin "nixos-secrets" ''

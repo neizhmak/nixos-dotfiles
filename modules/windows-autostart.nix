@@ -33,7 +33,6 @@ in {
       description = "Ensure only the missing native WSL executable handler";
       after = [ "local-fs.target" "systemd-binfmt.service" ];
       wantedBy = [ "multi-user.target" ];
-      restartIfChanged = false;
       unitConfig.ConditionPathExists = [ "/init" "/proc/sys/fs/binfmt_misc/register" ];
       serviceConfig = {
         Type = "oneshot";
