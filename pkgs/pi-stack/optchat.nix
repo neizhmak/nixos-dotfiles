@@ -1,28 +1,29 @@
-{ lib
-, stdenv
-, fetchurl
-, gnutar
+{
+  lib,
+  stdenv,
+  fetchurl,
+  gnutar,
+  patch,
+  patchFile ? null,
 }:
 
-let
-  data = builtins.fromJSON (builtins.readFile ../../pi-optchat.json);
-in
-stdenv.mkDerivation {
+stdenv.mkDerivation rec {
   pname = "pi-optchat";
-  version = data.version;
+  version = "0.16.1";
 
   src = fetchurl {
-    url = data.tarball;
-    hash = data.hash;
+    url = "https://registry.npmjs.org/pi-optchat/-/pi-optchat-${version}.tgz";
+    hash = "sha256-49yLBXcCBTl1TqOkQ3ItoP6JurM9BJASqr3evin6hoY=";
   };
 
-  nativeBuildInputs = [ gnutar ];
+  nativeBuildInputs = [ gnutar ] ++ lib.optional (patchFile != null) patch;
   dontBuild = true;
+  patches = lib.optional (patchFile != null) patchFile;
 
   installPhase = ''
     runHook preInstall
-    mkdir -p $out/lib/node_modules/pi-optchat
-    cp -r . $out/lib/node_modules/pi-optchat/
+    mkdir -p "$out/lib/node_modules/pi-optchat"
+    cp -r . "$out/lib/node_modules/pi-optchat/"
     runHook postInstall
   '';
 
@@ -30,6 +31,6 @@ stdenv.mkDerivation {
     description = "OptChat extension for Pi coding agent";
     homepage = "https://github.com/jonaslsaa/pi-optchat";
     license = licenses.mit;
-    platforms = platforms.linux ++ platforms.darwin;
+    platforms = [ "x86_64-linux" ];
   };
 }

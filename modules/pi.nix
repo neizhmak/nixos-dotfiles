@@ -1,72 +1,28 @@
-{ config, pkgs, lib, inputs ? null, ... }:
+{ config, pkgs, lib, ... }:
 let
   cfg = config.portable;
-  useOptchatInput = inputs != null && inputs ? pi-optchat-latest-json;
+  relayDomainsCsv = lib.concatStringsSep "," (cfg.antigravityRelay.domains or []);
 
-  cliproxyProviderData = builtins.fromJSON (builtins.readFile ../cliproxyapi-provider.json);
-
-  cliproxyProvider = pkgs.stdenvNoCC.mkDerivation {
-    pname = "pi-cliproxyapi-provider";
-    version = cliproxyProviderData.version;
-    src = pkgs.fetchurl {
-      url = cliproxyProviderData.dist.tarball;
-      hash = cliproxyProviderData.dist.integrity;
-    };
-    nativeBuildInputs = [ pkgs.gnutar ];
-    dontUnpack = true;
-    dontBuild = true;
-    installPhase = ''
-      set -e
-      destRoot="$out/lib/node_modules/@router-for-me/pi-cliproxyapi-provider"
-      mkdir -p "$destRoot"
-      tar -xzf "$src" --strip-components=1 -C "$destRoot"
-    '';
-    meta.platforms = lib.platforms.linux;
-  };
-
+  cliproxyProvider = pkgs.callPackage ../pkgs/pi-cliproxyapi-provider {};
   geminiApp = pkgs.callPackage ../pkgs/gemini-app2api.nix {};
-
-  piOptchatData = if useOptchatInput
-    then builtins.fromJSON (builtins.readFile inputs.pi-optchat-latest-json)
-    else builtins.fromJSON (builtins.readFile ../pi-optchat.json);
-  piOptchatTarball = if piOptchatData ? dist && piOptchatData.dist ? tarball then piOptchatData.dist.tarball else piOptchatData.tarball;
-  piOptchatHash = if piOptchatData ? dist && piOptchatData.dist ? integrity then piOptchatData.dist.integrity else piOptchatData.hash;
-  piOptchat = pkgs.stdenv.mkDerivation {
-    pname = "pi-optchat";
-    version = piOptchatData.version;
-    src = pkgs.fetchurl {
-      url = piOptchatTarball;
-      hash = piOptchatHash;
-    };
-    nativeBuildInputs = [ pkgs.gnutar ] ++ lib.optional (cfg.piOptchat.patchFile != null) pkgs.patch;
-    dontBuild = true;
-    patches = lib.optional (cfg.piOptchat.patchFile != null) cfg.piOptchat.patchFile;
-    installPhase = ''
-      mkdir -p "$out/lib/node_modules/pi-optchat"
-      cp -r . "$out/lib/node_modules/pi-optchat/"
-    '';
-    meta.platforms = lib.platforms.linux;
+  piOptchat = pkgs.callPackage ../pkgs/pi-stack/optchat.nix {
+    inherit (cfg.piOptchat) patchFile;
   };
 
   proxyTemplate = ../cliproxyapi-template.json;
   modelsSeed = ../prime-agent-models.json;
-  # Local OpenAI-compatible load balancer (scripts/deepseek-balancer.mjs) that
-  # spreads DeepSeek 4.1 Flash across several upstream providers.
-  balancerBaseUrl = "http://127.0.0.1:${toString (config.portable.deepseekBalancer.port or 18990)}/v1";
-  balancerProviderJq = ''
-    .providers = ((.providers // {}) + { "deepseek-balancer": { api: "openai-completions", apiKey: "local-balancer", baseUrl: $base, models: [ { id: "deepseek-v4.1-flash", name: "DeepSeek 4.1 Flash (balanced)", input: ["text"], contextWindow: 1048576, reasoning: true } ] } })
-  '';
   appendBriefExt = ../prime-agent-extensions/append-brief.ts;
   defaultTimeoutExt = ../prime-agent-extensions/default-timeout.ts;
   xonshToolExt = ../prime-agent-extensions/xonsh-tool.ts;
   bridgeToolsExt = ../prime-agent-extensions/bridge-tools.ts;
   autoContinueExt = ../prime-agent-extensions/auto-continue.ts;
+  seamlessResumeExt = ../prime-agent-extensions/seamless-resume.ts;
 
   piCli = pkgs.writeShellScriptBin "pi" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
     export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"
     export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
-    export NO_PROXY="localhost,127.0.0.1,::1''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"
+    export NO_PROXY="localhost,127.0.0.1,::1,${relayDomainsCsv}''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"
     export https_proxy="$HTTPS_PROXY"
     export http_proxy="$HTTP_PROXY"
     export no_proxy="$NO_PROXY"
@@ -112,6 +68,9 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts" ]; then
       ln -sfn "${autoContinueExt}" "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts"
     fi
+    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/seamless-resume.ts" ]; then
+      ln -sfn "${seamlessResumeExt}" "$PI_CODING_AGENT_DIR/extensions/seamless-resume.ts"
+    fi
 
     # Seed cliproxyapi.json if missing
     if [ ! -e "$PI_CODING_AGENT_DIR/cliproxyapi.json" ]; then
@@ -123,15 +82,6 @@ let
     if [ ! -e "$PI_CODING_AGENT_DIR/models.json" ]; then
       cp ${modelsSeed} "$PI_CODING_AGENT_DIR/models.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
-    fi
-
-    # Ensure the local DeepSeek load balancer provider is present
-    tmp_models=$(mktemp)
-    if ${pkgs.jq}/bin/jq --arg base "${balancerBaseUrl}" '${balancerProviderJq}' "$PI_CODING_AGENT_DIR/models.json" > "$tmp_models" 2>/dev/null; then
-      mv "$tmp_models" "$PI_CODING_AGENT_DIR/models.json"
-      chmod 0600 "$PI_CODING_AGENT_DIR/models.json"
-    else
-      rm -f "$tmp_models"
     fi
 
     # Seed or update settings.json with xonsh shellPath
@@ -219,14 +169,16 @@ in {
         ${pkgs.coreutils}/bin/install -m 0600 -o ${lib.escapeShellArg cfg.user} -g users           ${modelsSeed} "$agent_dir/models.json"
       fi
 
-      # Ensure the local DeepSeek load balancer provider is present
-      tmp_models=$(mktemp)
-      if ${pkgs.jq}/bin/jq --arg base "${balancerBaseUrl}" '${balancerProviderJq}' "$agent_dir/models.json" > "$tmp_models" 2>/dev/null; then
-        mv "$tmp_models" "$agent_dir/models.json"
-        ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/models.json"
-        ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/models.json"
-      else
-        rm -f "$tmp_models"
+      # Remove legacy deepseek-balancer provider if present
+      if [ -f "$agent_dir/models.json" ] && ${pkgs.jq}/bin/jq -e '.providers["deepseek-balancer"] != null' "$agent_dir/models.json" >/dev/null 2>&1; then
+        tmp_models=$(mktemp)
+        if ${pkgs.jq}/bin/jq 'del(.providers["deepseek-balancer"])' "$agent_dir/models.json" > "$tmp_models" 2>/dev/null; then
+          mv "$tmp_models" "$agent_dir/models.json"
+          ${pkgs.coreutils}/bin/chown ${lib.escapeShellArg cfg.user}:users "$agent_dir/models.json"
+          ${pkgs.coreutils}/bin/chmod 0600 "$agent_dir/models.json"
+        else
+          rm -f "$tmp_models"
+        fi
       fi
 
       if [ ! -e "$agent_dir/settings.json" ]; then
@@ -277,6 +229,9 @@ in {
 
       ${pkgs.coreutils}/bin/ln -sfn "${autoContinueExt}" "$agent_dir/extensions/auto-continue.ts"
       ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/auto-continue.ts"
+
+      ${pkgs.coreutils}/bin/ln -sfn "${seamlessResumeExt}" "$agent_dir/extensions/seamless-resume.ts"
+      ${pkgs.coreutils}/bin/chown -h ${lib.escapeShellArg cfg.user}:users "$agent_dir/extensions/seamless-resume.ts"
 
       # Configure Exa MCP server in mcp.json
       exa_key_cmd="!KEY=\$(${pkgs.jq}/bin/jq -r '.exa.key // empty' \"\$HOME/.prime/agent/auth.json\" 2>/dev/null); echo -n \"\''${KEY:-\$EXA_API_KEY}\""

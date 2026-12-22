@@ -58,7 +58,7 @@ EOF
   meta = with lib; {
     description = "OptChat native WebKitGTK desktop GUI application";
     license = licenses.mit;
-    platforms = platforms.linux;
+    platforms = [ "x86_64-linux" ];
     mainProgram = "optchat-app";
   };
 }
