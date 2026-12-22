@@ -1,33 +1,21 @@
-{ lib
-, stdenv
-, fetchurl
-, makeWrapper
-, autoPatchelfHook
-, nodejs_24
-, binutils
-, file
-, inputs ? null
+{
+  lib,
+  stdenv,
+  fetchurl,
+  makeWrapper,
+  autoPatchelfHook,
+  nodejs_24,
+  binutils,
+  file,
 }:
 
-let
-  useFlakeInput = inputs != null && inputs ? rea-latest-json;
-  data = if useFlakeInput
-    then builtins.fromJSON (builtins.readFile inputs.rea-latest-json)
-    else {
-      version = "7.1.0";
-      dist = {
-        tarball = "https://registry.npmjs.org/rea-agents/-/rea-agents-7.1.0.tgz";
-        integrity = "sha256-pd8XwAf9aoUHKjaMm5RPV2mRhZCc3u5pDQuidMvr9Dk=";
-      };
-    };
-in
 stdenv.mkDerivation rec {
   pname = "rea-agents";
-  version = data.version;
+  version = "7.2.0";
 
   src = fetchurl {
-    url = data.dist.tarball;
-    hash = data.dist.integrity;
+    url = "https://registry.npmjs.org/rea-agents/-/rea-agents-${version}.tgz";
+    hash = "sha256-HEnqLfIYeh3LgK3UonHMmBKT2cuZGEEo3OiWB5V9k/g=";
   };
 
   sourceRoot = "package";
@@ -50,25 +38,16 @@ stdenv.mkDerivation rec {
     mkdir -p $out/lib/node_modules/rea-agents $out/bin $out/share/rea/skills
     cp -a . $out/lib/node_modules/rea-agents/
 
-    # Remove foreign platform/libc native binaries so autoPatchelfHook only patches matching ELF addons
+    # Remove foreign platform/libc native binaries so autoPatchelfHook only patches matching Linux x86_64 ELF addons
     rm -rf \
       $out/lib/node_modules/rea-agents/native/windows \
       $out/lib/node_modules/rea-agents/node_modules/@lydell/node-pty-darwin-* \
       $out/lib/node_modules/rea-agents/node_modules/@lydell/node-pty-win32-* \
+      $out/lib/node_modules/rea-agents/node_modules/@lydell/node-pty-linux-arm64 \
       $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-darwin-* \
       $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-win32-* \
-      $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-linux-*-musl
-    ${lib.optionalString stdenv.hostPlatform.isx86_64 ''
-      rm -rf \
-        $out/lib/node_modules/rea-agents/node_modules/@lydell/node-pty-linux-arm64 \
-        $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-linux-arm64-*
-    ''}
-    ${lib.optionalString stdenv.hostPlatform.isAarch64 ''
-      rm -rf \
-        $out/lib/node_modules/rea-agents/node_modules/@lydell/node-pty-linux-x64 \
-        $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-linux-x64-* \
-        $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma/node_modules/@napi-rs/lzma-linux-x64-*
-    ''}
+      $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-linux-*-musl \
+      $out/lib/node_modules/rea-agents/node_modules/@napi-rs/lzma-linux-arm64-*
 
     if [ -d "$out/lib/node_modules/rea-agents/skills/reverse-engineer-anything" ]; then
       cp -a "$out/lib/node_modules/rea-agents/skills/reverse-engineer-anything" \
@@ -93,6 +72,6 @@ stdenv.mkDerivation rec {
     homepage = "https://github.com/morluto/rea";
     license = licenses.mit;
     mainProgram = "rea";
-    platforms = [ "x86_64-linux" "aarch64-linux" ];
+    platforms = [ "x86_64-linux" ];
   };
 }
