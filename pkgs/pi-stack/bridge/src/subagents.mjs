@@ -73,7 +73,7 @@ export function getEffectiveSubagentState(rec) {
   return rawState;
 }
 
-function parseModelChoiceString(rawModel, fallbackProvider = 'cliproxyapi', fallbackModelId = 'gemini-3.8-flash-high') {
+function parseModelChoiceString(rawModel, fallbackProvider = 'cliproxyapi', fallbackModelId = 'gemini-helium-pool') {
   if (!rawModel || typeof rawModel !== 'string') {
     return { provider: fallbackProvider, modelId: fallbackModelId };
   }
@@ -248,7 +248,7 @@ function readSubagentRecordsForProfile(profileName) {
           id: runId,
           task: runId,
           cwd: header?.cwd || os.homedir(),
-          model: 'cliproxyapi/gemini-3.8-flash-high',
+          model: 'cliproxyapi/gemini-helium-pool',
           thinking: 'high',
           parentSession: profileName,
           depth: 1,
@@ -280,7 +280,7 @@ export function findSubagent(id) {
     if (prof.startsWith('.') || prof.includes('__b_')) continue;
     const records = readSubagentRecordsForProfile(prof);
     for (const rec of records) {
-      if (rec.id === id || (rec.sessionFile && (rec.sessionFile === id || path.basename(rec.sessionFile, '.jsonl') === id || rec.sessionFile.includes(id)))) {
+      if (rec.id === id || (rec.sessionFile && (rec.sessionFile === id || path.basename(rec.sessionFile, '.jsonl') === id))) {
         return rec;
       }
     }
@@ -622,23 +622,64 @@ export function getProfilesWithActiveSubagents() {
   return activeProfiles;
 }
 
-export async function sendSocketAction(profile, action) {
-  const socketPath = path.join(getProfilesDir(), profile, 'windows.sock');
+let nextSocketRequestId = 1;
+
+export async function sendSocketAction(profile, action, timeoutMs = 5000) {
+  const base = path.resolve(getProfilesDir());
+  const raw = String(profile ?? '');
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('\0') || raw === '.' || raw === '..') {
+    throw new Error(`Invalid profile id: ${raw}`);
+  }
+  const profileDir = path.resolve(base, raw);
+  if (path.dirname(profileDir) !== base) {
+    throw new Error(`Invalid profile path: ${raw}`);
+  }
+  const socketPath = path.join(profileDir, 'windows.sock');
   if (!fs.existsSync(socketPath)) {
     throw new Error(`Profile ${profile} windows.sock not available`);
   }
 
-  return new Promise((resolve, reject) => {
-    const client = net.createConnection(socketPath, () => {
-      client.write(JSON.stringify({ kind: 'request', id: 1, ...action }) + '\n');
-      setTimeout(() => {
-        client.end();
-        resolve(true);
-      }, 100);
-    });
+  const reqId = nextSocketRequestId++;
+  // Never let payload fields overwrite protocol envelope keys (kind / id).
+  const payload = { ...action, kind: 'request', id: reqId };
 
-    client.on('error', (err) => {
-      reject(err);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let buf = '';
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { client.destroy(); } catch {}
+      fn(val);
+    };
+    const client = net.createConnection(socketPath, () => {
+      client.write(JSON.stringify(payload) + '\n');
+    });
+    const timer = setTimeout(() => {
+      finish(reject, new Error(`Timed out waiting for windows.sock reply from ${profile}`));
+    }, timeoutMs);
+
+    client.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        try {
+          const frame = JSON.parse(line);
+          if (frame.kind === 'reply' && frame.id === reqId) {
+            if (frame.error) finish(reject, new Error(String(frame.error)));
+            else finish(resolve, frame.text ?? true);
+            return;
+          }
+        } catch {}
+      }
+    });
+    client.on('error', (err) => finish(reject, err));
+    client.on('close', () => {
+      if (!settled) finish(reject, new Error(`windows.sock closed before reply from ${profile}`));
     });
   });
 }

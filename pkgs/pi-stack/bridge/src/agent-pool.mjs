@@ -351,7 +351,7 @@ function applyAssistantDeltaToSnapshot(snapshot, deltaEvent, fallbackModel) {
     role: 'assistant',
     content: [],
     provider: fallbackModel?.provider || 'cliproxyapi',
-    model: fallbackModel?.modelId || 'gemini-3.8-flash-high',
+    model: fallbackModel?.modelId || 'gemini-helium-pool',
     timestamp: Date.now(),
   };
   const content = [...(Array.isArray(base.content) ? base.content : [])];
@@ -1144,7 +1144,7 @@ class AgentSession extends EventEmitter {
     // 4. Model switching (sync main and compactor)
     if (command.type === 'set_model') {
       let p = command.provider || 'cliproxyapi';
-      let m = command.modelId || 'gemini-3.8-flash-high';
+      let m = command.modelId || 'gemini-helium-pool';
       if (!command.provider && command.modelId && m.includes('/')) {
         const slash = m.indexOf('/');
         p = m.slice(0, slash);
@@ -1330,7 +1330,12 @@ class AgentSession extends EventEmitter {
       return null;
     }
 
-    // 11. Prompt command (handling branching or trunk)
+    // 11. Seamless resume command
+    if (command.type === 'resume') {
+      return this.send({ type: 'prompt', message: '/resume' });
+    }
+
+    // 12. Prompt command (handling branching or trunk)
     if (command.type === 'prompt') {
       const profileCwd = getProfileCwd(this.profile);
       if (profileCwd && !fs.existsSync(profileCwd)) {
@@ -1343,6 +1348,8 @@ class AgentSession extends EventEmitter {
         throw err;
       }
 
+      const isSeamlessResume =
+        typeof command.message === 'string' && command.message.trim() === '/resume';
       const wasAlreadyRunning = this.isPromptRunning;
       this.isPromptRunning = true;
       this.lastRunAborted = false;
@@ -1352,14 +1359,14 @@ class AgentSession extends EventEmitter {
         content: command.message,
         timestamp: Date.now(),
       };
-      if (!wasAlreadyRunning) {
+      if (!wasAlreadyRunning && !isSeamlessResume) {
         this.inFlightUserMessage = userMsgObj;
       }
 
       const profileDir = path.join(getProfilesDir(), this.profile);
       const branchState = readBranchState(profileDir);
 
-      if (branchState.mode === 'branch' && !command.streamingBehavior) {
+      if (branchState.mode === 'branch' && !command.streamingBehavior && !isSeamlessResume) {
         const userEntryId = `entry_b_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const userEntry = {
           id: userEntryId,

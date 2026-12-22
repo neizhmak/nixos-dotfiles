@@ -6,17 +6,80 @@ import os from 'node:os';
 
 const args = process.argv.slice(2);
 let profile = 'default';
+let exportOut = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--optchat-profile' && args[i + 1]) {
     profile = args[i + 1];
     i++;
+  } else if (args[i] === '--export' && args[i + 2]) {
+    exportOut = args[i + 2];
+    i += 2;
   }
+}
+
+if (exportOut) {
+  fs.mkdirSync(path.dirname(exportOut), { recursive: true });
+  fs.writeFileSync(exportOut, '<!DOCTYPE html><html><body><h1>Mock Session Export</h1></body></html>\n', 'utf8');
+  process.exit(0);
 }
 
 const optchatHome = process.env.OPTCHAT_HOME || path.join(os.homedir(), '.optchat');
 const profileDir = path.join(optchatHome, 'profiles', profile);
 fs.mkdirSync(path.join(profileDir, 'main'), { recursive: true });
 fs.mkdirSync(path.join(profileDir, 'runs'), { recursive: true });
+
+const MOCK_BUILTIN_NAMES = new Set(['read', 'bash', 'powershell', 'xonsh', 'edit', 'write', 'grep', 'find', 'ls']);
+
+function buildMockRuntimeTools() {
+  let pinned;
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(profileDir, 'tools.json'), 'utf8'));
+    if (raw && raw.pinned && Array.isArray(raw.toolNames)) {
+      pinned = raw.toolNames;
+    }
+  } catch {}
+
+  const catalog = [
+    { name: 'read', description: 'Read file contents', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }, exposure: 'direct', defaultActive: true },
+    { name: 'bash', description: 'Run bash command', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }, exposure: 'direct', defaultActive: false },
+    { name: 'edit', description: 'Edit file contents', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }, exposure: 'direct', defaultActive: true },
+    { name: 'write', description: 'Write file contents', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }, exposure: 'direct', defaultActive: true },
+    { name: 'grep', description: 'Search text in files', parameters: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] }, exposure: 'direct', defaultActive: false },
+    { name: 'find', description: 'Find files by pattern', parameters: { type: 'object', properties: { pattern: { type: 'string' } }, required: ['pattern'] }, exposure: 'direct', defaultActive: false },
+    { name: 'ls', description: 'List directory contents', parameters: { type: 'object', properties: { path: { type: 'string' } } }, exposure: 'direct', defaultActive: false },
+    { name: 'xonsh', description: 'Execute xonsh commands', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] }, exposure: 'direct', defaultActive: true },
+    { name: 'codemode', description: 'Run JavaScript calling tools', parameters: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] }, exposure: 'direct', defaultActive: true },
+    { name: 'spawn', description: 'Start background subagents', parameters: { type: 'object', properties: { tasks: { type: 'array' } }, required: ['tasks'] }, exposure: 'direct', defaultActive: true },
+    { name: 'tell', description: 'Send a message to a subagent', parameters: { type: 'object', properties: { id: { type: 'string' }, message: { type: 'string' } }, required: ['id', 'message'] }, exposure: 'direct', defaultActive: true },
+    { name: 'zoom', description: 'Open memory summaries', parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, exposure: 'direct', defaultActive: true },
+    { name: 'date', description: 'Get date of message', parameters: { type: 'object', properties: { id: { type: 'integer' } }, required: ['id'] }, exposure: 'direct', defaultActive: true },
+    { name: 'models', description: 'List available models', parameters: { type: 'object', properties: { provider: { type: 'string' } } }, exposure: 'direct', defaultActive: true },
+    { name: 'mcp__exa__web_search_exa', description: 'Search the web via Exa', parameters: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] }, exposure: 'direct', defaultActive: true },
+    { name: 'internal_hidden_tool', description: 'Hidden internal tool', parameters: { type: 'object', properties: {} }, exposure: 'hidden', defaultActive: false },
+  ];
+
+  const visible = catalog.filter((t) => t.exposure !== 'hidden');
+  if (pinned === undefined) {
+    return visible.map(({ defaultActive, ...rest }) => ({
+      ...rest,
+      active: Boolean(defaultActive),
+      declarationHidden: false,
+    }));
+  }
+  if (pinned.length === 0) {
+    return visible.map(({ defaultActive, ...rest }) => ({
+      ...rest,
+      active: false,
+      declarationHidden: false,
+    }));
+  }
+  const desiredBuiltins = new Set(pinned.map((n) => (n === 'bash' ? 'xonsh' : n)));
+  return visible.map(({ defaultActive, ...rest }) => ({
+    ...rest,
+    active: MOCK_BUILTIN_NAMES.has(rest.name) ? desiredBuiltins.has(rest.name) : Boolean(defaultActive || pinned.includes(rest.name)),
+    declarationHidden: false,
+  }));
+}
 
 let currentModel = { provider: 'cliproxyapi', id: 'gemini-3.8-flash-high' };
 let currentThinkingLevel = 'high';
@@ -61,6 +124,18 @@ function appendToMain(row) {
   fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
 }
 
+const initialTools = buildMockRuntimeTools();
+try {
+  fs.writeFileSync(path.join(profileDir, 'runtime-tools.json'), JSON.stringify(initialTools, null, 2) + '\n', 'utf8');
+} catch {}
+output({
+  type: 'extension_ui_request',
+  id: 'status-bridge-tools',
+  method: 'setStatus',
+  statusKey: 'bridge.tools',
+  statusText: JSON.stringify(initialTools),
+});
+
 const rl = readline.createInterface({
   input: process.stdin,
   terminal: false,
@@ -93,7 +168,17 @@ rl.on('line', async (line) => {
   }
 
   if (cmd.type === 'set_model') {
-    currentModel = { provider: cmd.provider || 'cliproxyapi', id: cmd.modelId || 'gemini-3.8-flash-high' };
+    const provider = cmd.provider || 'cliproxyapi';
+    const modelId = cmd.modelId || 'gemini-3.8-flash-high';
+    const known = (process.env.MOCK_PI_MODELS ||
+      'cliproxyapi/gemini-3.8-flash-high,custom-provider/custom-model,new-provider-1/dealignai/glm-5.3-uncensored-fp8:free,new-provider-2/gemini-hydrogen')
+      .split(',');
+    if (!known.includes(`${provider}/${modelId}`)) {
+      // Mirrors real Pi: unknown models are rejected without touching the session.
+      return output({ id, type: 'response', command: 'set_model', success: false, error: `Model not found: ${provider}/${modelId}` });
+    }
+    currentModel = { provider, id: modelId };
+    if (cmd.thinkingLevel || cmd.level) currentThinkingLevel = cmd.thinkingLevel || cmd.level;
     return output(success(id, 'set_model', currentModel));
   }
 

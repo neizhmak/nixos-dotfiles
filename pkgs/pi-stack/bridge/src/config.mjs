@@ -5,6 +5,9 @@ export const config = {
   get port() {
     return Number(process.env.PORT) || 30141;
   },
+  get hostname() {
+    return process.env.PI_WEB_BRIDGE_HOST || '0.0.0.0';
+  },
   get upstreamHost() {
     return process.env.UPSTREAM_HOST || '127.0.0.1';
   },

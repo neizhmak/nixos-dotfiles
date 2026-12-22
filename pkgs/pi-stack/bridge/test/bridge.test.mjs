@@ -10,6 +10,12 @@ const isolatedOptchatHome = path.join(isolatedRoot, '.optchat');
 const isolatedPiAgentDir = path.join(isolatedRoot, '.pi', 'agent');
 process.env.OPTCHAT_HOME = isolatedOptchatHome;
 process.env.PI_CODING_AGENT_DIR = isolatedPiAgentDir;
+if (!process.env.PI_BIN) {
+  const mockPiWrapper = path.join(isolatedRoot, 'mock-pi.sh');
+  const mockPiScript = path.resolve(path.dirname(new URL(import.meta.url).pathname), 'mock-pi.mjs');
+  fs.writeFileSync(mockPiWrapper, `#!/bin/sh\nexec "${process.execPath}" "${mockPiScript}" "$@"\n`, { mode: 0o755 });
+  process.env.PI_BIN = mockPiWrapper;
+}
 
 const day = new Date().toISOString().slice(0, 10);
 fs.mkdirSync(path.join(isolatedOptchatHome, 'profiles', 'default', 'main'), { recursive: true });
@@ -150,19 +156,90 @@ test('Bridge API integration test suite', async (t) => {
     assert.equal(check.json.info.name, customTitle);
   });
 
-  await t.test('POST /api/sessions/:id/fork forks session into a new profile', async () => {
+  await t.test('POST /api/sessions/:id/fork forks session into a valid 0-indexed OptChat profile', async () => {
     assert.ok(testProfileId);
-    const res = await request(server, `/api/sessions/${testProfileId}/fork`, {
+    const altCwd = path.join(isolatedRoot, 'fork-alt-cwd');
+    fs.mkdirSync(altCwd, { recursive: true });
+
+    // Fork the seeded optchat profile which contains an [image <hash>], toolCall and toolResult
+    const res = await request(server, '/api/sessions/optchat/fork', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { cwd: altCwd, name: 'Forked OptChat' },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(res.json.sessionId);
+    assert.notEqual(res.json.sessionId, 'optchat');
+    assert.equal(res.json.session.name, 'Forked OptChat');
+    assert.equal(res.json.session.cwd, path.resolve(altCwd));
+    assert.equal(res.json.session.parentSessionId, 'optchat');
+    assert.deepEqual(res.json.session.relation, { kind: 'fork', originSessionId: 'optchat' });
+
+    const forkMainDir = path.join(getProfilesDir(), res.json.sessionId, 'main');
+    const forkFiles = fs.readdirSync(forkMainDir).filter((f) => f.endsWith('.jsonl')).sort();
+    assert.ok(forkFiles.length > 0);
+    const forkRows = forkFiles.flatMap((f) =>
+      fs.readFileSync(path.join(forkMainDir, f), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    );
+    // Must be strictly contiguous starting from 0 for pi-optchat Memory validation
+    assert.deepEqual(forkRows.map((r) => r.i), forkRows.map((_, i) => i));
+    assert.match(forkRows[0].text, /\[image 0123456789abcdef\]/);
+    assert.ok(fs.existsSync(path.join(getProfilesDir(), res.json.sessionId, 'images', `${imgHash}.png`)));
+
+    // Side chat fork sets relation.kind === 'side' and honors name
+    const sideRes = await request(server, '/api/sessions/optchat/fork', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { side: true, name: 'Side Check' },
+    });
+    assert.equal(sideRes.status, 200);
+    assert.equal(sideRes.json.session.name, 'Side Check');
+    assert.deepEqual(sideRes.json.session.relation, { kind: 'side', parentSessionId: 'optchat' });
+
+    // Unmatched echo/agent-error stays kind='echo' (not 'work')
+    const errSrc = 'echo_fork_src';
+    const errDir = path.join(getProfilesDir(), errSrc);
+    fs.mkdirSync(path.join(errDir, 'main'), { recursive: true });
+    fs.writeFileSync(path.join(errDir, 'config.json'), JSON.stringify({
+      main: { provider: 'cliproxyapi', model: 'gemini-helium-pool', thinking: 'low' },
+      compactor: { provider: 'cliproxyapi', model: 'gemini-helium-pool', thinking: 'low' },
+      subagent: { provider: 'cliproxyapi', model: 'gemini-helium-pool', thinking: 'low' },
+    }));
+    fs.writeFileSync(path.join(errDir, 'main', `${day}.jsonl`), [
+      JSON.stringify({ i: 0, kind: 'user', date: new Date().toISOString(), text: 'hi' }),
+      JSON.stringify({ i: 1, kind: 'echo', date: new Date().toISOString(), text: 'Agent error: transient timeout' }),
+      JSON.stringify({ i: 2, kind: 'talk', date: new Date().toISOString(), text: 'recovered' }),
+    ].join('\n') + '\n');
+    const errFork = await request(server, `/api/sessions/${errSrc}/fork`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: {},
     });
-    assert.equal(res.status, 200);
-    assert.ok(res.json.sessionId);
-    assert.notEqual(res.json.sessionId, testProfileId);
+    assert.equal(errFork.status, 200);
+    const efMain = path.join(getProfilesDir(), errFork.json.sessionId, 'main');
+    const efRows = fs.readFileSync(path.join(efMain, fs.readdirSync(efMain)[0]), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(efRows.map((r) => r.i), [0, 1, 2]);
+    assert.equal(efRows[1].kind, 'echo');
+    assert.equal(efRows[1].text, 'Agent error: transient timeout');
 
-    // Clean up forked profile
-    await request(server, `/api/sessions/${res.json.sessionId}`, { method: 'DELETE' });
+    // Long 60-char source profile ID must never collide with/overwrite itself
+    const longId = 'l'.repeat(60);
+    const longDir = path.join(getProfilesDir(), longId);
+    fs.cpSync(errDir, longDir, { recursive: true });
+    fs.writeFileSync(path.join(longDir, 'name.txt'), 'Original Long\n');
+    const longFork = await request(server, `/api/sessions/${longId}/fork`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: {},
+    });
+    assert.equal(longFork.status, 200);
+    assert.notEqual(longFork.json.sessionId, longId);
+    assert.equal(fs.readFileSync(path.join(longDir, 'name.txt'), 'utf8').trim(), 'Original Long');
+
+    // Clean up forked profiles
+    for (const id of [res.json.sessionId, sideRes.json.sessionId, errSrc, errFork.json.sessionId, longId, longFork.json.sessionId]) {
+      await request(server, `/api/sessions/${id}`, { method: 'DELETE' });
+    }
   });
 
   await t.test('Branching and Virtual Tree support (Edit from here)', async () => {
@@ -1019,6 +1096,88 @@ test('Bridge API integration test suite', async (t) => {
     await request(server, `/api/sessions/${profileId}`, { method: 'DELETE' });
   });
 
+
+  await t.test('Security & correctness hardening: traversal guards, image isolation, agentPool, navigateTree, socket protocol', async () => {
+    const net = await import('node:net');
+    const { getProfileImageFile, deleteProfile, navigateProfileTree } = await import('../src/profiles.mjs');
+    const { findSubagent, sendSocketAction } = await import('../src/subagents.mjs');
+
+    // 1. deleteProfile rejects path traversal and never escapes profiles/
+    const sentinel = path.join(isolatedOptchatHome, 'keep-me');
+    fs.mkdirSync(sentinel, { recursive: true });
+    assert.throws(() => deleteProfile('../keep-me'));
+    assert.ok(fs.existsSync(sentinel));
+    const delTraversal = await request(server, '/api/sessions/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { ids: ['../keep-me'] },
+    });
+    assert.equal(delTraversal.status, 400);
+    assert.ok(fs.existsSync(sentinel));
+    fs.rmSync(sentinel, { recursive: true, force: true });
+
+    // 2. getProfileImageFile rejects traversal and never leaks images across profiles
+    assert.throws(() => getProfileImageFile('../other', imgHash));
+    assert.equal(getProfileImageFile('default', imgHash), null);
+    assert.ok(getProfileImageFile('optchat', imgHash));
+    const crossImgRes = await request(server, `/api/sessions/default/images/${imgHash}`);
+    assert.equal(crossImgRes.status, 404);
+
+    // 3. findSubagent does exact id/basename match, not substring match
+    assert.equal(findSubagent('96b'), null);
+    assert.ok(findSubagent('f96b9183'));
+
+    // 4. GET/POST /api/agent/:missing return 404 and do not pollute agentPool
+    const beforePool = agentPool.sessions.size;
+    const missGet = await request(server, '/api/agent/no_such_profile_xyz');
+    assert.equal(missGet.status, 404);
+    const missPost = await request(server, '/api/agent/no_such_profile_xyz', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: { type: 'get_state' },
+    });
+    assert.equal(missPost.status, 404);
+    assert.equal(agentPool.sessions.size, beforePool);
+
+    // 5. navigateProfileTree rejects nonexistent targetId instead of persisting corrupt leaf
+    const navBad = navigateProfileTree('default', 'entry_does_not_exist');
+    assert.equal(navBad.cancelled, true);
+
+    // 6. GET /api/sessions/:id clamps invalid/negative tail safely
+    const badTail = await request(server, '/api/sessions/default?tail=-5');
+    assert.equal(badTail.status, 200);
+    assert.ok(Array.isArray(badTail.json.context.messages));
+
+    // 7. sendSocketAction preserves envelope id/kind and waits for matching reply frame
+    const sockProfile = 'sock_test';
+    const sockDir = path.join(getProfilesDir(), sockProfile);
+    fs.mkdirSync(sockDir, { recursive: true });
+    const sockPath = path.join(sockDir, 'windows.sock');
+    let received = null;
+    const sockServer = net.createServer((conn) => {
+      let buf = '';
+      conn.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl !== -1) {
+          received = JSON.parse(buf.slice(0, nl));
+          conn.write(JSON.stringify({ kind: 'reply', id: received.id, text: 'ack' }) + '\n');
+        }
+      });
+    });
+    await new Promise((res) => sockServer.listen(sockPath, res));
+    try {
+      const reply = await sendSocketAction(sockProfile, { action: 'tell', id: 'must-not-clobber-req-id', text: '{}' }, 2000);
+      assert.equal(reply, 'ack');
+      assert.equal(received.kind, 'request');
+      assert.equal(typeof received.id, 'number');
+      assert.equal(received.action, 'tell');
+    } finally {
+      sockServer.close();
+      fs.rmSync(sockDir, { recursive: true, force: true });
+    }
+  });
+
   await t.test('Parallel trunk tool calls match FIFO echo results and isolate Agent error entries', async () => {
     const unique = `test_parallel_tools_${Date.now().toString(36)}`;
     const newRes = await request(server, '/api/agent/new', {
@@ -1026,6 +1185,7 @@ test('Bridge API integration test suite', async (t) => {
       headers: { 'Content-Type': 'application/json' },
       body: { name: unique },
     });
+
     const profileId = newRes.json.realSessionId;
     const profileDir = path.join(getProfilesDir(), profileId);
     fs.mkdirSync(path.join(profileDir, 'main'), { recursive: true });

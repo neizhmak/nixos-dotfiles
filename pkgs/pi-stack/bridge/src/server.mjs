@@ -7,6 +7,7 @@ import { config, getProfilesDir } from './config.mjs';
 import { getSessionListVersion, getSessionUiStateRevision } from './state-versions.mjs';
 import {
   listProfiles,
+  getProfileDir,
   getProfileInfo,
   getProfileTranscript,
   getProfileImageFile,
@@ -64,20 +65,25 @@ function streamClientLabel(userAgent) {
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
+    let totalBytes = 0;
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 10 * 1024 * 1024) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > 10 * 1024 * 1024) {
         req.destroy();
-        reject(new Error('Payload too large'));
+        reject(Object.assign(new Error('Payload too large'), { statusCode: 413 }));
+        return;
       }
+      chunks.push(buf);
     });
     req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
       if (!body.trim()) return resolve({});
       try {
         resolve(JSON.parse(body));
       } catch (err) {
-        reject(err);
+        reject(Object.assign(err, { statusCode: 400 }));
       }
     });
     req.on('error', reject);
@@ -123,6 +129,9 @@ function proxyToUpstream(req, res) {
         }
       } catch {}
     }
+    proxyRes.on('error', () => {
+      if (!res.writableEnded) res.destroy();
+    });
     res.writeHead(proxyRes.statusCode || 500, resHeaders);
     proxyRes.pipe(res);
   });
@@ -130,7 +139,17 @@ function proxyToUpstream(req, res) {
   proxyReq.on('error', (err) => {
     if (!res.headersSent) {
       sendJson(res, { error: 'Upstream unavailable', details: err.message }, 502);
+    } else if (!res.writableEnded) {
+      res.destroy();
     }
+  });
+
+  res.on('close', () => {
+    if (!res.writableEnded) proxyReq.destroy();
+  });
+
+  req.on('error', () => {
+    proxyReq.destroy();
   });
 
   req.pipe(proxyReq);
@@ -498,6 +517,17 @@ export function createServer() {
           'Cache-Control': 'public, max-age=31536000, immutable',
         });
         const stream = fs.createReadStream(filePath);
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            res.end('Image not found');
+          } else if (!res.writableEnded) {
+            res.destroy();
+          }
+        });
+        res.on('close', () => {
+          if (!stream.destroyed) stream.destroy();
+        });
         return stream.pipe(res);
       }
 
@@ -525,8 +555,9 @@ export function createServer() {
 
         if (method === 'GET') {
           const leafId = parsedUrl.searchParams.get('leafId') || undefined;
-          const tailParam = parsedUrl.searchParams.get('tail');
-          const tail = tailParam ? parseInt(tailParam, 10) : 50;
+          const rawTail = parsedUrl.searchParams.get('tail');
+          const parsedTail = rawTail ? parseInt(rawTail, 10) : 50;
+          const tail = Number.isNaN(parsedTail) ? 50 : Math.min(Math.max(parsedTail, 1), 1000);
           const deferThinking = parsedUrl.searchParams.get('deferThinking') === '1';
 
           const transcript = getProfileTranscript(id, { leafId, tail, deferThinking });
@@ -667,6 +698,10 @@ export function createServer() {
           'X-Accel-Buffering': 'no',
         });
 
+        const profileDir = getProfileDir(id);
+        if (!fs.existsSync(profileDir) && !findSubagent(id)) {
+          return sendJson(res, { error: 'Session not found' }, 404);
+        }
         const session = agentPool.getSession(id, true);
         session.addClient(res, { holder, address, client });
         return;
@@ -708,6 +743,10 @@ export function createServer() {
         }
 
         if (method === 'GET') {
+          const profileDir = getProfileDir(id);
+          if (!fs.existsSync(profileDir)) {
+            return sendJson(res, { error: 'Session not found' }, 404);
+          }
           const session = agentPool.getSession(id, true);
           const state = await session.send({ type: 'get_state' });
           if (parsedUrl.searchParams.get('systemPrompt') === '0') {
@@ -721,6 +760,10 @@ export function createServer() {
         }
 
         if (method === 'POST') {
+          const profileDir = getProfileDir(id);
+          if (!fs.existsSync(profileDir)) {
+            return sendJson(res, { error: 'Session not found' }, 404);
+          }
           const body = await readJsonBody(req);
           const session = agentPool.getSession(id, true);
 
@@ -773,10 +816,16 @@ export function createServer() {
           if (!found) return sendJson(res, { error: 'Subagent not found' }, 404);
 
           if (body.action === 'steer') {
-            await sendSocketAction(found.profile, { action: 'say', id, text: body.message || '' });
+            await sendSocketAction(found.profile, {
+              action: 'tell',
+              text: JSON.stringify({ id, message: String(body.message || '') }),
+            });
             return sendJson(res, { ok: true, run: getSubagentRunInfo(id) });
           } else if (body.action === 'abort') {
-            await sendSocketAction(found.profile, { action: 'interrupt', id });
+            await sendSocketAction(found.profile, {
+              action: 'end-window',
+              text: id,
+            });
             return sendJson(res, { ok: true, run: getSubagentRunInfo(id) });
           }
           return sendJson(res, { error: 'Unknown action' }, 400);
@@ -786,9 +835,10 @@ export function createServer() {
       // 13. Fallback: proxy all other requests to upstream Next.js
       return proxyToUpstream(req, res);
     } catch (err) {
-      console.error('SERVER CAUGHT ERROR:', err);
+      const status = Number.isInteger(err?.statusCode) ? err.statusCode : (err instanceof URIError ? 400 : 500);
+      if (status >= 500) console.error('SERVER CAUGHT ERROR:', err);
       if (!res.headersSent) {
-        sendJson(res, { error: err.message || 'Internal Server Error' }, 500);
+        sendJson(res, { error: err.message || 'Internal Server Error' }, status);
       }
     }
   });
@@ -796,8 +846,8 @@ export function createServer() {
 
 if (process.argv[1] && process.argv[1].endsWith('server.mjs')) {
   const server = createServer();
-  server.listen(config.port, '0.0.0.0', () => {
-    console.log(`[pi-web-bridge] Listening on 0.0.0.0:${config.port}`);
+  server.listen(config.port, config.hostname, () => {
+    console.log(`[pi-web-bridge] Listening on ${config.hostname}:${config.port}`);
     console.log(`[pi-web-bridge] Upstream target: http://${config.upstreamHost}:${config.upstreamPort}`);
     console.log(`[pi-web-bridge] OptChat home: ${config.optchatHome}`);
   });
