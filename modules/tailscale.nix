@@ -23,13 +23,15 @@ in {
         if ${pkgs.curl}/bin/curl -sf --max-time 3 --noproxy '*' https://controlplane.tailscale.com/key?v=152 >/dev/null 2>&1; then
           exit 0
         fi
-        if ${pkgs.curl}/bin/curl -sf --max-time 4 -x http://127.0.0.1:10809 https://controlplane.tailscale.com/key?v=152 >/dev/null 2>&1; then
+        ${lib.optionalString (cfg.proxyUrl != null)  ''
+        if ${pkgs.curl}/bin/curl -sf --max-time 4 -x ${lib.escapeShellArg cfg.proxyUrl} https://controlplane.tailscale.com/key?v=152 >/dev/null 2>&1; then
           ${pkgs.coreutils}/bin/cat > "$env_file" <<'EOF'
-HTTPS_PROXY=http://127.0.0.1:10809
-HTTP_PROXY=http://127.0.0.1:10809
+HTTPS_PROXY=${cfg.proxyUrl}
+HTTP_PROXY=${cfg.proxyUrl}
 NO_PROXY=localhost,127.0.0.1,::1,100.*
 EOF
         fi
+        ''}
       '';
       EnvironmentFile = "-/run/tailscale/proxy.env";
     };

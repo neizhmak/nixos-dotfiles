@@ -14,6 +14,11 @@ in {
     funnelPort = mkOption { type = types.enum [ 443 8443 10000 ]; default = 443; };
     codeConfigFile = mkOption { type = types.str; default = "/home/${cfg.user}/.config/code-server/config.yaml"; };
     tailscaleAuthKeyFile = mkOption { type = types.str; default = "/var/lib/secrets/tailscale/auth.key"; };
+    proxyUrl = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional outbound HTTP/HTTPS proxy URL for services (set automatically in modules/wsl/default.nix for WSL).";
+    };
     windowsAutostart = {
       enable = mkOption { type = types.bool; default = cfg.platform == "wsl"; };
       reconcileOnSwitch = mkOption { type = types.bool; default = true; };

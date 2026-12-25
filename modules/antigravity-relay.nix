@@ -3,7 +3,7 @@ let
   cfg = config.portable;
   rcfg = cfg.antigravityRelay;
   relayScript = ../scripts/antigravity-relay.mjs;
-  winSyncPs1 = ../scripts/sync-windows-hosts.ps1;
+  winSyncPs1 = ../scripts/wsl/sync-windows-hosts.ps1;
   defaultDomains = [
     "daily-cloudcode-pa.googleapis.com"
     "cloudcode-pa.googleapis.com"

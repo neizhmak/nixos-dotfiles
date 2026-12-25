@@ -30,13 +30,13 @@ in {
 
     # Dynamic system-wide early OOM prevention:
     # Instead of freezing in kernel livelocks via MemoryHigh,
-    # terminate runaway build/compiler hogs when RAM+swap are near exhaustion (<4%),
+    # terminate runaway build/compiler hogs before zram fills and vmbus stalls (<10%),
     # while protecting system services and interactive shells.
     services.earlyoom = {
       enable = true;
       enableNotifications = false;
-      freeMemThreshold = 4;
-      freeSwapThreshold = 4;
+      freeMemThreshold = 10;
+      freeSwapThreshold = 10;
       extraArgs = [
         "-g"
         "--prefer" "(^|/)(rustc|cargo|next-build|node|npm|webpack|esbuild|tsc)$"

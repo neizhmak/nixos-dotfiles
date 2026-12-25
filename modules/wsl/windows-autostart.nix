@@ -6,11 +6,11 @@ let
     LinuxUser = cfg.user;
   });
   apply = pkgs.writeShellScriptBin "nixos-windows-autostart" ''
-    exec ${pkgs.python3}/bin/python3 ${../scripts/windows-task-apply.py} \
+    exec ${pkgs.python3}/bin/python3 ${../../scripts/wsl/windows-task-apply.py} \
       --manifest ${manifest} \
-      --installer ${../scripts/windows-install.ps1} \
-      --runner ${../scripts/windows-runner.ps1} \
-      --elevator ${../scripts/windows-elevate.ps1} "$@"
+      --installer ${../../scripts/wsl/windows-install.ps1} \
+      --runner ${../../scripts/wsl/windows-runner.ps1} \
+      --elevator ${../../scripts/wsl/windows-elevate.ps1} "$@"
   '';
 in {
   config = lib.mkIf (cfg.platform == "wsl" && cfg.windowsAutostart.enable) {
@@ -22,9 +22,9 @@ in {
     environment.systemPackages = [ apply ];
     environment.etc = {
       "portable-nixos/windows/task.json".source = manifest;
-      "portable-nixos/windows/install.ps1".source = ../scripts/windows-install.ps1;
-      "portable-nixos/windows/runner.ps1".source = ../scripts/windows-runner.ps1;
-      "portable-nixos/windows/elevate.ps1".source = ../scripts/windows-elevate.ps1;
+      "portable-nixos/windows/install.ps1".source = ../../scripts/wsl/windows-install.ps1;
+      "portable-nixos/windows/runner.ps1".source = ../../scripts/wsl/windows-runner.ps1;
+      "portable-nixos/windows/elevate.ps1".source = ../../scripts/wsl/windows-elevate.ps1;
     };
 
     # Generic systemd-binfmt start/stop can clear ALL shared rules. This narrow
