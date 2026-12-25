@@ -241,7 +241,13 @@ PYEOF
       EXTRA_UPDATE_ARGS=(--use-github-releases)
       update_pkg "exa-cli" "pkgs/pi-stack/exa-cli.nix"
       update_pkg "gemini-app2api" "pkgs/gemini-app2api.nix"
-      update_pkg "cliproxyapi-core" "pkgs/easycliproxyapi-web/core.nix"
+      if grep -q "antigravity-allow-multi-failover" "$FLAKE_DIR/pkgs/easycliproxyapi-web/core.nix"; then
+        latest_tag="$(curl -sf -m 10 "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/latest" | ${pkgs.jq}/bin/jq -r '.tag_name // "unknown"' 2>/dev/null || echo "unknown")"
+        echo "[system-update] NOTE: cliproxyapi-core carries temporary antigravity-allow-multi-failover patch (latest release: $latest_tag)."
+        echo "[system-update] Skipping automatic update of cliproxyapi-core so the patch is not dropped."
+      else
+        update_pkg "cliproxyapi-core" "pkgs/easycliproxyapi-web/core.nix"
+      fi
       update_pkg "cpa-plugin-aistudio2api" "pkgs/easycliproxyapi-web/plugins/aistudio2api.nix"
       update_pkg "cpa-plugin-freetier" "pkgs/easycliproxyapi-web/plugins/freetier.nix"
       update_pkg "cpa-plugin-gemini-web2api" "pkgs/easycliproxyapi-web/plugins/gemini-web2api.nix"

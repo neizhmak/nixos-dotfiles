@@ -48,7 +48,7 @@ stdenv.mkDerivation rec {
     chmod 0755 "$appDir/EasyCLIProxyAPI-web"
 
     bundledCoreVer="$(tr -d 'v\r\n ' < "$appDir/core-version.txt" 2>/dev/null || echo 0)"
-    if [ "${core.version}" != "$bundledCoreVer" ] && [ "$(printf '%s\n%s\n' "$bundledCoreVer" "${core.version}" | sort -V | tail -n 1)" = "${core.version}" ]; then
+    if [ "${if (core.passthru.patched or false) then "1" else "0"}" = "1" ] || { [ "${core.version}" != "$bundledCoreVer" ] && [ "$(printf '%s\n%s\n' "$bundledCoreVer" "${core.version}" | sort -V | tail -n 1)" = "${core.version}" ]; }; then
       rm -f "$appDir/cpa-core"/CLIProxyAPI_*_linux_amd64.tar.gz
       cp "${core}/share/cpa-core/CLIProxyAPI_${core.version}_linux_amd64.tar.gz" "$appDir/cpa-core/"
       printf 'v%s' "${core.version}" > "$appDir/core-version.txt"

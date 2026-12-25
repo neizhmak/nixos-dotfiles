@@ -1,0 +1,36 @@
+--- a/sdk/cliproxy/auth/selector.go	2026-12-25 21:41:44.634156106 +0000
++++ b/sdk/cliproxy/auth/selector.go	2026-12-25 21:41:44.672836217 +0000
+@@ -2259,11 +2259,9 @@
+ 			}
+ 			releaseAffinityReservation(&reservation)
+ 			existingXA := existing.crossAccount
+-			existingAliasOnly := false
+ 			adopted := adoptCanonicalSessionID(existing.sessionID, existing.aliases)
+ 			if existing.fromAlias {
+ 				if isAliasAffinityOnlyMatch(adopted, existing.sessionID, canonicalID) {
+-					existingAliasOnly = true
+ 					aliasAffinityOnly = true
+ 					existingXA = s.ownSessionCrossAccountHistory(canonicalID, aliasIDs, existing.authID, provider, availabilityCandidates, agProviders, callerScope)
+ 				}
+@@ -2280,7 +2278,9 @@
+ 				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, canPropagateSelectionID && errReserve == nil && picked != nil)
+ 				return picked, errReserve
+ 			}
+-			if s.rebindNeverForModel(model) || (isAG && existingXA && !existingAliasOnly && isAntigravityBindingProvider(existing.provider)) {
++			// Local patch (antigravity-allow-multi-failover): allow repeated Antigravity cross-account failover
++			// when the bound auth is unavailable (CrossAccountFailoverMetadataKey still scrubs thinking signatures).
++			if s.rebindNeverForModel(model) {
+ 				errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, existing.authID, s.now())
+ 				entry.Infof("session-affinity: concurrent binding auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), existing.authID, errBound.Code, provider, model)
+ 				emitSessionBindingOutcome(reportOutcome, opts, pluginapi.SessionBindingOutcomeSuperseded, false)
+@@ -2349,7 +2349,9 @@
+ 				return s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
+ 			}
+ 		}
+-		if s.rebindNeverForModel(model) || (isAG && cachedCrossAccount && !aliasAffinityOnly && isAntigravityBindingProvider(cachedProvider)) {
++		// Local patch (antigravity-allow-multi-failover): allow repeated Antigravity cross-account failover
++		// when the bound auth is unavailable (CrossAccountFailoverMetadataKey still scrubs thinking signatures).
++		if s.rebindNeverForModel(model) {
+ 			bind(cachedAuthID, false, cachedCrossAccount, cachedProvider)
+ 			errBound := s.unavailableBoundAuthError(ctx, availabilityCandidates, model, opts, cachedAuthID, now)
+ 			entry.Infof("session-affinity: cache hit but bound auth unavailable, refusing failover | session=%s bound_auth=%s code=%s provider=%s model=%s", truncateSessionID(primaryID), cachedAuthID, errBound.Code, provider, model)
