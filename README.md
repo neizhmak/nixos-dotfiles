@@ -29,7 +29,7 @@ Storage maintenance is configured in `modules/resource-tuning.nix`:
 | Port | Routes | Service | Auth helper |
 |---:|---|---|---|
 | `443` | `/` | `code-server` (`127.0.0.1:18080`) | `nixos-secrets code-password` |
-| `8443` | `/`, `/pi/`, `/vnc/` | `freehand-web-proxy` (`:8765`) → Freehand (`:18123`/`:18124`), `pi-web` (`:30141`), `noVNC` (`:6080`) | `freehand-password` |
+| `8443` | `/`, `/pi/`, `/browser/` | `freehand-web-proxy` (`:8765`) → Freehand (`:18123`/`:18124`), `pi-web` (`:30141`), `agent-browser` dashboard (`:4848`) | `freehand-password` |
 | `10000` | `/` | `EasyCLIProxyAPI` WebUI (`:9317` → `:19317`) | `easycliproxyapi-password` |
 
 ```sh

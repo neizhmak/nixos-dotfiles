@@ -11,7 +11,7 @@
 ### 1.1. Стабильность и бесшовные обновления (Zero-Downtime)
 - **Не прерывать активные сессии при переключениях**:
   - Долгоживущие сервисы и прокси работают через `reloadIfChanged = true`, `systemd.sockets` (`ReusePort = true`), `scripts/zero-downtime-proxy-supervisor.mjs` и rollover-контроллеры (`scripts/easycliproxyapi-rollover.py`, `scripts/freehand-web-rollover.py`).
-  - `freehand-web` использует Blue/Green слоты (`:18123` / `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`). Тот же прокси обслуживает `/pi/` (`pi-web` на `:30141`) и `/vnc/` (`noVNC` на `:6080`) за общей авторизацией `freehand_session`.
+  - `freehand-web` использует Blue/Green слоты (`:18123` / `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`). Тот же прокси обслуживает `/pi/` (`pi-web` на `:30141`) и `/browser/` (`agent-browser` dashboard на `:4848` при `platform = "wsl"`) за общей авторизацией `freehand_session`.
   - `easycliproxyapi` (`:8317`/`:9317` → `:18317`/`:19317`, control `:19318`) и `gemini-gateway` (`:18989` → `:18990`, control `:18991`) работают за hold-and-forward прокси с буферизацией запросов во время ротации.
   - **Не запускайте `nixos-rebuild switch`, пока в `pi-web` есть активная сессия** (`runningSessionIds` via `GET http://127.0.0.1:8765/api/sessions` с `Referer: http://127.0.0.1:8765/pi/` и cookie `freehand_session`), чтобы перезапуск `pi-stack.service` не оборвал текущий ход.
   - Активационные скрипты обязаны быть неблокирующими, идемпотентными и атомарными (временный файл + `os.replace`/`mv`, сохранение прав `0600`), не затирая пользовательские сессии, OAuth-токены и работающий keepalive Windows (`windows-runner.ps1`).
@@ -55,7 +55,7 @@
 - `modules/antigravity-relay.nix` — SNI/TCP-балансировщик `antigravity-relay` (`127.0.0.1:443`) и `sync-ai-windows-hosts`.
 - `modules/gemini-gateway.nix` — user-systemd `gemini-gateway.service` (`:18990`) за hold-and-forward прокси (`:18989`, control `:18991`).
 - `modules/easycliproxyapi.nix` — `easycliproxyapi.service` (`:18317`/`:19317`) за прокси (`:8317`/`:9317`, control `:19318`). Декларативные опции `portable.easycliproxyapi.{pluginEnabled,oauthModelAliases,oauthModelSettings,openaiProviderOverrides,webuiSettings,coreSettings}` применяются через `scripts/easycliproxyapi-reconcile-config.py` (`pyyaml` + `tomllib` + `tomli-w`, с проверкой `cli-proxy-api -check-config`), сохраняя OAuth-токены, `server-id`, `api-keys` и WebUI-сессии.
-- `modules/freehand.nix` — CLI `freehand` (`pkgs/freehand.nix` + `pkgs/rea.nix`), Blue/Green `freehand-web.service` (`:18123` / `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`), маршрутизирующим `/`, `/pi/` (`pi-web`) и `/vnc/` (`noVNC`).
+- `modules/freehand.nix` — CLI `freehand` (`pkgs/freehand.nix` + `pkgs/rea.nix`), Blue/Green `freehand-web.service` (`:18123` / `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`), маршрутизирующим `/`, `/pi/` (`pi-web`) и `/browser/` (`agent-browser` dashboard).
 - `modules/system-update.nix` — `nixos-rebuild-latest` и `nixos-system-update.timer`.
 
 ### Пакеты (`pkgs/`)
@@ -81,7 +81,7 @@
 | `easycliproxyapi` | Core `:8317` (`:18317`), WebUI `:9317` (`:19317`) | `https://<node>:10000/` → `:9317` | Пароль: `easycliproxyapi-password` |
 | `gemini-gateway` | `:18989` (`:18990`, control `:18991`) | — | `gemini-app2api` для `EasyCLIProxyAPI` |
 | `code-server` | `127.0.0.1:18080` | `https://<node>:443/` | Пароль: `nixos-secrets code-password` |
-| `freehand-web-proxy` | `:8765` (`freehand` `:18123`/`:18124`, `pi-web` `:30141`, `noVNC` `:6080`) | `https://<node>:8443/` (`/`, `/pi/`, `/vnc/`) | Общий пароль: `freehand-password` |
+| `freehand-web-proxy` | `:8765` (`freehand` `:18123`/`:18124`, `pi-web` `:30141`, `agent-browser` dashboard `:4848`) | `https://<node>:8443/` (`/`, `/pi/`, `/browser/`) | Общий пароль: `freehand-password` |
 | `agent-browser` | CDP `:9222`, dashboard `:4848` | — | Windows Chrome через WSLInterop |
 | `sshd` | `tailscale0:2222` | Только внутри tailnet | Вход только по SSH-ключам |
 
