@@ -1,8 +1,0 @@
-{
-  "name": "prime-agent-cliproxyapi-provider-lock",
-  "version": "1.0.0",
-  "private": true,
-  "dependencies": {
-    "@router-for-me/pi-cliproxyapi-provider": "1.4.21"
-  }
-}
