@@ -8,19 +8,11 @@ in {
     ./modules/code-server.nix
     ./modules/tailscale.nix
     ./modules/remote-access.nix
-    ./modules/prime-settings.nix
-    ./modules/prime-notifier.nix
-    ./spec-kit/module.nix
-    ./modules/windows-autostart.nix
-    ./modules/wsl-stability.nix
     ./modules/resource-tuning.nix
-    ./modules/codex-plan.nix
-    ./modules/prime-agent.nix
     ./modules/freehand.nix
     ./modules/easycliproxyapi.nix
     ./modules/antigravity-relay.nix
     ./modules/gemini-gateway.nix
-    ./modules/agent-browser.nix
     ./pkgs/pi-stack/module.nix
     ./modules/system-update.nix
   ]
@@ -37,10 +29,10 @@ in {
     experimental-features = [ "nix-command" "flakes" ];
     trusted-users = [ "root" "@wheel" ];
     substituters = [
-      "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store"
-      "https://mirror.sjtu.edu.cn/nix-channels/store"
-      "https://mirrors.ustc.edu.cn/nix-channels/store"
       "https://cache.nixos.org/"
+      "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store"
+      "https://mirrors.ustc.edu.cn/nix-channels/store"
+      "https://mirror.sjtu.edu.cn/nix-channels/store"
     ];
     trusted-public-keys = [
       "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
@@ -62,15 +54,7 @@ in {
     autoPrune.enable = true;
   };
 
-  # WSL is a distinct deployment profile. Do not change global .wslconfig.
-  wsl = lib.mkIf (cfg.platform == "wsl") {
-    enable = true;
-    defaultUser = cfg.user;
-    wslConf.network.generateResolvConf = true;
-  };
 
   environment.systemPackages = with pkgs; [ go jq ripgrep fd xonsh ];
-  networking.firewall.enable = lib.mkIf (cfg.platform == "wsl") false;
-  portable.agentBrowser.proxyServer = "http://127.0.0.1:10809";
   services.pi-stack.enable = true;
 }

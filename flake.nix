@@ -24,15 +24,12 @@
         p.pyyaml
       ]);
 
-      primeAgent = pkgs.callPackage ./pkgs/prime-agent {};
-      cliproxyProvider = pkgs.callPackage ./pkgs/pi-cliproxyapi-provider {
-        peerTree = primeAgent.cliproxyPeerTree;
-      };
+      cliproxyProvider = pkgs.callPackage ./pkgs/pi-cliproxyapi-provider {};
       geminiApp = pkgs.callPackage ./pkgs/gemini-app2api.nix {};
       freehand = pkgs.callPackage ./pkgs/freehand.nix {};
-      rea = pkgs.callPackage ./pkgs/rea.nix {};
-      exaCli = pkgs.callPackage ./pkgs/exa-cli.nix {};
-      imgRead = pkgs.callPackage ./pkgs/img-read.nix {};
+      rea = pkgs.callPackage ./pkgs/pi-stack/rea.nix {};
+      exaCli = pkgs.callPackage ./pkgs/pi-stack/exa-cli.nix {};
+      imgRead = pkgs.callPackage ./pkgs/pi-stack/img-read.nix {};
       piCodingAgent = pkgs.callPackage ./pkgs/pi-stack/pi-coding-agent {};
       piWeb = pkgs.callPackage ./pkgs/pi-stack/pi-web {};
       piOptchat = pkgs.callPackage ./pkgs/pi-stack/optchat.nix {};
@@ -43,6 +40,45 @@
       };
       piStackWrapped = pkgs.callPackage ./pkgs/pi-stack/wrapped.nix {
         inherit piStack cliproxyProvider;
+      };
+      agentBrowserSkill = pkgs.runCommand "agent-browser-skill" {} ''
+        mkdir -p "$out"
+        HOME="$(mktemp -d)" "${pkgs.agent-browser}/bin/agent-browser" --help > help.txt
+        ${pkgs.python3}/bin/python3 - << 'PYEOF' > "$out/SKILL.md"
+import json
+from pathlib import Path
+lines = Path("help.txt").read_text(encoding="utf-8").splitlines()
+desc_lines = []
+body_start = 0
+for i, line in enumerate(lines):
+    s = line.strip()
+    if s:
+        desc_lines.append(s)
+    if s.startswith("Usage:"):
+        if s == "Usage:" and i + 1 < len(lines) and lines[i + 1].strip():
+            desc_lines.append(lines[i + 1].strip())
+            body_start = i + 2
+        else:
+            body_start = i + 1
+        break
+desc = " ".join(desc_lines) if desc_lines else "agent-browser CLI"
+body = "\n".join(lines[body_start:]).strip()
+print("---")
+print("name: agent-browser")
+print(f"description: {json.dumps(desc, ensure_ascii=False)}")
+print("allowed-tools: Bash(agent-browser:*)")
+print("hidden: true")
+print("---")
+print()
+print(body)
+PYEOF
+      '';
+      ancuBuild = pkgs.callPackage ./pkgs/pi-stack/ancu-build.nix {
+        inherit rea exaCli imgRead agentBrowserSkill;
+        pi-coding-agent = piCodingAgent;
+        extraExtensions = [ "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" ];
+        defaultModel = "cliproxyapi/gemini-helium-pool:high";
+        optchatBranchMemory = piStack.optchatBranchMemory;
       };
       cliproxyapiCore = pkgs.callPackage ./pkgs/easycliproxyapi-web/core.nix {};
       cpaPluginAistudio2api = pkgs.callPackage ./pkgs/easycliproxyapi-web/plugins/aistudio2api.nix {};
@@ -56,14 +92,17 @@
           cpaPluginGeminiWeb2api
         ];
       };
+      isWsl = ((import ./host.nix {}).portable.platform or "wsl") == "wsl";
     in {
       nixosConfigurations.nixos = nixpkgs.lib.nixosSystem {
         inherit system;
         specialArgs = { inherit inputs; };
-        modules = [
-          nixos-wsl.nixosModules.default
-          ./configuration.nix
-        ];
+        modules =
+          nixpkgs.lib.optionals isWsl [
+            nixos-wsl.nixosModules.default
+            ./modules/wsl
+          ]
+          ++ [ ./configuration.nix ];
       };
 
       checks.${system} = {
@@ -74,20 +113,16 @@
           python3 -B -m unittest discover -s ${self}/tests -v
           touch "$out"
         '';
-        spec-kit = import ./spec-kit/check.nix {
-          inherit pkgs;
-          inherit (pkgs) lib;
-        };
       };
 
       packages.${system} = {
-        prime-agent = primeAgent;
         pi-cliproxyapi-provider = cliproxyProvider;
         gemini-app2api = geminiApp;
         freehand = freehand;
         rea = rea;
         exa-cli = exaCli;
         img-read = imgRead;
+        ancu-build = ancuBuild;
         pi-coding-agent = piCodingAgent;
         pi-web = piWeb;
         pi-optchat = piOptchat;

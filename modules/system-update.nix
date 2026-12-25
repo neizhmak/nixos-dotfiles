@@ -58,10 +58,11 @@ USAGE
       fi
     fi
 
-    # Configure local Windows proxy if reachable while preserving NO_PROXY
-    if ${pkgs.curl}/bin/curl -sf -m 1 http://127.0.0.1:10809 >/dev/null 2>&1 || \
-       ${pkgs.bash}/bin/bash -c 'echo >/dev/tcp/127.0.0.1/10809' 2>/dev/null; then
-      export HTTPS_PROXY="''${HTTPS_PROXY:-http://127.0.0.1:10809}"
+    ${lib.optionalString (config.portable.proxyUrl != null)  ''
+    # Configure configured local proxy if reachable while preserving NO_PROXY
+    if ${pkgs.curl}/bin/curl -sf -m 1 ${lib.escapeShellArg config.portable.proxyUrl} >/dev/null 2>&1 || \
+       ${pkgs.curl}/bin/curl -sS -m 1 ${lib.escapeShellArg config.portable.proxyUrl} >/dev/null 2>&1; then
+      export HTTPS_PROXY="''${HTTPS_PROXY:-${config.portable.proxyUrl}}"
       export HTTP_PROXY="''${HTTP_PROXY:-$HTTPS_PROXY}"
       export NO_PROXY="localhost,127.0.0.1,::1,100.*,192.168.*"
       export https_proxy="$HTTPS_PROXY"
@@ -69,6 +70,7 @@ USAGE
       export no_proxy="$NO_PROXY"
       export NODE_USE_ENV_PROXY=1
     fi
+    ''}
 
     export PATH="${lib.makeBinPath [
       pkgs.nix
@@ -76,6 +78,10 @@ USAGE
       pkgs.nix-update
       pkgs.prefetch-npm-deps
       pkgs.nodejs_24
+      pkgs.curl
+      pkgs.jq
+      pkgs.gnutar
+      pkgs.gzip
       pkgs.git
       pkgs.coreutils
       pkgs.gnugrep
@@ -111,22 +117,129 @@ USAGE
       rm -rf "$backup_dir"
     }
 
+    # Update an npm tarball buildNpmPackage with a vendored package-lock.json and npmDepsHash.
+    # Safely skips when already latest, and rolls back default.nix + package-lock.json on any failure.
+    update_npm_lock_pkg() {
+      local attr="$1"
+      local npm_pkg="$2"
+      local pkg_dir="$3"
+      local nix_file="$FLAKE_DIR/$pkg_dir/default.nix"
+      local lock_file="$FLAKE_DIR/$pkg_dir/package-lock.json"
+
+      local current latest tar_url tgz src_hash npm_deps_hash backup_dir workdir
+      current=$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$nix_file" | head -n 1)
+      if [ -z "$current" ]; then
+        echo "[system-update] Warning: could not parse current version in $nix_file" >&2
+        return 0
+      fi
+
+      echo "[system-update] Checking npm package: $attr ($npm_pkg, current=$current)"
+      local meta
+      if ! meta=$(curl -fsSL -m 20 "https://registry.npmjs.org/$npm_pkg/latest"); then
+        echo "[system-update] Warning: failed to query npm registry for '$npm_pkg', keeping $current" >&2
+        return 0
+      fi
+      latest=$(printf '%s' "$meta" | jq -r '.version // empty')
+      tar_url=$(printf '%s' "$meta" | jq -r '.dist.tarball // empty')
+      if [ -z "$latest" ] || [ -z "$tar_url" ]; then
+        echo "[system-update] Warning: incomplete npm metadata for '$npm_pkg', keeping $current" >&2
+        return 0
+      fi
+      if [ "$latest" = "$current" ]; then
+        echo "[system-update] $attr is already up to date ($current)."
+        return 0
+      fi
+
+      echo "[system-update] Updating $attr: $current -> $latest"
+      backup_dir=$(mktemp -d)
+      workdir=$(mktemp -d)
+      cp -a "$nix_file" "$backup_dir/default.nix"
+      cp -a "$lock_file" "$backup_dir/package-lock.json"
+
+      restore_and_cleanup() {
+        cp -a "$backup_dir/default.nix" "$nix_file"
+        cp -a "$backup_dir/package-lock.json" "$lock_file"
+        rm -rf "$backup_dir" "$workdir"
+      }
+
+      tgz="$workdir/pkg.tgz"
+      if ! curl -fsSL -m 60 "$tar_url" -o "$tgz"; then
+        echo "[system-update] Warning: failed to download $tar_url, restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      if ! src_hash=$(nix hash file --sri --type sha256 "$tgz"); then
+        echo "[system-update] Warning: failed to compute src hash for '$attr', restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      mkdir -p "$workdir/pkg"
+      if ! tar -xzf "$tgz" --strip-components=1 -C "$workdir/pkg"; then
+        echo "[system-update] Warning: failed to extract tarball for '$attr', restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      if ! (cd "$workdir/pkg" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null 2>&1); then
+        echo "[system-update] Warning: failed to regenerate package-lock.json for '$attr', restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      if ! npm_deps_hash=$(prefetch-npm-deps "$workdir/pkg/package-lock.json" 2>/dev/null | tail -n 1); then
+        echo "[system-update] Warning: prefetch-npm-deps failed for '$attr', restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      if [ -z "$npm_deps_hash" ]; then
+        echo "[system-update] Warning: empty npmDepsHash for '$attr', restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      cp "$workdir/pkg/package-lock.json" "$lock_file"
+      ${pkgs.python3}/bin/python3 - "$nix_file" "$latest" "$src_hash" "$npm_deps_hash" << 'PYEOF'
+import re, sys
+path, version, src_hash, deps_hash = sys.argv[1:5]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+text, n1 = re.subn(r'^([ \t]*version[ \t]*=[ \t]*")[^"]+(".*)', lambda m: m.group(1) + version + m.group(2), text, count=1, flags=re.M)
+text, n2 = re.subn(r'^([ \t]*hash[ \t]*=[ \t]*")[^"]+(".*)', lambda m: m.group(1) + src_hash + m.group(2), text, count=1, flags=re.M)
+text, n3 = re.subn(r'^([ \t]*npmDepsHash[ \t]*=[ \t]*")[^"]+(".*)', lambda m: m.group(1) + deps_hash + m.group(2), text, count=1, flags=re.M)
+if (n1, n2, n3) != (1, 1, 1):
+    sys.exit(f"Unexpected substitution counts for {path}: {(n1, n2, n3)}")
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
+
+      if ! nix build --no-link "$FLAKE_DIR#$attr"; then
+        echo "[system-update] Warning: build failed for '$attr@$latest', restoring $current" >&2
+        restore_and_cleanup
+        return 0
+      fi
+
+      echo "[system-update] Successfully updated $attr to $latest"
+      rm -rf "$backup_dir" "$workdir"
+    }
+
     if [ "$DO_UPDATE" -eq 1 ]; then
       for input in nixpkgs nixpkgs-stable nixos-wsl flake-compat; do
         update_flake_input "$input"
       done
 
-      EXTRA_UPDATE_ARGS=(--use-github-releases)
-      update_pkg "prime-agent" "pkgs/prime-agent/default.nix"
-
       EXTRA_UPDATE_ARGS=()
       update_pkg "pi-cliproxyapi-provider" "pkgs/pi-cliproxyapi-provider/default.nix"
       update_pkg "freehand" "pkgs/freehand.nix"
-      update_pkg "rea" "pkgs/rea.nix"
+      update_pkg "rea" "pkgs/pi-stack/rea.nix"
       update_pkg "pi-optchat" "pkgs/pi-stack/optchat.nix"
+      update_npm_lock_pkg "pi-coding-agent" "@earendil-works/pi-coding-agent" "pkgs/pi-stack/pi-coding-agent"
+      update_npm_lock_pkg "pi-web" "@agegr/pi-web" "pkgs/pi-stack/pi-web"
 
       EXTRA_UPDATE_ARGS=(--use-github-releases)
-      update_pkg "exa-cli" "pkgs/exa-cli.nix"
+      update_pkg "exa-cli" "pkgs/pi-stack/exa-cli.nix"
       update_pkg "gemini-app2api" "pkgs/gemini-app2api.nix"
       update_pkg "cliproxyapi-core" "pkgs/easycliproxyapi-web/core.nix"
       update_pkg "cpa-plugin-aistudio2api" "pkgs/easycliproxyapi-web/plugins/aistudio2api.nix"
@@ -139,7 +252,6 @@ USAGE
     nix build --no-link \
       "$FLAKE_DIR#nixosConfigurations.$FLAKE_TARGET.config.system.build.toplevel" \
       "$FLAKE_DIR#checks.$SYSTEM.helpers" \
-      "$FLAKE_DIR#checks.$SYSTEM.spec-kit"
 
     if [ "$MODE" = "check" ]; then
       echo "[system-update] Candidate build and checks passed (--check-only)."
