@@ -4,7 +4,7 @@
  * even when stdout is truncated.
  */
 
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -12,13 +12,16 @@ import { createBashToolDefinition, type ExtensionAPI } from "@earendil-works/pi-
 
 const ALLOWED_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const MAX_QUEUED_IMAGES = 16;
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 
 interface QueuedImageEntry {
   mimeType?: string;
   data?: string;
+  path?: string;
+  bytes?: number;
 }
 
-function consumeQueuedImages(queueFile: string): Array<{ type: "image"; mimeType: string; data: string }> {
+export function consumeQueuedImages(queueFile: string): Array<{ type: "image"; mimeType: string; data: string }> {
   if (!existsSync(queueFile)) return [];
   const images: Array<{ type: "image"; mimeType: string; data: string }> = [];
   try {
@@ -29,17 +32,24 @@ function consumeQueuedImages(queueFile: string): Array<{ type: "image"; mimeType
       if (images.length >= MAX_QUEUED_IMAGES) break;
       try {
         const entry = JSON.parse(trimmed) as QueuedImageEntry;
-        if (
-          entry &&
-          typeof entry.mimeType === "string" &&
-          ALLOWED_MIMES.has(entry.mimeType) &&
-          typeof entry.data === "string" &&
-          entry.data.length > 0
-        ) {
+        if (!entry || typeof entry.mimeType !== "string" || !ALLOWED_MIMES.has(entry.mimeType)) {
+          continue;
+        }
+        if (typeof entry.data === "string" && entry.data.length > 0) {
           images.push({ type: "image", mimeType: entry.mimeType, data: entry.data });
+          continue;
+        }
+        if (typeof entry.path === "string" && entry.path.length > 0 && existsSync(entry.path)) {
+          const st = statSync(entry.path);
+          if (st.isFile() && st.size > 0 && st.size <= MAX_IMAGE_BYTES) {
+            const data = readFileSync(entry.path).toString("base64");
+            if (data.length > 0) {
+              images.push({ type: "image", mimeType: entry.mimeType, data });
+            }
+          }
         }
       } catch {
-        // Ignore malformed queue lines
+        // Ignore malformed or unreadable queue lines
       }
     }
   } catch {
