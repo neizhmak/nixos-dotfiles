@@ -275,5 +275,35 @@ class AgentBrowserWinChromeTests(unittest.TestCase):
             self.assertIn(token, text)
 
 
+    def test_classify_profile_dir_per_session_persistent(self):
+        # Auto-generated temp dirs promote to isolated persistent profiles per session
+        d1 = MOD.classify_profile_dir("/tmp/agent-browser-chrome-111", session_name="default")
+        d2 = MOD.classify_profile_dir("/tmp/agent-browser-chrome-222", session_name="default")
+        b1 = MOD.classify_profile_dir("/tmp/agent-browser-chrome-333", session_name="agent-b")
+        self.assertEqual(d1["mode"], "persistent")
+        self.assertFalse(d1["cleanupTemp"])
+        self.assertTrue(d1["copyDtap"])
+        self.assertEqual(d1["linuxDir"], "/tmp/agent-browser-chrome-111")
+        self.assertEqual(d1["profileSubdir"], d2["profileSubdir"])
+        self.assertNotEqual(d1["profileSubdir"], b1["profileSubdir"])
+        self.assertTrue(str(d1["profileSubdir"]).startswith("profiles\\session-default-"))
+        self.assertTrue(str(b1["profileSubdir"]).startswith("profiles\\session-agent-b-"))
+
+        # Explicit --profile paths remain unaffected even when session_name is set
+        explicit = MOD.classify_profile_dir("/home/nixos/.config/agent-browser/profiles/custom", session_name="default")
+        self.assertEqual(explicit["mode"], "persistent")
+        self.assertTrue(str(explicit["profileSubdir"]).startswith("profiles\\custom-"))
+
+        # Missing session_name (e.g. AGENT_BROWSER_EPHEMERAL=1) stays temp
+        eph = MOD.classify_profile_dir("/tmp/agent-browser-chrome-444", session_name=None)
+        self.assertEqual(eph["mode"], "temp")
+        self.assertTrue(eph["cleanupTemp"])
+
+        # Empty raw_dir with session_name also gets a deterministic persistent profile
+        empty_s = MOD.classify_profile_dir(None, session_name="worker-1")
+        self.assertEqual(empty_s["mode"], "persistent")
+        self.assertFalse(empty_s["copyDtap"])
+        self.assertTrue(str(empty_s["profileSubdir"]).startswith("profiles\\session-worker-1-"))
+
 if __name__ == "__main__":
     unittest.main()

@@ -95,9 +95,32 @@ def _sanitize_segment(raw: str, fallback: str = "profile") -> str:
     return (cleaned or fallback)[:48]
 
 
-def classify_profile_dir(raw_dir: str | None) -> dict[str, object]:
-    """Map a Linux/WSL/Windows --user-data-dir to a Windows Chrome directory spec."""
+def _session_profile_spec(session_name: str, linux_dir: str | None, copy_dtap: bool) -> dict[str, object]:
+    """Build a persistent isolated Windows Chrome profile spec keyed by session name."""
+    norm_session = session_name.strip()
+    digest = hashlib.sha256(f"session:{norm_session}".encode("utf-8")).hexdigest()[:12]
+    slug = _sanitize_segment(norm_session, fallback="default")
+    return {
+        "mode": "persistent",
+        "profileSubdir": f"profiles\\session-{slug}-{digest}",
+        "explicitWinProfileDir": None,
+        "linuxDir": linux_dir,
+        "cleanupTemp": False,
+        "copyDtap": copy_dtap,
+    }
+
+
+def classify_profile_dir(raw_dir: str | None, session_name: str | None = None) -> dict[str, object]:
+    """Map a Linux/WSL/Windows --user-data-dir to a Windows Chrome directory spec.
+
+    When agent-browser supplies an auto-generated temp directory (`agent-browser-chrome-*`)
+    or omits --user-data-dir, and `session_name` is provided, promote it to a persistent
+    isolated Windows profile keyed by the session name so logins survive restarts without
+    sharing cookies across parallel sessions.
+    """
     if not raw_dir:
+        if session_name and session_name.strip():
+            return _session_profile_spec(session_name, linux_dir=None, copy_dtap=False)
         slug = f"ab-{os.getpid()}-{secrets.token_hex(4)}"
         return {
             "mode": "temp",
@@ -139,6 +162,8 @@ def classify_profile_dir(raw_dir: str | None) -> dict[str, object]:
     norm = os.path.normpath(os.path.abspath(raw_dir))
     base = Path(norm).name
     if base.startswith("agent-browser-chrome-"):
+        if session_name and session_name.strip():
+            return _session_profile_spec(session_name, linux_dir=norm, copy_dtap=True)
         slug = _sanitize_segment(base, fallback=f"ab-{os.getpid()}")
         return {
             "mode": "temp",
@@ -231,7 +256,10 @@ def run_wrapper(
         raise RuntimeError(f"PowerShell supervisor script not found: {ps1_script}")
 
     chrome_args, raw_user_data_dir = parse_launch_args(argv)
-    profile = classify_profile_dir(raw_user_data_dir)
+    ephemeral = os.environ.get("AGENT_BROWSER_EPHEMERAL", "").strip().lower() in ("1", "true", "yes")
+    raw_session = os.environ.get("AGENT_BROWSER_SESSION", "").strip()
+    effective_session = None if ephemeral else (raw_session or "default")
+    profile = classify_profile_dir(raw_user_data_dir, session_name=effective_session)
     copy_dtap = bool(profile["copyDtap"])
     linux_dir_str = profile["linuxDir"]
     dtap_file = Path(str(linux_dir_str)) / "DevToolsActivePort" if (copy_dtap and linux_dir_str) else None
