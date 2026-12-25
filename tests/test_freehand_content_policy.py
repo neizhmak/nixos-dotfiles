@@ -72,13 +72,17 @@ class FreehandContentPolicyContinueTests(unittest.TestCase):
                 p.chmod(p.stat().st_mode | 0o200)
             agent_py = pkg_copy / "runtime" / "agent.py"
 
-            res = subprocess.run(
-                [sys.executable, str(PATCH_SCRIPT), str(agent_py)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, res.stderr)
+            # Installed /nix/store/freehand-ai is already patched during Nix build;
+            # only run PATCH_SCRIPT when testing against an unpatched copy.
+            agent_text = agent_py.read_text(encoding="utf-8")
+            if "def is_content_policy_other(" not in agent_text:
+                res = subprocess.run(
+                    [sys.executable, str(PATCH_SCRIPT), str(agent_py)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
 
             sess_dir = tmp / "sess_ok"
             sess_dir.mkdir()
