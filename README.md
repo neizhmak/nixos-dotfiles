@@ -19,7 +19,7 @@ Declarative NixOS flake (`x86_64-linux`) running local AI/proxy/dev services wit
   - `system-update.nix` — `nixos-rebuild-latest` pipeline and daily timer.
   - `wsl/` — WSL-only config (`windows-autostart.nix`, `wsl-stability.nix`, `wsl-tuning.nix` zram/memory trim, `agent-browser.nix` Windows Chrome CDP).
 - `pkgs/` — custom packages:
-  - `easycliproxyapi-web/` — core + plugins (`aistudio2api`, `freetier`, `gemini-web2api`).
+  - `easycliproxyapi-web/` — core + plugins (`aistudio2api`).
   - `pi-stack/` — `pi-coding-agent`, `pi-web`, `optchat`, `optchat-branch-memory`, `gui`, `extensions/`, `rea`, `exa-cli`, `img-read`, `ancu-build`, `wrapped.nix`, and `module.nix`.
   - `pi-cliproxyapi-provider/`, `gemini-app2api.nix`, `freehand.nix` (+ policy/history scripts).
 - `scripts/` — runtime proxies, `zero-downtime-proxy-supervisor.mjs`, rollover scripts, credential/Tailscale helpers, and `scripts/wsl/` PowerShell/Python helpers.

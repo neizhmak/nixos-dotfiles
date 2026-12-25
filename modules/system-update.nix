@@ -249,8 +249,6 @@ PYEOF
         update_pkg "cliproxyapi-core" "pkgs/easycliproxyapi-web/core.nix"
       fi
       update_pkg "cpa-plugin-aistudio2api" "pkgs/easycliproxyapi-web/plugins/aistudio2api.nix"
-      update_pkg "cpa-plugin-freetier" "pkgs/easycliproxyapi-web/plugins/freetier.nix"
-      update_pkg "cpa-plugin-gemini-web2api" "pkgs/easycliproxyapi-web/plugins/gemini-web2api.nix"
       update_pkg "easycliproxyapi-web" "pkgs/easycliproxyapi-web/default.nix"
     fi
 

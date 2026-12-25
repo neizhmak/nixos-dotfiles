@@ -82,14 +82,10 @@ PYEOF
       };
       cliproxyapiCore = pkgs.callPackage ./pkgs/easycliproxyapi-web/core.nix {};
       cpaPluginAistudio2api = pkgs.callPackage ./pkgs/easycliproxyapi-web/plugins/aistudio2api.nix {};
-      cpaPluginFreetier = pkgs.callPackage ./pkgs/easycliproxyapi-web/plugins/freetier.nix {};
-      cpaPluginGeminiWeb2api = pkgs.callPackage ./pkgs/easycliproxyapi-web/plugins/gemini-web2api.nix {};
       easycliproxyapiWeb = pkgs.callPackage ./pkgs/easycliproxyapi-web {
         core = cliproxyapiCore;
         plugins = [
           cpaPluginAistudio2api
-          cpaPluginFreetier
-          cpaPluginGeminiWeb2api
         ];
       };
       isWsl = ((import ./host.nix {}).portable.platform or "wsl") == "wsl";
@@ -130,8 +126,6 @@ PYEOF
         pi-stack-wrapped = piStackWrapped;
         cliproxyapi-core = cliproxyapiCore;
         cpa-plugin-aistudio2api = cpaPluginAistudio2api;
-        cpa-plugin-freetier = cpaPluginFreetier;
-        cpa-plugin-gemini-web2api = cpaPluginGeminiWeb2api;
         easycliproxyapi-web = easycliproxyapiWeb;
         default = easycliproxyapiWeb;
       };

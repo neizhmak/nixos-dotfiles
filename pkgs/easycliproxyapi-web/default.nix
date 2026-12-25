@@ -9,8 +9,6 @@
   core ? callPackage ./core.nix {},
   plugins ? [
     (callPackage ./plugins/aistudio2api.nix {})
-    (callPackage ./plugins/freetier.nix {})
-    (callPackage ./plugins/gemini-web2api.nix {})
   ],
 }:
 

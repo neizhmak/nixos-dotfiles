@@ -29,7 +29,7 @@ buildGoModule rec {
     ./patches/antigravity-allow-multi-failover.patch
   ];
 
-  # CGO_ENABLED=1 is required to load native .so plugins (aistudio2api, freetier, gemini-web2api)
+  # CGO_ENABLED=1 is required to load native .so plugins (aistudio2api)
   env.CGO_ENABLED = "1";
 
   subPackages = [ "cmd/server" ];

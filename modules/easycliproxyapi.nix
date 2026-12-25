@@ -331,7 +331,14 @@ let
       fi
     done
 
-    # Keep native Linux plugin .so binaries synchronized with Nix store.
+    # Keep native Linux plugin .so binaries strictly synchronized with Nix store
+    # (removes both stale versions and deleted plugins).
+    for existing_so in "$data_dir/cpa-core/plugins/linux/amd64"/*.so; do
+      [ -e "$existing_so" ] || continue
+      if [ ! -e "$pkg_share/plugins/linux/amd64/$(basename "$existing_so")" ]; then
+        rm -f "$existing_so"
+      fi
+    done
     for so_src in "$pkg_share/plugins/linux/amd64"/*.so; do
       [ -e "$so_src" ] || continue
       base_so="$(basename "$so_src")"
@@ -444,8 +451,6 @@ in
       type = lib.types.attrsOf lib.types.bool;
       default = {
         aistudio2api = true;
-        freetier = false;
-        gemini-web2api = true;
       };
       description = "Declarative enable/disable flags for bundled native CLIProxyAPI plugins.";
     };
