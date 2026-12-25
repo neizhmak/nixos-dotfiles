@@ -652,11 +652,82 @@ export function normalizeCustomMessage(content: unknown, rawTimestamp?: number |
   };
 }
 
-function getSystemPromptFromMessages(canonical: readonly AnyMessage[], fallback: string): AnyMessage {
-  for (let i = canonical.length - 1; i >= 0; i--) {
-    if (canonical[i].role === "system") return canonical[i];
+function extractSystemText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+    .map((b: any) => b.text)
+    .join("");
+}
+
+/**
+ * Merge all `role: "system"` transcript entries in order into a single head message.
+ * Pi emits partial delta system messages mid-session (e.g. only `sections: { model }`
+ * after a model switch, without `preamble`/`skills`/`cwd` or `toolsAdded`). Taking only
+ * the last system message drops all previously added tools and instructions.
+ */
+export function getSystemPromptFromMessages(canonical: readonly AnyMessage[], fallback: string): AnyMessage {
+  const sysMsgs = canonical.filter((m): m is AnyMessage => Boolean(m) && m.role === "system");
+  if (sysMsgs.length === 0) {
+    return { role: "system", content: fallback, timestamp: 0 };
   }
-  return { role: "system", content: fallback, timestamp: 0 };
+  if (sysMsgs.length === 1) {
+    return sysMsgs[0];
+  }
+
+  const contentParts: string[] = [];
+  const sections = new Map<string, string>();
+  const toolsMap = new Map<string, any>();
+  let hasSections = false;
+  let timestamp = 0;
+
+  for (const raw of sysMsgs) {
+    const msg = raw as any;
+    const text = extractSystemText(msg.content);
+    if (text.trim()) {
+      contentParts.push(text);
+    }
+    if (msg.sections && typeof msg.sections === "object") {
+      hasSections = true;
+      for (const [k, v] of Object.entries(msg.sections)) {
+        if (v === null || v === undefined) {
+          sections.delete(k);
+        } else if (typeof v === "string") {
+          sections.set(k, v);
+        }
+      }
+    }
+    if (Array.isArray(msg.toolsRemoved)) {
+      for (const t of msg.toolsRemoved) {
+        const name = typeof t === "string" ? t : t?.name;
+        if (typeof name === "string") toolsMap.delete(name);
+      }
+    }
+    if (Array.isArray(msg.toolsAdded)) {
+      for (const t of msg.toolsAdded) {
+        if (t && typeof t === "object" && typeof t.name === "string") {
+          toolsMap.set(t.name, t);
+        }
+      }
+    }
+    if (typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)) {
+      timestamp = msg.timestamp;
+    }
+  }
+
+  const merged: Record<string, any> = {
+    role: "system",
+    content: contentParts.join("\n\n"),
+    timestamp,
+  };
+  if (hasSections && sections.size > 0) {
+    merged.sections = Object.fromEntries(sections);
+  }
+  if (toolsMap.size > 0) {
+    merged.toolsAdded = [...toolsMap.values()];
+  }
+  return merged as AnyMessage;
 }
 
 function isBranchMemoryDisabledForCwd(): boolean {

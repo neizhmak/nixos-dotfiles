@@ -37,7 +37,8 @@ fs.copyFileSync("/etc/nixos/pkgs/pi-stack/extensions/optchat-branch-memory/index
 const { Memory, VIEW, memoryTools, searchTool } = await import(
   path.join(nm, "pi-optchat", "dist", "core", "index.js")
 );
-const { default: optchatBranchMemory, MerkleTreeCache, MerkleBranchStore, extractBranchMessages, computePreviousExchange, isRetryStartEvent, isSkippedAssistantMessage, normalizeCustomMessage, splitBranchForRetry, waitForViewReady } = await import(extCopy);
+const { default: optchatBranchMemory, MerkleTreeCache, MerkleBranchStore, extractBranchMessages, computePreviousExchange, isRetryStartEvent, isSkippedAssistantMessage, normalizeCustomMessage, splitBranchForRetry,
+  getSystemPromptFromMessages, waitForViewReady } = await import(extCopy);
 
 test("MerkleBranchStore reuses 100% cached summary nodes on fork and side chat (btw), and only misses edited tail on Edit-from-here", async () => {
   const cacheDir = path.join(tmp, "cache");
@@ -584,5 +585,73 @@ test("extractBranchMessages, live syncNewCustomMessages, and splitBranchForRetry
   assert.deepEqual(
     reloaded.entries.map((e) => e.kind),
     ["user", "talk", "user", "tool", "echo", "user"],
+  );
+});
+
+test("getSystemPromptFromMessages merges mid-session system deltas without dropping sections or toolsAdded", () => {
+  const sys1 = {
+    role: "system",
+    content: "",
+    sections: {
+      preamble: "You are OptChat.",
+      skills: "skills list",
+      model: "<model>old</model>",
+      cwd: "/etc/nixos",
+    },
+    toolsAdded: [
+      { name: "bash", description: "run bash" },
+      { name: "date", description: "get date" },
+      { name: "zoom", description: "zoom memory" },
+    ],
+    timestamp: 100,
+  };
+  const user1 = { role: "user", content: [{ type: "text", text: "hi" }], timestamp: 101 };
+  const sys2 = {
+    role: "system",
+    content: "",
+    sections: {
+      model: "<model>app</model>",
+      skills: null,
+    },
+    toolsRemoved: [{ name: "date" }],
+    toolsAdded: [{ name: "bash", description: "run bash v2" }],
+    timestamp: 200,
+  };
+
+  // Single system message is returned untouched (reference equality)
+  assert.equal(getSystemPromptFromMessages([sys1, user1], "fallback"), sys1);
+
+  // Zero system messages falls back
+  assert.deepEqual(getSystemPromptFromMessages([user1], "fallback"), {
+    role: "system",
+    content: "fallback",
+    timestamp: 0,
+  });
+
+  // Multiple system messages merge sections (preserving order, deleting nulls) and tool deltas
+  const merged = getSystemPromptFromMessages([sys1, user1, sys2], "fallback");
+  assert.equal(merged.role, "system");
+  assert.equal(merged.timestamp, 200);
+  assert.deepEqual(Object.keys(merged.sections), ["preamble", "model", "cwd"]);
+  assert.equal(merged.sections.preamble, "You are OptChat.");
+  assert.equal(merged.sections.model, "<model>app</model>");
+  assert.equal(merged.sections.cwd, "/etc/nixos");
+  assert.deepEqual(merged.toolsAdded, [
+    { name: "bash", description: "run bash v2" },
+    { name: "zoom", description: "zoom memory" },
+  ]);
+
+  // Real-world model switch delta (only sections.model, no toolsAdded) keeps all initial tools & sections
+  const switchOnly = { role: "system", content: "", sections: { model: "<model>app</model>" }, timestamp: 300 };
+  const mergedSwitch = getSystemPromptFromMessages([sys1, user1, switchOnly], "fallback");
+  assert.deepEqual(mergedSwitch.sections, {
+    preamble: "You are OptChat.",
+    skills: "skills list",
+    model: "<model>app</model>",
+    cwd: "/etc/nixos",
+  });
+  assert.deepEqual(
+    mergedSwitch.toolsAdded.map((t) => t.name),
+    ["bash", "date", "zoom"],
   );
 });
