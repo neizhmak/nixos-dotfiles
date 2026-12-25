@@ -413,7 +413,7 @@ let
     "workbench.preferredDarkColorTheme" = "Dark 2026";
     "workbench.preferredLightColorTheme" = "Light 2026";
     "workbench.iconTheme" = "vs-minimal";
-    "workbench.activityBar.location" = "top";
+    "workbench.activityBar.location" = "hidden";
     "workbench.statusBar.visible" = false;
     "workbench.layoutControl.enabled" = false;
     "window.commandCenter" = false;
