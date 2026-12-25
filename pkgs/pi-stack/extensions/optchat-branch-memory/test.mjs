@@ -655,3 +655,29 @@ test("getSystemPromptFromMessages merges mid-session system deltas without dropp
     ["bash", "date", "zoom"],
   );
 });
+
+test("session_start handler initializes branch state without throwing ReferenceError", async () => {
+  const handlers = new Map();
+  const branch = [
+    { type: "message", id: "u1", timestamp: "2026-12-25T10:00:00.000Z", message: { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 } },
+    { type: "custom_message", id: "cm1", timestamp: "2026-12-25T10:00:01.000Z", customType: "goal-continue", content: "keep going", display: false },
+  ];
+  const pi = {
+    on: (name, fn) => handlers.set(name, fn),
+    registerTool: () => {},
+    getThinkingLevel: () => "low",
+    getActiveTools: () => [],
+    setActiveTools: () => {},
+    getAllTools: () => [],
+  };
+  const ctx = {
+    model: { provider: "cliproxyapi", id: "gemini-helium-pool", contextWindow: 1048576, input: ["text"] },
+    modelRegistry: {},
+    sessionManager: { getBranch: () => branch },
+    ui: { notify: () => {}, setWorkingMessage: () => {} },
+    getSystemPrompt: () => "sys",
+  };
+  optchatBranchMemory(pi);
+  assert.ok(handlers.has("session_start"));
+  await handlers.get("session_start")({}, ctx);
+});

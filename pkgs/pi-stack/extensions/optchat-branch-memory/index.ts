@@ -876,9 +876,10 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
 
   pi.on("session_start", async (_event, ctx) => {
     resetRunState(ctx);
+    const branch = ctx.sessionManager.getBranch();
     seedSeenCustomIds(branch);
     syncSearchTool();
-    ensureMemory(ctx.sessionManager.getBranch(), true);
+    ensureMemory(branch, true);
   });
 
   pi.on("model_select", (event, ctx) => {
