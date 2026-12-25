@@ -8,8 +8,6 @@
     sshPort = 2222;
     codePort = 18080;
     funnelPort = 443;
-    sshAuthorizedKeys = [
-      "ssh-ed25519 EXAMPLE_REMOVED_PUBLIC_KEY"
-    ];
+    sshAuthorizedKeys = [ ];
   };
 }
