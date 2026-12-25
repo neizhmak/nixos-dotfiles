@@ -3,6 +3,7 @@
   stdenvNoCC,
   fetchurl,
   gnutar,
+  python3,
   peerTree ? null,
 }:
 
@@ -15,7 +16,7 @@ stdenvNoCC.mkDerivation rec {
     hash = "sha256-vHP7Fp4PLWRC9FcByw4VYgWO27u6osjMOHyGYHcKjpw=";
   };
 
-  nativeBuildInputs = [ gnutar ];
+  nativeBuildInputs = [ gnutar python3 ];
   dontUnpack = true;
   dontBuild = true;
 
@@ -45,6 +46,34 @@ stdenvNoCC.mkDerivation rec {
     ''}
 
     tar -xzf "$src" --strip-components=1 -C "$destRoot/@router-for-me/pi-cliproxyapi-provider"
+
+    # Preserve upstream HTTP error status and real message on CLIProxyAPI responses
+    # instead of replacing every HTTP 429 JSON error with "You have hit your ChatGPT usage limit.".
+    python3 - "$destRoot/@router-for-me/pi-cliproxyapi-provider/extensions/codex-stream.ts" << 'PY_PATCH'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+anchor = "\tsrc = patchWebSocketTransport(src);"
+assert anchor in src, "patchWebSocketTransport anchor not found in codex-stream.ts"
+
+replacement_lines = [
+    anchor,
+    "",
+    "\t// Preserve real EasyCLIProxyAPI error message + HTTP status instead of fake ChatGPT 429 text.",
+    "\tconst codexThrowPattern = /throw new Error\\(info\\.friendlyMessage\\s*\\|\\|\\s*info\\.message\\);?/;",
+    "\tif (!codexThrowPattern.test(src)) {",
+    '\t\tthrow new Error("openai-codex-responses source no longer throws info.friendlyMessage || info.message");',
+    "\t}",
+    "\tsrc = src.replace(",
+    "\t\tcodexThrowPattern,",
+    '\t\t"throw new Error((() => { const detail = info.message || info.friendlyMessage || response.statusText || \\"Request failed\\"; const code = response.status; return code >= 400 && !String(detail).includes(\\"HTTP \\" + code) ? \\"HTTP \\" + code + \\": \\" + detail : detail; })());",',
+    "\t);",
+]
+
+p.write_text(src.replace(anchor, "\n".join(replacement_lines), 1), encoding="utf-8")
+PY_PATCH
 
     runHook postInstall
   '';

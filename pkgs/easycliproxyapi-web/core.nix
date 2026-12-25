@@ -9,11 +9,11 @@
 
 stdenv.mkDerivation rec {
   pname = "cliproxyapi-core";
-  version = "8.1.35";
+  version = "8.1.38";
 
   src = fetchurl {
     url = "https://github.com/router-for-me/CLIProxyAPI/releases/download/v${version}/CLIProxyAPI_${version}_linux_amd64.tar.gz";
-    hash = "sha256-nfv6V6g3+7REpK3grIplQylFb9BL08k4AKpntID5268=";
+    hash = "sha256-7Uc68uKg5vXMNjFtx8SoveY4g2ctRcSqRgU8gAa7mTo=";
   };
 
   sourceRoot = ".";

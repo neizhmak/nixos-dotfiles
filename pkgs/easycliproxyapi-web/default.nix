@@ -16,11 +16,11 @@
 
 stdenv.mkDerivation rec {
   pname = "easycliproxyapi-web";
-  version = "0.3.158";
+  version = "0.3.161";
 
   src = fetchurl {
     url = "https://github.com/router-for-me/EasyCLIProxyAPI/releases/download/v${version}/EasyCLIProxyAPI-web-v${version}-Linux-amd64.tar.gz";
-    hash = "sha256-kObEfF6yzHDtK9bZ12iqpojqZ2f+pfxyv/XA+M2r9i8=";
+    hash = "sha256-/jy4Vp20Dz0hf3iAo8h/FpR+x8kHgjEIpXSQy+L+mrA=";
   };
 
   nativeBuildInputs = [

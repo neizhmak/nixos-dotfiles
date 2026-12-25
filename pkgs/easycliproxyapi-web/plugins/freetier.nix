@@ -8,11 +8,11 @@
 
 stdenv.mkDerivation rec {
   pname = "cpa-plugin-freetier";
-  version = "0.1.85";
+  version = "0.1.86";
 
   src = fetchurl {
     url = "https://github.com/cxy2730/CLIProxyAPI-freetier2api-plugin/releases/download/v${version}/freetier_${version}_linux_amd64.zip";
-    hash = "sha256-bNS9FFoFnhYMdJoH0/yX3FcLZMDqns7iN/iGOseKMbQ=";
+    hash = "sha256-kiijyH82+xSz96fdevs/VC5IlAhRoU9TiRREM5KPs3U=";
   };
 
   nativeBuildInputs = [

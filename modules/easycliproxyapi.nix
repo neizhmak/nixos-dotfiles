@@ -1,12 +1,250 @@
-{ config, pkgs, lib, ... }:
+{ config, options, pkgs, lib, ... }:
 let
   cfg = config.portable;
   ecfg = cfg.easycliproxyapi;
   relayDomainsCsv = lib.concatStringsSep "," (cfg.antigravityRelay.domains or []);
+  geminiGatewayPort = if cfg ? geminiGateway then cfg.geminiGateway.port else 18989;
   ecpaPkg = pkgs.callPackage ../pkgs/easycliproxyapi-web {};
+  piCliproxyProvider = pkgs.callPackage ../pkgs/pi-cliproxyapi-provider {};
+  corePkg = ecpaPkg.passthru.core;
+  ecpaPython = pkgs.python3.withPackages (p: [ p.pyyaml p.tomli-w ]);
+
+  tomlFormat = pkgs.formats.toml {};
+  yamlFormat = pkgs.formats.yaml {};
+
   proxyScript = ../scripts/easycliproxyapi-proxy.mjs;
   supervisorScript = ../scripts/zero-downtime-proxy-supervisor.mjs;
   rolloverScript = ../scripts/easycliproxyapi-rollover.py;
+  reconcileScript = ../scripts/easycliproxyapi-reconcile-config.py;
+
+  pluginSpecs = map (p:
+    let
+      id = lib.removePrefix "cpa-plugin-" (p.pname or p.name);
+      enabled = ecfg.pluginEnabled.${id} or true;
+    in {
+      inherit id enabled;
+      version = p.version;
+      releaseTag = "v${p.version}";
+    }
+  ) ecpaPkg.passthru.plugins;
+
+  defaultWebuiSettings = {
+    locale = "en";
+    port = ecfg.backendCorePort;
+    allow-lan = false;
+    host = "127.0.0.1";
+    run-on-startup = true;
+    start-core-on-launch = true;
+    silent-start = true;
+    close-behavior = "minimize-to-tray";
+    default-terminal = "auto";
+    auth-dir = "../oauth";
+    debug = false;
+    commercial-mode = false;
+    logging-to-file = false;
+    logs-max-total-size-mb = 0;
+    error-logs-max-files = 10;
+    usage-statistics-enabled = true;
+    redis-usage-queue-retention-seconds = 60;
+    request-log = false;
+    plugins-enabled = true;
+    routing-strategy = "round-robin";
+    proxy-url = "";
+    download-source = "github";
+    prefer-gitcode-downloads = false;
+    routing-session-affinity = true;
+    routing-session-affinity-ttl = "";
+    disable-cooling = false;
+    request-retry = 3;
+    max-retry-credentials = 0;
+    max-retry-interval = 30;
+    streaming-bootstrap-retries = 0;
+    proxy-override = true;
+    auth-dir-user-selected = false;
+    transient-error-cooldown-seconds = 0;
+    update-channel = "stable";
+    auto-update = {
+      enabled = false;
+      update-app = false;
+      update-core = false;
+    };
+    webui = {
+      host = "127.0.0.1";
+      port = ecfg.backendCorePort;
+    };
+  };
+
+  defaultCoreSettings = {
+    config-version = 8;
+    models = {
+      catalog = "";
+      codex-catalog = "";
+      devin-catalog = "";
+    };
+    server = {
+      host = "127.0.0.1";
+      port = ecfg.backendCorePort;
+      trusted-proxies = [];
+      tls = {
+        enable = false;
+        cert = "";
+        key = "";
+      };
+      discovery = {
+        enabled = false;
+        service-type = "_ai-gateway._tcp";
+        subtypes = [
+          "_chat-completions"
+          "_responses"
+          "_messages"
+          "_generate-content"
+          "_interactions"
+        ];
+      };
+      commercial-mode = false;
+    };
+    routing = {
+      strategy = "round-robin";
+      session-affinity = true;
+      session-affinity-ttl = "";
+      session-affinity-subagents = false;
+      force-model-prefix = false;
+      cooldown = {
+        disable-cooling = false;
+        save-cooldown-status = false;
+        transient-error-cooldown-seconds = 0;
+      };
+      retry = {
+        request-retry = 3;
+        max-retry-credentials = 0;
+        max-retry-interval = 30;
+      };
+    };
+    client = {
+      codex = {
+        enable-apply-patch = false;
+        optimize-multi-agent-v2 = false;
+      };
+    };
+    plugins = {
+      enabled = true;
+      dir = "plugins";
+      store-sources = [
+        "https://raw.githubusercontent.com/stark-shadow/ecpa-plugins-store/main/registry.json"
+      ];
+    };
+    quota-exceeded = {
+      switch-project = true;
+      switch-preview-model = true;
+    };
+    requests = {
+      proxy-url = "";
+      passthrough-headers = false;
+      streaming = {
+        bootstrap-retries = 0;
+      };
+      nonstream-keepalive-interval = 0;
+    };
+    multimedia = {
+      disable-image-generation = false;
+      video-result-auth-cache-ttl = "3h";
+    };
+    observability = {
+      logs = {
+        request-log = false;
+        debug = false;
+        logging-to-file = false;
+        logs-max-total-size-mb = 0;
+        error-logs-max-files = 10;
+      };
+      pprof = {
+        enable = false;
+        addr = "127.0.0.1:8316";
+      };
+      usage = {
+        usage-statistics-enabled = true;
+        redis-usage-queue-retention-seconds = 60;
+      };
+    };
+    upstream = {
+      claude = {
+        disable-cloaking-model-list = false;
+        model-level-cooling = false;
+        disable-claude-cloak-mode = false;
+      };
+      xai = {
+        inject-x-search = false;
+      };
+      codex = {
+        disable-codex-cloaking = false;
+        stream-bootstrap-buffering = false;
+        stream-bootstrap-timeout = "0";
+        orphan-delegation-compatibility = false;
+        model-level-cooling = false;
+        response-steering = false;
+      };
+    };
+    credentials = {
+      concurrency = {
+        cpa-heartbeat-timeout = "3s";
+        cpa-cancel-bound = "5s";
+        reclaim-grace = "5s";
+        cleanup-interval = "5s";
+        release-flush-interval = "250ms";
+        release-max-backoff = "2s";
+        busy-retry-min = "250ms";
+        busy-retry-max = "1s";
+        max-limit = 1000000;
+      };
+      in-flight = {
+        snapshot-interval = "2s";
+        stale-after = "10s";
+        max-part-bytes = 262144;
+        max-part-count = 64;
+        max-revision-bytes = 16777216;
+        max-aggregate-groups = 100000;
+        max-details = 10000;
+        max-string-bytes = 256;
+        staging-retention = "1m";
+      };
+    };
+    management = {
+      allow-remote = true;
+      disable-control-panel = false;
+      panel-github-repository = "https://github.com/router-for-me/Cli-Proxy-API-Management-Center";
+    };
+    oauth = {
+      auth-dir = "../oauth";
+      providers = {
+        antigravity = {
+          antigravity-credits = true;
+        };
+        aistudio = {
+          ws-auth = true;
+        };
+        codex = {
+          live-media-relay = {
+            enabled = false;
+            max-sessions = 32;
+            disable-private-remote-ips = false;
+            public-ip = "";
+            udp-port-min = 0;
+            udp-port-max = 0;
+          };
+        };
+      };
+      model-alias = ecfg.oauthModelAliases;
+      settings = ecfg.oauthModelSettings;
+    };
+  };
+
+  effectiveWebuiSettings = lib.recursiveUpdate defaultWebuiSettings ecfg.webuiSettings;
+  effectiveCoreSettings = lib.recursiveUpdate defaultCoreSettings ecfg.coreSettings;
+
+  declarativeTomlFile = tomlFormat.generate "easycliproxyapi-config.toml" effectiveWebuiSettings;
+  declarativeYamlFile = yamlFormat.generate "cpa-core-config.yaml" effectiveCoreSettings;
+  pluginsJsonFile = pkgs.writeText "easycliproxyapi-plugins.json" (builtins.toJSON pluginSpecs);
+  providerOverridesJsonFile = pkgs.writeText "easycliproxyapi-provider-overrides.json" (builtins.toJSON ecfg.openaiProviderOverrides);
 
   proxySpecJson = builtins.toJSON {
     nodeBin = "${pkgs.nodejs_22}/bin/node";
@@ -61,13 +299,13 @@ let
     data_dir=${lib.escapeShellArg ecfg.dataDir}
     pass_file=${lib.escapeShellArg ecfg.passwordFile}
     pkg_share="${ecpaPkg}/share/easycliproxyapi-web"
-    backend_core_port="${toString ecfg.backendCorePort}"
+    core_version="${corePkg.version}"
     backend_web_port="${toString ecfg.backendWebPort}"
 
     mkdir -p "$data_dir" "$data_dir/cpa-core/plugins/linux/amd64"
     chmod 0700 "$data_dir"
 
-    # Keep bundled CLIProxyAPI core archive and native Linux plugins synchronized with Nix store
+    # Keep bundled CLIProxyAPI core archive, binary, and metadata synchronized with Nix store.
     for tar_src in "$pkg_share/cpa-core"/CLIProxyAPI_*_linux_amd64.tar.gz; do
       [ -e "$tar_src" ] || continue
       base_tar="$(basename "$tar_src")"
@@ -80,9 +318,20 @@ let
       if [ ! -f "$data_dir/cpa-core/$base_tar" ] || ! cmp -s "$tar_src" "$data_dir/cpa-core/$base_tar"; then
         cp -f "$tar_src" "$data_dir/cpa-core/$base_tar"
         chmod 0644 "$data_dir/cpa-core/$base_tar"
+        core_tmp=$(mktemp -d "$data_dir/cpa-core/.unpack.XXXXXX")
+        ${pkgs.gnutar}/bin/tar -xzf "$data_dir/cpa-core/$base_tar" -C "$core_tmp"
+        if [ -f "$core_tmp/cli-proxy-api" ]; then
+          chmod 0755 "$core_tmp/cli-proxy-api"
+          mv -f "$core_tmp/cli-proxy-api" "$data_dir/cpa-core/cli-proxy-api"
+        fi
+        rm -rf "$core_tmp"
+        printf 'v%s' "$core_version" > "$data_dir/cpa-core/cpa-gui-bundled-core-handled.txt"
+        printf '{"version":"v%s","assetName":"%s","installedAtUnix":%s}\n' \
+          "$core_version" "$base_tar" "$(date +%s)" > "$data_dir/cpa-core/cpa-gui-meta.json"
       fi
     done
 
+    # Keep native Linux plugin .so binaries synchronized with Nix store.
     for so_src in "$pkg_share/plugins/linux/amd64"/*.so; do
       [ -e "$so_src" ] || continue
       base_so="$(basename "$so_src")"
@@ -102,89 +351,17 @@ let
       fi
     done
 
-    # Ensure core binds internal backendCorePort so zero-downtime proxy keeps public corePort
-    ${pkgs.python3}/bin/python3 - "$data_dir" "$backend_core_port" << 'PY_PORT'
-import os, re, sys
-from pathlib import Path
+    # Reconcile declarative config.toml & cpa-core/config.yaml via real TOML/YAML parsers
+    # and validate config.yaml with `cli-proxy-api -check-config` before atomic replacement.
+    "${ecpaPython}/bin/python3" "${reconcileScript}" \
+      --data-dir "$data_dir" \
+      --declarative-toml "${declarativeTomlFile}" \
+      --declarative-yaml "${declarativeYamlFile}" \
+      --plugins-json "${pluginsJsonFile}" \
+      --provider-overrides-json "${providerOverridesJsonFile}" \
+      --cli-proxy-api "$data_dir/cpa-core/cli-proxy-api"
 
-data_dir = Path(sys.argv[1])
-port = int(sys.argv[2])
-
-toml_p = data_dir / "config.toml"
-if toml_p.is_file():
-    raw = toml_p.read_text(encoding="utf-8")
-    upd = re.sub(r"(?m)^(\s*port\s*=\s*)\d+", rf"\g<1>{port}", raw)
-    if upd != raw:
-        tmp = toml_p.with_name(f".config.toml.tmp.{os.getpid()}")
-        tmp.write_text(upd, encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, toml_p)
-
-installed_plugins = {}
-plugins_dir = data_dir / "cpa-core" / "plugins" / "linux" / "amd64"
-if plugins_dir.is_dir():
-    for so_f in sorted(plugins_dir.glob("*-v*.so")):
-        m_so = re.match(r"^([a-zA-Z0-9_-]+)-v([0-9][0-9A-Za-z._-]*)\.so$", so_f.name)
-        if m_so:
-            installed_plugins[m_so.group(1)] = m_so.group(2)
-
-yaml_p = data_dir / "cpa-core" / "config.yaml"
-if yaml_p.is_file():
-    lines = yaml_p.read_text(encoding="utf-8").splitlines()
-    out = []
-    in_server = False
-    in_plugins = False
-    in_configs = False
-    cur_plugin = None
-    in_store = False
-    changed = False
-    for line in lines:
-        if line and not line.lstrip().startswith("#"):
-            indent = len(line) - len(line.lstrip(" "))
-            if indent == 0:
-                in_server = line.startswith("server:")
-                in_plugins = line.startswith("plugins:")
-                in_configs = False
-                cur_plugin = None
-                in_store = False
-            elif in_plugins:
-                if indent == 2:
-                    in_configs = line.startswith("  configs:")
-                    cur_plugin = None
-                    in_store = False
-                elif in_configs:
-                    if indent == 4:
-                        m_pid = re.match(r"^    ([a-zA-Z0-9_-]+):\s*(?:#.*)?$", line)
-                        cur_plugin = m_pid.group(1) if m_pid else None
-                        in_store = False
-                    elif cur_plugin and indent == 6:
-                        in_store = line.startswith("      store:")
-        if in_server and re.match(r"^\s{2}port:\s*\d+", line):
-            new_line = re.sub(r"^(\s{2}port:\s*)\d+", rf"\g<1>{port}", line)
-            if new_line != line:
-                changed = True
-            out.append(new_line)
-        elif in_plugins and in_configs and cur_plugin in installed_plugins and in_store and re.match(r"^\s{8}version:\s*", line):
-            new_line = f"        version: {installed_plugins[cur_plugin]}"
-            if new_line != line:
-                changed = True
-            out.append(new_line)
-        elif in_plugins and in_configs and cur_plugin in installed_plugins and in_store and re.match(r"^\s{8}release-tag:\s*", line):
-            new_line = f"        release-tag: v{installed_plugins[cur_plugin]}"
-            if new_line != line:
-                changed = True
-            out.append(new_line)
-        else:
-            out.append(line)
-    if changed:
-        mode = yaml_p.stat().st_mode & 0o777
-        tmp = yaml_p.with_name(f".config.yaml.tmp.{os.getpid()}")
-        tmp.write_text("\n".join(out) + "\n", encoding="utf-8")
-        os.chmod(tmp, mode)
-        os.replace(tmp, yaml_p)
-PY_PORT
-
-    # Ensure WebUI password exists and apply --password only when needed so active sessions survive restarts
+    # Ensure WebUI password exists and apply --password only when needed so active sessions survive restarts.
     if [ ! -s "$pass_file" ]; then
       mkdir -p "$(dirname "$pass_file")"
       chmod 0700 "$(dirname "$pass_file")"
@@ -256,16 +433,146 @@ in
     dataDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/easycliproxyapi";
-      description = "Persistent state directory for EasyCLIProxyAPI config, OAuth credentials, plugins and usage DB.";
+      description = "Persistent state directory for EasyCLIProxyAPI OAuth credentials, secrets, plugins and usage DB.";
     };
     passwordFile = lib.mkOption {
       type = lib.types.str;
       default = "/home/${cfg.user}/.config/easycliproxyapi/web-password";
       description = "Path to plaintext password file used to initialize or reset EasyCLIProxyAPI WebUI login.";
     };
+    pluginEnabled = lib.mkOption {
+      type = lib.types.attrsOf lib.types.bool;
+      default = {
+        aistudio2api = true;
+        freetier = false;
+        gemini-web2api = true;
+      };
+      description = "Declarative enable/disable flags for bundled native CLIProxyAPI plugins.";
+    };
+    oauthModelAliases = lib.mkOption {
+      type = yamlFormat.type;
+      default = {
+        aistudio2api = [
+          {
+            name = "gemini-4-hydrogen";
+            alias = "gemini-hydrogen-pool";
+            fork = true;
+            force-mapping = true;
+          }
+          {
+            name = "gemini-helium";
+            alias = "gemini-helium-pool";
+            fork = true;
+            force-mapping = true;
+          }
+        ];
+        antigravity = [
+          {
+            name = "gemini-4-hydrogen";
+            alias = "gemini-hydrogen-pool";
+            display-name = "Gemini Hydrogen";
+            fork = true;
+            force-mapping = true;
+          }
+          {
+            name = "gemini-helium";
+            alias = "gemini-helium-pool";
+            display-name = "Gemini Helium";
+            fork = true;
+            force-mapping = true;
+          }
+        ];
+      };
+      description = "Declarative oauth.model-alias entries merged into cpa-core/config.yaml.";
+    };
+    oauthModelSettings = lib.mkOption {
+      type = yamlFormat.type;
+      default = {
+        aistudio2api = [
+          {
+            name = "gemini-4-hydrogen";
+            alias = "gemini-hydrogen-pool";
+            max-context-length = 1048576;
+          }
+          {
+            name = "gemini-helium";
+            alias = "gemini-helium-pool";
+            max-context-length = 1048576;
+          }
+        ];
+        antigravity = [
+          {
+            name = "gemini-4-hydrogen";
+            alias = "gemini-hydrogen-pool";
+            max-context-length = 1048576;
+          }
+          {
+            name = "gemini-helium";
+            alias = "gemini-helium-pool";
+            max-context-length = 1048576;
+          }
+        ];
+      };
+      description = "Declarative oauth.settings entries (e.g. max-context-length) merged into cpa-core/config.yaml.";
+    };
+    openaiProviderOverrides = lib.mkOption {
+      type = yamlFormat.type;
+      default = {
+        gemini-app2api = {
+          base-url = "http://127.0.0.1:${toString geminiGatewayPort}/v1";
+          disabled = false;
+          models = [
+            {
+              name = "gemini-neon";
+              max-context-length = 1048576;
+            }
+            {
+              name = "gemini-carbon";
+              max-context-length = 1048576;
+            }
+            {
+              name = "gemini-helium";
+              alias = "app";
+              max-context-length = 1048576;
+            }
+            {
+              name = "gemini-helium";
+              max-context-length = 1048576;
+            }
+            {
+              name = "gemini-auto";
+            }
+          ];
+        };
+      };
+      description = "Declarative non-secret overrides applied by provider name under api-keys.openai-compatibility (keys are preserved).";
+    };
+    webuiSettings = lib.mkOption {
+      type = tomlFormat.type;
+      default = {};
+      description = "Extra declarative overrides merged onto default config.toml settings (secrets and session keys are preserved).";
+    };
+    coreSettings = lib.mkOption {
+      type = yamlFormat.type;
+      default = {};
+      description = "Extra declarative overrides merged onto default cpa-core/config.yaml settings (secrets, server-id, and api-keys are preserved).";
+    };
   };
 
   config = lib.mkIf ecfg.enable {
+    # Wire CLIProxyAPI provider addon into pi-stack without coupling pi-stack to cliproxyapi.
+    services.pi-stack = lib.mkIf (options.services ? pi-stack) {
+      extraExtensions.pi-cliproxyapi-provider = "${piCliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider";
+      extraConfigFiles."cliproxyapi.json" = ../pkgs/pi-cliproxyapi-provider/cliproxyapi-template.json;
+      defaultSettings = {
+        defaultProvider = "cliproxyapi";
+        defaultModel = "gemini-helium-pool";
+      };
+      defaultModel = lib.mkDefault "cliproxyapi/gemini-helium-pool:high";
+      refreshCacheFiles = [ "cliproxyapi-models.json" ];
+      afterUnits = [ "easycliproxyapi-proxy.socket" ];
+    };
+
     environment.systemPackages = [
       ecpaPkg
       ecpaPassword
@@ -273,6 +580,8 @@ in
 
     environment.etc."easycliproxyapi/desired-unit-id".text = desiredUnitId;
     environment.etc."easycliproxyapi/proxy-spec.json".text = proxySpecJson;
+    environment.etc."easycliproxyapi/declarative-config.toml".source = declarativeTomlFile;
+    environment.etc."easycliproxyapi/declarative-core-config.yaml".source = declarativeYamlFile;
 
     system.activationScripts.easycliproxyapiSetup = {
       deps = [ "users" ];
@@ -334,7 +643,6 @@ in
         pkgs.diffutils
         pkgs.gnutar
         pkgs.gzip
-        pkgs.python3
       ];
       environment = {
         HOME = "/home/${cfg.user}";
@@ -343,13 +651,14 @@ in
         ECPA_WEB_HOST = "127.0.0.1";
         ECPA_WEB_PORT = toString ecfg.backendWebPort;
         ECPA_WEB_TRUST_PROXY = "1";
-        HTTP_PROXY = "http://127.0.0.1:10809";
-        HTTPS_PROXY = "http://127.0.0.1:10809";
         NO_PROXY = "localhost,127.0.0.1,::1,100.*,192.168.*,${relayDomainsCsv}";
-        http_proxy = "http://127.0.0.1:10809";
-        https_proxy = "http://127.0.0.1:10809";
         no_proxy = "localhost,127.0.0.1,::1,100.*,192.168.*,${relayDomainsCsv}";
         SSL_CERT_FILE = "/etc/ssl/certs/ca-bundle.crt";
+      } // lib.optionalAttrs (cfg.proxyUrl != null) {
+        HTTP_PROXY = cfg.proxyUrl;
+        HTTPS_PROXY = cfg.proxyUrl;
+        http_proxy = cfg.proxyUrl;
+        https_proxy = cfg.proxyUrl;
       };
       serviceConfig = {
         Type = "simple";
@@ -384,7 +693,6 @@ in
         Unit = "easycliproxyapi-rollover.service";
       };
     };
-
 
     system.activationScripts.easycliproxyapiProxySocketMigration = {
       deps = [ "etc" ];
