@@ -3,7 +3,7 @@ let
   cfg = config.portable;
   relayDomainsCsv = lib.concatStringsSep "," (cfg.antigravityRelay.domains or []);
   freehandPkg = pkgs.callPackage ../pkgs/freehand.nix {};
-  reaPkg = pkgs.callPackage ../pkgs/rea.nix {};
+  reaPkg = pkgs.callPackage ../pkgs/pi-stack/rea.nix { proxyUrl = cfg.proxyUrl; };
   proxyScript = ../scripts/freehand-web-proxy.js;
   supervisorScript = ../scripts/zero-downtime-proxy-supervisor.mjs;
   rolloverScript = ../scripts/freehand-web-rollover.py;
@@ -26,13 +26,17 @@ let
       FREEHAND_TOKEN_FILE = "/home/${cfg.user}/.config/freehand/web-token-primary";
       FREEHAND_FALLBACK_TOKEN_FILE = "/home/${cfg.user}/.config/freehand/web-token";
       FREEHAND_ROUTING_FILE = "/run/freehand-web-proxy/proxy-routing.json";
+      PI_WEB_UPSTREAM_PORT = toString (if config.services ? pi-stack then config.services.pi-stack.port else 30141);
+      AGENT_BROWSER_DASHBOARD_PORT = toString (if (cfg.agentBrowser.enable or false) then (cfg.agentBrowser.dashboardPort or 4848) else 0);
     };
   };
 
   freehand = pkgs.writeShellScriptBin "freehand" ''
     set -eu
-    export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"
+    ${lib.optionalString (cfg.proxyUrl != null)  ''
+    export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-${cfg.proxyUrl}}}"
     export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
+    ''}
     export NO_PROXY="localhost,127.0.0.1,::1,${relayDomainsCsv}''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"
     export https_proxy="$HTTPS_PROXY"
     export http_proxy="$HTTP_PROXY"
@@ -78,12 +82,12 @@ let
           api_key_env: "EASYCLIPROXY_API_KEY",
           model: "gpt-6-luna",
           model_options: {
-            "gemini-helium": { context_window: 512000 },
-            "gemini-hydrogen": { context_window: 512000 },
-            "gemini-neon": { context_window: 512000 },
-            "gemini-carbon": { context_window: 512000 },
-            "gemini-helium-pool": { context_window: 512000 },
-            "gemini-hydrogen-pool": { context_window: 512000 },
+            "gemini-helium": { context_window: 1048576 },
+            "gemini-hydrogen": { context_window: 1048576 },
+            "gemini-neon": { context_window: 1048576 },
+            "gemini-carbon": { context_window: 1048576 },
+            "gemini-helium-pool": { context_window: 1048576 },
+            "gemini-hydrogen-pool": { context_window: 1048576 },
             "gemini-flash-lite": { context_window: 128000 }
           },
           mcp_servers: {
@@ -187,8 +191,10 @@ let
       mkdir -p "$home/.config/freehand"
       chmod 0700 "$home/.config/freehand"
 
-      export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"
+      ${lib.optionalString (cfg.proxyUrl != null)  ''
+      export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-${cfg.proxyUrl}}}"
       export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"
+      ''}
       export NO_PROXY="localhost,127.0.0.1,::1,${relayDomainsCsv}''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"
       export https_proxy="$HTTPS_PROXY"
       export http_proxy="$HTTP_PROXY"
@@ -257,12 +263,13 @@ ${primaryStart}
       HOME = "/home/${cfg.user}";
       USER = cfg.user;
       SHELL = "${pkgs.bashInteractive}/bin/bash";
-      HTTP_PROXY = "http://127.0.0.1:10809";
-      HTTPS_PROXY = "http://127.0.0.1:10809";
       NO_PROXY = "localhost,127.0.0.1,::1,${relayDomainsCsv}";
-      http_proxy = "http://127.0.0.1:10809";
-      https_proxy = "http://127.0.0.1:10809";
       no_proxy = "localhost,127.0.0.1,::1,${relayDomainsCsv}";
+    } // lib.optionalAttrs (cfg.proxyUrl != null) {
+      HTTP_PROXY = cfg.proxyUrl;
+      HTTPS_PROXY = cfg.proxyUrl;
+      http_proxy = cfg.proxyUrl;
+      https_proxy = cfg.proxyUrl;
     };
   };
 in {
@@ -388,12 +395,12 @@ in {
             api_key_env: "EASYCLIPROXY_API_KEY",
             model: "gpt-6-luna",
             model_options: {
-              "gemini-helium": { context_window: 512000 },
-              "gemini-hydrogen": { context_window: 512000 },
-              "gemini-neon": { context_window: 512000 },
-              "gemini-carbon": { context_window: 512000 },
-              "gemini-helium-pool": { context_window: 512000 },
-              "gemini-hydrogen-pool": { context_window: 512000 },
+              "gemini-helium": { context_window: 1048576 },
+              "gemini-hydrogen": { context_window: 1048576 },
+              "gemini-neon": { context_window: 1048576 },
+              "gemini-carbon": { context_window: 1048576 },
+              "gemini-helium-pool": { context_window: 1048576 },
+              "gemini-hydrogen-pool": { context_window: 1048576 },
               "gemini-flash-lite": { context_window: 128000 }
             },
             mcp_servers: {

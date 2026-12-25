@@ -510,8 +510,244 @@ function createRoutingState({
   };
 }
 
+const BROWSER_PREFIX = '/browser';
+const BROWSER_DEFAULT_PORT = parseInt(process.env.AGENT_BROWSER_DASHBOARD_PORT || '4848', 10);
+const BROWSER_UNIQUE_API_PREFIXES = [
+  '/api/exec',
+  '/api/kill',
+  '/api/chat',
+  '/api/session',
+];
+
+function isBrowserReferer(req) {
+  const ref = req.headers && req.headers['referer'];
+  if (!ref || typeof ref !== 'string') return false;
+  try {
+    const rp = new URL(ref, 'http://127.0.0.1').pathname;
+    return rp === BROWSER_PREFIX || rp.startsWith(`${BROWSER_PREFIX}/`);
+  } catch {
+    return false;
+  }
+}
+
+function resolveBrowserTarget(req, pathname, search = '') {
+  if (pathname === BROWSER_PREFIX) {
+    return { redirect: `${BROWSER_PREFIX}/${search}` };
+  }
+  if (pathname.startsWith(`${BROWSER_PREFIX}/`)) {
+    const stripped = pathname.slice(BROWSER_PREFIX.length) || '/';
+    return { browser: true, upstreamPath: `${stripped}${search}` };
+  }
+  if (BROWSER_UNIQUE_API_PREFIXES.some((prefix) => matchPathPrefix(pathname, prefix))) {
+    return { browser: true, upstreamPath: `${pathname}${search}` };
+  }
+  // Shared Next.js and API paths (`/api/sessions`, `/api/models`, `/_next/*`, `/favicon.ico`)
+  // are routed to agent-browser dashboard when requested from a `/browser/` tab.
+  if (
+    isBrowserReferer(req) &&
+    (pathname.startsWith('/_next/') || pathname.startsWith('/api/') || pathname === '/favicon.ico')
+  ) {
+    return { browser: true, upstreamPath: `${pathname}${search}` };
+  }
+  return null;
+}
+
+function rewriteBrowserHtml(rawBuf) {
+  const html = rawBuf.toString('utf8');
+  const rewritten = html
+    .replace(/"\/_next\//g, `"${BROWSER_PREFIX}/_next/`)
+    .replace(/\\"\/_next\//g, `\\"${BROWSER_PREFIX}/_next/`)
+    .replace(/href="\/favicon\.ico/g, `href="${BROWSER_PREFIX}/favicon.ico`)
+    .replace(/\\"\/favicon\.ico/g, `\\"${BROWSER_PREFIX}/favicon.ico`);
+  return Buffer.from(rewritten, 'utf8');
+}
+
+function rewriteBrowserTurbopack(rawBuf) {
+  const js = rawBuf.toString('utf8');
+  const rewritten = js.replace(
+    /\b((?:let|const|var)\s+[A-Za-z_$][\w$]*\s*=\s*)"\/_next\/"/g,
+    `$1"${BROWSER_PREFIX}/_next/"`,
+  );
+  return Buffer.from(rewritten, 'utf8');
+}
+
+const PI_WEB_PREFIX = '/pi';
+const PI_WEB_DEFAULT_PORT = parseInt(process.env.PI_WEB_UPSTREAM_PORT || '30141', 10);
+const PI_WEB_UNIQUE_API_PREFIXES = [
+  '/api/agent',
+  '/api/app-update',
+  '/api/auth',
+  '/api/cwd',
+  '/api/default-cwd',
+  '/api/file-index',
+  '/api/git',
+  '/api/home',
+  '/api/html-preview',
+  '/api/http-proxy',
+  '/api/mcp',
+  '/api/models-config',
+  '/api/notices',
+  '/api/open-in-explorer',
+  '/api/plugins',
+  '/api/project-trust',
+  '/api/provider-usage',
+  '/api/push',
+  '/api/queue-modes',
+  '/api/skills',
+  '/api/starter-project',
+  '/api/subagents',
+  '/api/terminal',
+  '/api/tools',
+  '/api/web-auth',
+  '/api/web-plugins',
+  '/api/worktrees',
+];
+const PI_WEB_UNIQUE_STATIC_PATHS = new Set([
+  '/provider-icons.svg',
+  '/offline.html',
+  '/manifest.webmanifest',
+]);
+
+function isPiReferer(req) {
+  const ref = req.headers && req.headers['referer'];
+  if (!ref || typeof ref !== 'string') return false;
+  try {
+    const p = new URL(ref, 'http://127.0.0.1').pathname;
+    return p === PI_WEB_PREFIX || p.startsWith(`${PI_WEB_PREFIX}/`);
+  } catch {
+    return false;
+  }
+}
+
+function matchPathPrefix(pathname, prefix) {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function resolvePiWebTarget(req, pathname, search = '') {
+  if (pathname === PI_WEB_PREFIX) {
+    return { redirect: `${PI_WEB_PREFIX}/${search}` };
+  }
+  if (pathname.startsWith(`${PI_WEB_PREFIX}/`)) {
+    const stripped = pathname.slice(PI_WEB_PREFIX.length) || '/';
+    return { pi: true, upstreamPath: `${stripped}${search}` };
+  }
+  // Never let pi-web's root-scoped service worker hijack Freehand on `/`.
+  if (pathname === '/sw.js' && isPiReferer(req)) {
+    return { blockStatus: 404 };
+  }
+  if (
+    pathname.startsWith('/_next/') ||
+    pathname.startsWith('/icons/') ||
+    PI_WEB_UNIQUE_STATIC_PATHS.has(pathname)
+  ) {
+    return { pi: true, upstreamPath: `${pathname}${search}` };
+  }
+  if (PI_WEB_UNIQUE_API_PREFIXES.some((prefix) => matchPathPrefix(pathname, prefix))) {
+    return { pi: true, upstreamPath: `${pathname}${search}` };
+  }
+  // Shared paths (`/api/sessions`, `/api/models`, `/api/files`, `/favicon.ico`)
+  // are routed to pi-web strictly when requested from a `/pi/` tab.
+  if (isPiReferer(req) && (pathname.startsWith('/api/') || pathname === '/favicon.ico')) {
+    return { pi: true, upstreamPath: `${pathname}${search}` };
+  }
+  return null;
+}
+
+function buildSubpathUpstreamHeaders(req, targetPort, prefix) {
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'x-forwarded-host' || lk === 'x-forwarded-proto' || lk === 'x-forwarded-for') continue;
+    if (lk === 'host') {
+      headers[k] = `127.0.0.1:${targetPort}`;
+      continue;
+    }
+    if (lk === 'origin') {
+      headers[k] = `http://127.0.0.1:${targetPort}`;
+      continue;
+    }
+    if (lk === 'referer' && typeof v === 'string') {
+      try {
+        const refUrl = new URL(v, 'http://127.0.0.1');
+        const rp = refUrl.pathname.startsWith(`${prefix}/`)
+          ? refUrl.pathname.slice(prefix.length) || '/'
+          : refUrl.pathname;
+        headers[k] = `http://127.0.0.1:${targetPort}${rp}${refUrl.search}`;
+        continue;
+      } catch {}
+    }
+    if (lk === 'sec-fetch-site' && v === 'cross-site') {
+      headers[k] = 'same-origin';
+      continue;
+    }
+    if (lk === 'cookie' && typeof v === 'string') {
+      const filtered = v
+        .split(';')
+        .map((c) => c.trim())
+        .filter((c) => c && !c.startsWith('freehand_session='))
+        .join('; ');
+      if (filtered) headers[k] = filtered;
+      continue;
+    }
+    headers[k] = v;
+  }
+  headers['host'] = `127.0.0.1:${targetPort}`;
+  if (req.headers['origin']) {
+    headers['origin'] = `http://127.0.0.1:${targetPort}`;
+  }
+  return headers;
+}
+
+function buildPiWebUpstreamHeaders(req, piPort) {
+  const headers = {};
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lk = k.toLowerCase();
+    if (lk === 'x-forwarded-host' || lk === 'x-forwarded-proto' || lk === 'x-forwarded-for') continue;
+    if (lk === 'host') {
+      headers[k] = `127.0.0.1:${piPort}`;
+      continue;
+    }
+    if (lk === 'origin') {
+      headers[k] = `http://127.0.0.1:${piPort}`;
+      continue;
+    }
+    if (lk === 'referer' && typeof v === 'string') {
+      try {
+        const refUrl = new URL(v, 'http://127.0.0.1');
+        const rp = refUrl.pathname.startsWith(`${PI_WEB_PREFIX}/`)
+          ? refUrl.pathname.slice(PI_WEB_PREFIX.length) || '/'
+          : refUrl.pathname;
+        headers[k] = `http://127.0.0.1:${piPort}${rp}${refUrl.search}`;
+        continue;
+      } catch {}
+    }
+    if (lk === 'sec-fetch-site' && v === 'cross-site') {
+      headers[k] = 'same-origin';
+      continue;
+    }
+    if (lk === 'cookie' && typeof v === 'string') {
+      // Strip Freehand's auth cookie so it isn't leaked to pi-web.
+      const filtered = v
+        .split(';')
+        .map((c) => c.trim())
+        .filter((c) => c && !c.startsWith('freehand_session='))
+        .join('; ');
+      if (filtered) headers[k] = filtered;
+      continue;
+    }
+    headers[k] = v;
+  }
+  headers['host'] = `127.0.0.1:${piPort}`;
+  if (req.headers['origin']) {
+    headers['origin'] = `http://127.0.0.1:${piPort}`;
+  }
+  return headers;
+}
+
 function createProxyServer(options = {}) {
   const routing = options.routing || createRoutingState(options);
+  const piWebPort = Number.isFinite(Number(options.piWebPort)) ? Number(options.piWebPort) : PI_WEB_DEFAULT_PORT;
+  const browserPort = Number.isFinite(Number(options.browserPort)) ? Number(options.browserPort) : BROWSER_DEFAULT_PORT;
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -569,6 +805,115 @@ function createProxyServer(options = {}) {
     if (url.pathname === '/login') {
       res.writeHead(302, { 'Location': '/' });
       res.end();
+      return;
+    }
+
+    const browserRoute = browserPort > 0 ? resolveBrowserTarget(req, url.pathname, url.search) : null;
+    if (browserRoute && browserRoute.redirect) {
+      res.writeHead(302, { 'Location': browserRoute.redirect });
+      res.end();
+      return;
+    }
+    if (browserRoute && browserRoute.browser) {
+      const browserHeaders = buildSubpathUpstreamHeaders(req, browserPort, BROWSER_PREFIX);
+      delete browserHeaders['accept-encoding'];
+      const browserReq = http.request({
+        hostname: '127.0.0.1',
+        port: browserPort,
+        path: browserRoute.upstreamPath,
+        method: req.method,
+        headers: browserHeaders,
+        agent: upstreamAgent,
+      }, (browserRes) => {
+        const resHeaders = { ...browserRes.headers };
+        if (typeof resHeaders.location === 'string' && resHeaders.location.startsWith('/') && !resHeaders.location.startsWith(`${BROWSER_PREFIX}/`)) {
+          resHeaders.location = `${BROWSER_PREFIX}${resHeaders.location}`;
+        }
+        const ct = String(resHeaders['content-type'] || '').toLowerCase();
+        const isHtml = req.method === 'GET' && ct.includes('text/html') && !resHeaders['content-encoding'];
+        const isTurbopack = (
+          req.method === 'GET'
+          && browserRes.statusCode === 200
+          && /^\/_next\/static\/chunks\/turbopack-[^/?]+\.js(?:\?|$)/.test(browserRoute.upstreamPath)
+          && ct.includes('javascript')
+          && !resHeaders['content-encoding']
+        );
+        if (isHtml || isTurbopack) {
+          const chunks = [];
+          browserRes.on('data', (chunk) => chunks.push(chunk));
+          browserRes.on('end', () => {
+            const raw = Buffer.concat(chunks);
+            const body = isHtml ? rewriteBrowserHtml(raw) : rewriteBrowserTurbopack(raw);
+            delete resHeaders['content-length'];
+            delete resHeaders['transfer-encoding'];
+            resHeaders['content-length'] = String(body.length);
+            res.writeHead(browserRes.statusCode, resHeaders);
+            res.end(body);
+          });
+          return;
+        }
+        res.writeHead(browserRes.statusCode, resHeaders);
+        browserRes.pipe(res);
+      });
+      browserReq.on('error', (err) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Bad Gateway: agent-browser dashboard unreachable', details: err.message }));
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      res.on('close', () => {
+        if (!res.writableFinished && !browserReq.destroyed) {
+          browserReq.destroy();
+        }
+      });
+      req.pipe(browserReq);
+      return;
+    }
+
+    const piRoute = piWebPort > 0 ? resolvePiWebTarget(req, url.pathname, url.search) : null;
+    if (piRoute && piRoute.redirect) {
+      res.writeHead(302, { 'Location': piRoute.redirect });
+      res.end();
+      return;
+    }
+    if (piRoute && piRoute.blockStatus) {
+      res.writeHead(piRoute.blockStatus, { 'Content-Type': 'text/plain' });
+      res.end('Not found\n');
+      return;
+    }
+    if (piRoute && piRoute.pi) {
+      const piHeaders = buildPiWebUpstreamHeaders(req, piWebPort);
+      const piReq = http.request({
+        hostname: '127.0.0.1',
+        port: piWebPort,
+        path: piRoute.upstreamPath,
+        method: req.method,
+        headers: piHeaders,
+        agent: upstreamAgent,
+      }, (piRes) => {
+        const resHeaders = { ...piRes.headers };
+        if (typeof resHeaders.location === 'string' && resHeaders.location.startsWith('/') && !resHeaders.location.startsWith(`${PI_WEB_PREFIX}/`)) {
+          resHeaders.location = `${PI_WEB_PREFIX}${resHeaders.location}`;
+        }
+        res.writeHead(piRes.statusCode, resHeaders);
+        piRes.pipe(res);
+      });
+      piReq.on('error', (err) => {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Bad Gateway: Pi Web server unreachable', details: err.message }));
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      res.on('close', () => {
+        if (!res.writableFinished && !piReq.destroyed) {
+          piReq.destroy();
+        }
+      });
+      req.pipe(piReq);
       return;
     }
 
@@ -656,6 +1001,42 @@ function createProxyServer(options = {}) {
       return;
     }
     const url = new URL(req.url, 'http://127.0.0.1');
+    const browserRoute = browserPort > 0 ? resolveBrowserTarget(req, url.pathname, url.search) : null;
+    if (browserRoute && browserRoute.browser) {
+      const browserHeaders = buildSubpathUpstreamHeaders(req, browserPort, BROWSER_PREFIX);
+      const browserSocket = net.connect(browserPort, '127.0.0.1', () => {
+        let rawReq = `${req.method} ${browserRoute.upstreamPath} HTTP/${req.httpVersion}\r\n`;
+        for (const [k, v] of Object.entries(browserHeaders)) {
+          if (v !== undefined) rawReq += `${k}: ${v}\r\n`;
+        }
+        rawReq += '\r\n';
+        browserSocket.write(rawReq);
+        if (head && head.length) browserSocket.write(head);
+        browserSocket.pipe(clientSocket);
+        clientSocket.pipe(browserSocket);
+      });
+      browserSocket.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => browserSocket.destroy());
+      return;
+    }
+    const piRoute = piWebPort > 0 ? resolvePiWebTarget(req, url.pathname, url.search) : null;
+    if (piRoute && piRoute.pi) {
+      const piHeaders = buildPiWebUpstreamHeaders(req, piWebPort);
+      const piSocket = net.connect(piWebPort, '127.0.0.1', () => {
+        let rawReq = `${req.method} ${piRoute.upstreamPath} HTTP/${req.httpVersion}\r\n`;
+        for (const [k, v] of Object.entries(piHeaders)) {
+          if (v !== undefined) rawReq += `${k}: ${v}\r\n`;
+        }
+        rawReq += '\r\n';
+        piSocket.write(rawReq);
+        if (head && head.length) piSocket.write(head);
+        piSocket.pipe(clientSocket);
+        clientSocket.pipe(piSocket);
+      });
+      piSocket.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => piSocket.destroy());
+      return;
+    }
     const target = routing.selectTarget(url.pathname, url.searchParams, req.method);
     const targetPort = target.port;
     const token = getWebToken(target.tokenFile, target.fallbackTokenFile);
@@ -846,4 +1227,8 @@ module.exports = {
   isStaticAssetPath,
   shouldCompressResponse,
   etagMatches,
+  resolvePiWebTarget,
+  resolveBrowserTarget,
+  rewriteBrowserHtml,
+  rewriteBrowserTurbopack,
 };
