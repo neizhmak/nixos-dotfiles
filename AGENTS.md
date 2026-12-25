@@ -1,6 +1,6 @@
 # AGENTS.md — Руководство и инженерный контракт репозитория `/etc/nixos`
 
-Этот репозиторий содержит портативную декларативную конфигурацию **NixOS-WSL** (`system.stateVersion = "26.05"`), разворачивающую среду разработки, AI-агентов (`prime-agent`, `freehand`, `rea`), локальные шлюзы/балансировщики и удалённый доступ через Tailscale.
+Этот репозиторий содержит портативную декларативную конфигурацию **NixOS-WSL** (`system.stateVersion = "26.05"`), разворачивающую среду разработки, AI-агентов (`pi-stack`, `freehand`, `rea`), локальные шлюзы/балансировщики и удалённый доступ через Tailscale.
 
 Весь каталог `/etc/nixos` является единым переносимым пакетом: при миграции переносится вся директория целиком, а не только `configuration.nix`.
 
@@ -8,130 +8,120 @@
 
 ## 1. Главные инженерные принципы
 
-Любые изменения в этом репозитории обязаны строго подчиняться трём фундаментальным принципам:
+### 1.1. Стабильность и бесшовные обновления (Zero-Downtime)
+- **Не прерывать активные сессии при переключениях**:
+  - Долгоживущие сервисы и прокси работают через `reloadIfChanged = true`, `systemd.sockets` (`ReusePort = true`), `scripts/zero-downtime-proxy-supervisor.mjs` и rollover-контроллеры (`scripts/easycliproxyapi-rollover.py`, `scripts/freehand-web-rollover.py`).
+  - `freehand-web` использует Blue/Green слоты (`:18123` / `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`). Тот же прокси обслуживает `/pi/` (`pi-web` на `:30141`) и `/vnc/` (`noVNC` на `:6080`) за общей авторизацией `freehand_session`.
+  - `easycliproxyapi` (`:8317`/`:9317` → `:18317`/`:19317`, control `:19318`) и `gemini-gateway` (`:18989` → `:18990`, control `:18991`) работают за hold-and-forward прокси с буферизацией запросов во время ротации.
+  - **Не запускайте `nixos-rebuild switch`, пока в `pi-web` есть активная сессия** (`runningSessionIds` via `GET http://127.0.0.1:8765/api/sessions` с `Referer: http://127.0.0.1:8765/pi/` и cookie `freehand_session`), чтобы перезапуск `pi-stack.service` не оборвал текущий ход.
+  - Активационные скрипты обязаны быть неблокирующими, идемпотентными и атомарными (временный файл + `os.replace`/`mv`, сохранение прав `0600`), не затирая пользовательские сессии, OAuth-токены и работающий keepalive Windows (`windows-runner.ps1`).
+- **Защита от OOM и настройка WSL2**:
+  - Сохраняются `OOMPolicy = "continue"` на критических сервисах, сжатый `zram` swap, `earlyoom`, cgroup v2 `wsl-memory-trim`, `fstrim`.
+  - `nix.settings.auto-optimise-store = false` (дедупликация идёт еженедельно по `nix-optimise.timer`, сборка мусора — ежедневно по `nix-gc.timer` с `--delete-older-than 3d`).
+  - `https://cache.nixos.org/` стоит первым в `nix.settings.substituters`.
+  - Не изменять глобальный `.wslconfig` на Windows, не включать `networking.resolvconf` и не менять `system.stateVersion` (`"26.05"`).
 
-### 1.1. Максимальная стабильность и бесшовные обновления (Zero-Downtime)
-- **Никаких прерываний активных процессов при обновлениях**:
-  - Долгоживущие сервисы и прокси не используют `restartIfChanged = false`: вместо этого везде применяется стандартное поведение NixOS с `reloadIfChanged = true`, `systemd.sockets` (Socket Activation с `ReusePort = true`), супервизором воркеров (`zero-downtime-proxy-supervisor.mjs`) и контроллерами бесшовного переключения (`easycliproxyapi-rollover.py`, `freehand-web-rollover.py`).
-  - `freehand-web` работает по схеме Blue/Green (`freehand-web.service` на `:18123` и `freehand-web-standby.service` на `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`), сохраняя активные агентные сессии на старом слоте до их естественного завершения.
-  - `easycliproxyapi` (`:8317`/`:9317` -> `:18317`/`:19317`) и `gemini-gateway` (`:18989` -> `:18990`, control `:18991`) работают за hold-and-forward прокси с буферизацией входящих запросов на время ротации и ожиданием завершения активных генераций.
-  - Фоновые демоны `prime-agent` и `prime-agent-notifier.service` не завершаются принудительно (`prime-agent shutdown`) в ходе автоматической активации.
-  - Активационные скрипты (`system.activationScripts.*`) обязаны быть неблокирующими (например, `systemd-run --no-block` для `portableWindowsAutostart`), идемпотентными и атомарными (запись во временный файл + `mv`/`rename` с сохранением прав `0600` и владельца), никогда не перезаписывая пользовательские сессии, чаты, авторизацию и работающий keepalive-процесс Windows (`windows-runner.ps1`).
-- **Защита от OOM и сбоев подсистемы WSL2**:
-  - Для критических скоупов и сервисов (`init.scope`, `user@1000`, `prime-workloads.slice`, `code-server`, `nix-daemon`, `nixos-system-update`) сохраняется `OOMPolicy = "continue"`.
-  - Рабочие нагрузки агентов (`prime-agent`, `gemini-gateway`, `prime-agent-notifier`) изолируются в `prime-workloads.slice` через `systemd-run --user --scope` или параметр юнита `Slice=`.
-  - Поддерживаются сжатый `zram` swap (`/dev/zram0`, приоритет `100`), `earlyoom` (порог 4% RAM/swap с приоритетным завершением тяжёлых сборщиков `rustc|cargo|next-build|node|npm|webpack|esbuild|tsc` и защитой системных/пользовательских демонов), cgroup v2 `wsl-memory-trim` и лимиты `journald`/`nix.gc`.
-  - Запрещено изменять глобальный `.wslconfig` на стороне Windows, включать `networking.resolvconf` (WSL сам управляет DNS-туннелированием) или менять `system.stateVersion` (`"26.05"`).
-- **Отказоустойчивость и проверка до активации**:
-  - Сетевые прокси и шлюзы (`antigravity-relay`, `gemini-gateway`) и расширения агентов (`auto-continue.ts`, `seamless-resume.ts`) реализуют прозрачный retry/failover, health-пробы и cooldown без потери состояния диалога.
-  - Перед активацией новой генерации обязательно прогоняются проверки сборкой (`checks.x86_64-linux.helpers`, `checks.x86_64-linux.spec-kit`). При сбое обновления выполняется откат изменённых lock/nix-файлов без аварийного перезапуска служб.
+### 1.2. Актуальные апстримные пакеты (`modules/system-update.nix`)
+- Основной `nixpkgs` отслеживает `nixos-unstable` (`nixpkgs-stable` = `nixos-26.05` используется точечно, например для `code-server`).
+- `nixos-rebuild-latest` (и ежедневный `nixos-system-update.timer`) обновляет `flake.lock` (`nixpkgs`, `nixpkgs-stable`, `nixos-wsl`, `flake-compat`), пакеты через `nix-update` и npm-пакеты с vendored `package-lock.json` (`pi-coding-agent`, `pi-web`) с автоматическим откатом при ошибке сборки, затем собирает `toplevel` и гоняет `checks.x86_64-linux.helpers`.
+- Автообновление охватывает: `pi-cliproxyapi-provider`, `freehand`, `rea`, `pi-optchat`, `pi-coding-agent`, `pi-web`, `exa-cli`, `gemini-app2api`, `cliproxyapi-core`, `cpa-plugin-{aistudio2api,freetier,gemini-web2api}`, `easycliproxyapi-web`.
+- Локальные патчи поверх апстрима должны быть минимальными и явно задокументированными (сейчас это `pkgs/freehand.nix`, `pkgs/pi-cliproxyapi-provider/default.nix`, `pkgs/gemini-app2api.nix` regex `tool_call` ID и runtime-патчи `pi-web` в `pkgs/pi-stack/default.nix`).
 
-### 1.2. Всегда самые актуальные версии пакетов (Continuous Freshness)
-- **Актуальная пакетная база**:
-  - Основной вход `nixpkgs` отслеживает `github:NixOS/nixpkgs/nixos-unstable` (`nixpkgs-stable` = `nixos-26.05` используется только точечно там, где необходима стабилизация конкретного пакета, например `code-server`).
-- **Декларативное отслеживание upstream-релизов через `nix-update` и `flake.lock`**:
-  - Внешние AI-инструменты и пакеты оформлены как чистые деривации в `pkgs/` с `passthru.updateScript = nix-update-script { ... };`:
-    - `pkgs/prime-agent/default.nix` (`PrimeIntellect-ai/prime-agent` GitHub Releases + `pkgs/prime-agent/npm/package-lock.json`)
-    - `pkgs/pi-cliproxyapi-provider/default.nix` (npm `@router-for-me/pi-cliproxyapi-provider`)
-    - `pkgs/gemini-app2api.nix` (`ShawTim/gemini-app2api` GitHub Releases)
-    - `pkgs/freehand.nix` (PyPI `freehand-ai`)
-    - `pkgs/rea.nix` (npm `rea-agents`)
-- **Автоматическая ежедневная синхронизация (`modules/system-update.nix`)**:
-  - Системный юнит `nixos-system-update.service` (по таймеру `nixos-system-update.timer` или вручную через `nixos-rebuild-latest`) выполняет двухфазный пайплайн: обновляет входы `flake.lock` (`nixpkgs`, `nixpkgs-stable`, `nixos-wsl`, `flake-compat`), обновляет каждый пакет через `nix-update --flake --build` (с автоматическим откатом изменённых файлов при сбое сборки), собирает целевой `toplevel` и прогоняет `checks.x86_64-linux.*` перед активацией новой генерации (`nixos-rebuild switch --no-update-lock-file`).
-  - Не фиксируйте устаревшие версии пакетов вручную, если пакет подключён к контуру `nix-update`.
-
-### 1.3. Каноничный порядок, структура и однородность кода (Nix, Linux & Clean Code)
-- **Каноничная модульная структура NixOS**:
-  - `configuration.nix` — только верхнеуровневая композиция импортов, системные базовые настройки (`nix.settings`, `system.autoUpgrade`, `users`, `wsl`) и оверлеи.
-  - `host.nix` — исключительно декларативные параметры инстанса (`portable.*`), без бизнес-логики, императивных скриптов и секретов.
-  - `modules/*.nix` — модули подсистем с единой сигнатурой `{ config, pkgs, lib, inputs ? null, ... }:` (или `{ config, pkgs, lib, ... }:`), объявляющие опции в `options.portable.*` (или `options.services.*` для переиспользуемых flake-модулей) и конфигурацию через `lib.mkIf`.
-  - `pkgs/*.nix` и `pkgs/<stack>/*.nix` — чистые деривации для `callPackage`, полностью отвязанные от `config.portable` (все настройки передаются явными аргументами функции).
-  - `scripts/*` — исполняемые хелперы (Node.js ESM, Python 3, POSIX sh, PowerShell) с явным shebang, строгой обработкой ошибок и без захардкоженных путей/секретов.
-  - `tests/*` — изолированные модульные и интеграционные тесты (`unittest` / `node --test`), зарегистрированные в `flake.nix` (`checks.<system>.*`).
-- **Каноничность Linux, systemd и безопасности**:
-  - Соблюдение XDG Base Directory и строгое разделение декларативных конфигов (`/etc/...`), runtime-секретов (`~/.config/<app>/`, `/var/lib/secrets/` с правами `0700`/`0600`) и состояния агентов (`~/.prime/agent/`, `~/.pi/agent/`, `~/.freehand/`).
-  - Службы запускаются от непривилегированного пользователя (`User = cfg.user; Group = "users";`) с минимально необходимыми привилегиями (например, `AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ]` для порта `443` в `antigravity-relay`, вместо запуска от `root`).
-  - Никаких секретов, токенов, паролей, приватных ключей или жёстких Tailscale IP / `*.ts.net` имён в Nix-исходниках, `/nix/store` или Git. Все публичные эндпоинты закрыты аутентификацией (`code-server --auth=password`, `freehand-web-proxy`), SSH разрешён только по ключам на интерфейсе `tailscale0`.
-- **Однородность и Clean Code**:
-  - **DRY (Единый источник истины)**: общие параметры (`portable.user`, порты `portable.*Port`, домены `portable.antigravityRelay.domains`) берутся из `config.portable`, без дублирования магических констант.
-  - **Явные контракты и fail-closed валидация**: проверка инвариантов через `config.assertions`, `assert` на контракты `peerDependencies`, строгая валидация версий/SRI-хешей перед записью файлов, явные коды завершения (`exit 69` при отсутствии сети WSL).
-  - **Чистота репозитория**: единое именование файлов (`kebab-case.nix`, `kebab-case.mjs`), отсутствие мёртвого кода, избыточных обёрток и временных файлов (`*.bak*`).
+### 1.3. Структура и безопасность
+- `configuration.nix` — импорты, `nix.settings`, `users`, `wsl`, `services.pi-stack.enable = true`.
+- `host.nix` — параметры конкретного хоста (`portable.*`), без логики и секретов.
+- `modules/*.nix` — системные подсистемы с опциями в `options.portable.*`.
+- `pkgs/*.nix` — общие/внешние пакеты; `pkgs/pi-stack/` — самодостаточный стек `pi-stack`.
+- `scripts/*` — исполняемые хелперы (Node.js ESM, Python 3, PowerShell).
+- `tests/*` — Python-тесты (`checks.x86_64-linux.helpers`) и JS-тесты (`tests/pi-stack/*.test.mjs`).
+- Никаких секретов, токенов, паролей, ключей или жёстких `*.ts.net`/Tailscale IP в Nix, `/nix/store` или Git.
+- Новые файлы перед сборкой flake должны быть добавлены в Git (`git add -N` или `git add`).
+- **Обязательно коммитить завершённые изменения**: разбивать работу на логические атомарные коммиты в стиле Conventional Commits (`feat(...)`, `fix(...)`, `chore(...)`, `docs(...)`). Чистое дерево необходимо для штатной работы `nixos-system-update.timer` (он останавливается при наличии untracked-файлов), надёжного отката (`git revert`/`git log`) и прозрачной истории правок. Не оставляйте большие пачки несохранённых изменений между задачами.
 
 ---
 
-## 2. Архитектура и состав репозитория
+## 2. Архитектура репозитория
 
-### Точки входа и пины
-- `flake.nix`, `flake.lock` — каноничная flake-конфигурация под `x86_64-linux` (`nixosConfigurations.nixos`, `checks.x86_64-linux.{helpers,spec-kit}`, `packages.x86_64-linux.*`).
-- `default.nix` — тонкая совместимая обёртка над `flake-compat`, читающая ревизию `flake-compat` из `flake.lock`.
-- `configuration.nix`, `host.nix` — базовая конфигурация системы и параметры хоста.
+### Точки входа
+- `flake.nix`, `flake.lock` — flake под `x86_64-linux` (`nixosConfigurations.nixos`, `checks.x86_64-linux.helpers`, `packages.x86_64-linux.*`).
+- `default.nix` — совместимость через `flake-compat`.
+- `configuration.nix`, `host.nix`.
 
 ### Модули (`modules/`)
-- `modules/options.nix` — схема опций `portable.*` и системные `assertions`.
-- `modules/wsl-stability.nix`, `modules/resource-tuning.nix` — OOM-устойчивость (`OOMPolicy=continue`, `earlyoom`), `zram` swap, `sysctl`, `MALLOC_ARENA_MAX=2`, cgroup v2 `wsl-memory-trim`, `fstrim`, `nix.gc`.
-- `modules/code-server.nix`, `modules/tailscale.nix`, `modules/remote-access.nix` — `code-server` (`127.0.0.1:18080`) + `nixos-secrets`, `tailscaled` + авто-регистрация (`tailscale-enroll`) + согласование маршрутов Funnel (`tailscale-funnel`), `sshd` на `tailscale0:2222`.
-- `modules/windows-autostart.nix` — `nixos-windows-autostart` (задача планировщика Windows для поддержания активности WSL2) и `portable-wsl-interop` (восстановление `binfmt_misc` WSLInterop).
-- `modules/antigravity-relay.nix` — прозрачный SNI TCP-балансировщик `antigravity-relay` (`127.0.0.1:443`, статус `:18445`) и `sync-ai-windows-hosts`.
-- `modules/gemini-gateway.nix` — пользовательский сервис `gemini-gateway.service` (`:18990`), socket-activated прокси `gemini-gateway-proxy.service` (`:18989`, control `:18991`) и `gemini-gateway-rollover.service` (`pkgs/gemini-app2api.nix` + `pkgs/gemini-app2api-numbering-hook.mjs`).
-- `modules/freehand.nix` — CLI `freehand` (`pkgs/freehand.nix` + `pkgs/rea.nix`), Blue/Green слоты `freehand-web.service` (`:18123`) и `freehand-web-standby.service` (`:18124`), socket-activated прокси `freehand-web-proxy.service` (`:8765`, control `:18125`), `freehand-web-rollover.service` и `freehand-password`.
-- `modules/easycliproxyapi.nix` — hold-and-forward прокси `easycliproxyapi-proxy.service` (`127.0.0.1:8317` и `:9317`), бэкенд `easycliproxyapi.service` (`pkgs/easycliproxyapi-web/` + автоавтообновляемые ядро `pkgs/easycliproxyapi-web/core.nix` и плагины `pkgs/easycliproxyapi-web/plugins/*.nix` на внутренних портах `:18317`/`:19317`), бесшовный контроллер `easycliproxyapi-rollover.service` и утилита `easycliproxyapi-password`.
-- `modules/pi.nix`, `pkgs/pi-stack/` — отключены из активной конфигурации системы (исходные файлы и наработки сохранены без удаления).
-- `modules/prime-agent.nix`, `modules/prime-settings.nix`, `modules/prime-notifier.nix`, `modules/codex-plan.nix`, `modules/system-update.nix` — системный пакет `prime-agent`, инициализация `~/.prime/agent/`, пользовательский сервис уведомлений `prime-agent-notifier.service`, интеграция `/plan` и каноничный пайплайн автообновления `nixos-rebuild-latest`.
+- `modules/options.nix` — схема `portable.*` и `assertions`.
+- `modules/resource-tuning.nix` — переносимая часть: `journald`, `fstrim`, `documentation.enable = false`, `nix.gc` (daily `3d`), `nix.optimise` (weekly, `auto-optimise-store = false`).
+- `modules/code-server.nix`, `modules/tailscale.nix`, `modules/remote-access.nix` — `code-server` (`:18080`) + `nixos-secrets`, `tailscaled` + `tailscale-enroll` + `tailscale-funnel`, `sshd` на `tailscale0:2222`.
+- `modules/wsl/` — всё Windows/WSL-специфичное под `lib.mkIf (cfg.platform == "wsl")`: `default.nix` (`wsl.*`, `networking.firewall.enable = false`, `portable.proxyUrl = "http://127.0.0.1:10809"`), `windows-autostart.nix`, `wsl-stability.nix`, `wsl-tuning.nix` (`zram`, `sysctl`, `MALLOC_ARENA_MAX`, `wsl-memory-trim`), `agent-browser.nix` (Windows Chrome CDP `:9222`, дашборд `:4848`); соответствующие скрипты лежат в `scripts/wsl/`.
+- `modules/antigravity-relay.nix` — SNI/TCP-балансировщик `antigravity-relay` (`127.0.0.1:443`) и `sync-ai-windows-hosts`.
+- `modules/gemini-gateway.nix` — user-systemd `gemini-gateway.service` (`:18990`) за hold-and-forward прокси (`:18989`, control `:18991`).
+- `modules/easycliproxyapi.nix` — `easycliproxyapi.service` (`:18317`/`:19317`) за прокси (`:8317`/`:9317`, control `:19318`). Декларативные опции `portable.easycliproxyapi.{pluginEnabled,oauthModelAliases,oauthModelSettings,openaiProviderOverrides,webuiSettings,coreSettings}` применяются через `scripts/easycliproxyapi-reconcile-config.py` (`pyyaml` + `tomllib` + `tomli-w`, с проверкой `cli-proxy-api -check-config`), сохраняя OAuth-токены, `server-id`, `api-keys` и WebUI-сессии.
+- `modules/freehand.nix` — CLI `freehand` (`pkgs/freehand.nix` + `pkgs/rea.nix`), Blue/Green `freehand-web.service` (`:18123` / `:18124`) за `freehand-web-proxy` (`:8765`, control `:18125`), маршрутизирующим `/`, `/pi/` (`pi-web`) и `/vnc/` (`noVNC`).
+- `modules/system-update.nix` — `nixos-rebuild-latest` и `nixos-system-update.timer`.
 
-### Пакеты, расширения и Spec Kit
-- `pkgs/prime-agent/` (`default.nix`, `npm/package-lock.json`, `cliproxyapi-sync/`) — `prime-agent` с нативной C-библиотекой `libcliproxyapi_sync.so` (`patchelf --add-needed`) для живой синхронизации моделей с EasyCLIProxyAPI (`127.0.0.1:8317`), веб-поиском `exa` и запуском в `prime-workloads.slice`.
-- `pkgs/pi-stack/` — сборка и обёртка `pi-stack` (`default.nix`, `wrapped.nix`, `bridge.nix`, `optchat.nix`, `gui.nix`, `pi-coding-agent-overlay.nix`), мост `pkgs/pi-stack/bridge/src/*.mjs`, отдельные деривации `pi-coding-agent/` и `pi-web/` со своими `package-lock.json`.
-- `pkgs/freehand.nix`, `pkgs/gemini-app2api.nix`, `pkgs/rea.nix`, `pkgs/pi-cliproxyapi-provider/default.nix` — локальные Nix-пакеты, обновляемые через `nix-update`.
-- `prime-agent-extensions/` — TypeScript-расширения (`append-brief.ts`, `auto-continue.ts`, `bridge-tools.ts`, `default-timeout.ts`, `gemini-context.ts`, `seamless-resume.ts`, `xonsh-tool.ts`).
-- `spec-kit/` — декларативная установка GitHub Spec Kit `1.1.3` (`specify`) и регистрация команды `!init`.
+### Пакеты (`pkgs/`)
+- `pkgs/pi-stack/` — активный агентный стек (`services.pi-stack.enable = true`):
+  - `module.nix` — systemd-сервис `pi-stack.service` (`:30141`), `pi-refresh-models`, `optchat-cache-gc.service`;
+  - `default.nix` — staging `pi-web` в `/run/pi-stack/pi-web` (с мягкими runtime-патчами CSS и `/api/models/refresh/route.js`), тонкий `symlinkJoin` (`webBin`, `optchatGcBin`);
+  - `wrapped.nix` — обёртки с сидированием `settings.json` (`transport: "sse"`, `retry.enabled: false`) и опциональным подключением надстройки `pi-cliproxyapi-provider`;
+  - `extensions/` — `append-brief.ts`, `auto-continue.ts`, `bash-tool.ts`, `default-timeout.ts`, `goal.ts` и `optchat-branch-memory/` (Merkle-кэш + mark-and-sweep GC с учётом `context_edit`);
+  - `pi-coding-agent/`, `pi-web/`, `optchat.nix`, `optchat-branch-memory.nix`, `pi-coding-agent-overlay.nix`;
+  - встроенные инструменты: `exa-cli.nix` (опциональный `proxyUrl`), `rea.nix` (опциональный `proxyUrl`, переиспользуется и в `freehand`), `img-read.nix` (`PI_IMAGE_QUEUE`), `ancu-build.nix` (изолированный builder `pi-stack`), `gui.nix` + `gui/` (GTK3/WebKitGTK-обёртка).
+- `pkgs/pi-cliproxyapi-provider/` — внешняя надстройка провайдера CLIProxyAPI (+ `cliproxyapi-template.json`), не входит в ядро `pi-stack`.
+- `pkgs/easycliproxyapi-web/` — `default.nix` (`0.3.161`), апстримный тарбол `core.nix` (`CLIProxyAPI 8.1.38`), `plugins/{aistudio2api,freetier,gemini-web2api}.nix`.
+- `pkgs/freehand.nix`, `pkgs/gemini-app2api.nix`.
 
 ---
 
-## 3. Сетевая топология и правила `NO_PROXY`
+## 3. Сетевая топология
 
 | Компонент | Локальный адрес / порт | Внешний доступ (Tailscale Funnel) | Примечание |
 |---|---|---|---|
-| Windows Happ HTTP Proxy | `127.0.0.1:10809` | — | Исходящий `HTTP_PROXY`/`HTTPS_PROXY` в WSL2 (`networkingMode=mirrored`) |
-| `antigravity-relay` | `127.0.0.1:443` (статус `:18445`) | — | Прозрачный SNI TCP-балансировщик для Google/OpenAI/Anthropic AI API |
-| `easycliproxyapi` (Core + WebUI) | `127.0.0.1:8317` (WebUI `:9317`) | `https://<node>:10000/` -> `:9317` | Локальный провайдер моделей (`cliproxyapi`/`gemini`) и Headless WebUI (`easycliproxyapi-password`) |
-| `code-server` | `127.0.0.1:18080` | `https://<node>:443/` | Парольная аутентификация (`nixos-secrets code-password`) |
-| `freehand-web` + `proxy` | `127.0.0.1:18123`/`18124`, proxy `:8765` | `https://<node>:8443/` | Blue/Green за `freehand-web-proxy` (`freehand-password`) |
-| `gemini-gateway` + `proxy` | `127.0.0.1:18990`, proxy `:18989` | — | Hold-and-forward прокси `gemini-gateway-proxy` перед `gemini-app2api` |
-| `sshd` | `tailscale0:2222` | Только внутри tailnet | Привязан к интерфейсу `tailscale0` |
-
-- Все локальные адреса (`localhost,127.0.0.1,::1`), подсети Tailscale/LAN (`100.*,192.168.*`) и домены из `portable.antigravityRelay.domains` **обязаны** присутствовать в `NO_PROXY`, чтобы запросы к AI API маршрутизировались через локальный `antigravity-relay` (`127.0.0.1:443`).
+| Windows Happ HTTP Proxy | `127.0.0.1:10809` | — | Прокси в WSL2 (`NO_PROXY` включает loopback, `100.*`, `192.168.*` и `portable.antigravityRelay.domains`) |
+| `antigravity-relay` | `127.0.0.1:443` | — | SNI/TCP-балансировщик для Google/OpenAI/Anthropic API |
+| `easycliproxyapi` | Core `:8317` (`:18317`), WebUI `:9317` (`:19317`) | `https://<node>:10000/` → `:9317` | Пароль: `easycliproxyapi-password` |
+| `gemini-gateway` | `:18989` (`:18990`, control `:18991`) | — | `gemini-app2api` для `EasyCLIProxyAPI` |
+| `code-server` | `127.0.0.1:18080` | `https://<node>:443/` | Пароль: `nixos-secrets code-password` |
+| `freehand-web-proxy` | `:8765` (`freehand` `:18123`/`:18124`, `pi-web` `:30141`, `noVNC` `:6080`) | `https://<node>:8443/` (`/`, `/pi/`, `/vnc/`) | Общий пароль: `freehand-password` |
+| `agent-browser` | CDP `:9222`, dashboard `:4848` | — | Windows Chrome через WSLInterop |
+| `sshd` | `tailscale0:2222` | Только внутри tailnet | Вход только по SSH-ключам |
 
 ---
 
-## 4. Команды сборки, тестирования и эксплуатации
+## 4. Основные команды
 
 ```bash
-# Применение конфигурации (без лишних сетевых запросов)
-sudo nixos-rebuild switch --flake path:/etc/nixos#nixos --no-update-lock-file
+# Сборка без переключения
+nixos-rebuild build --flake /etc/nixos#nixos --no-update-lock-file
 
-# Применение конфигурации с актуальным flake.lock
-sudo nixos-rebuild switch --flake /etc/nixos#nixos
+# Активация (только когда runningSessionIds в pi-web == [])
+sudo nixos-rebuild switch --flake /etc/nixos#nixos --no-update-lock-file
 
-# Проверка в песочнице Nix (Python/Node хелперы и Spec Kit)
+# Автообновление с проверками и откатом
+nixos-rebuild-latest --check-only
+sudo nixos-rebuild-latest
+
+# Проверки и тесты
 nix build /etc/nixos#checks.x86_64-linux.helpers --no-link
-nix build path:/etc/nixos#checks.x86_64-linux.spec-kit --no-link --no-update-lock-file
-
-# Быстрый локальный прогон unit-тестов
 python3 -B -m unittest discover -s /etc/nixos/tests -v
-node --test /etc/nixos/pkgs/pi-stack/bridge/test/bridge.test.mjs   /etc/nixos/pkgs/pi-stack/bridge/test/auto-continue.test.mjs   /etc/nixos/pkgs/pi-stack/bridge/test/seamless-resume.test.mjs
+nix-shell -p 'python3.withPackages (p: [ p.pyyaml p.tomli-w ])' --run 'python3 -m unittest /etc/nixos/tests/test_easycliproxyapi_config.py -v'
+node --test /etc/nixos/tests/pi-stack/auto-continue.test.mjs /etc/nixos/tests/pi-stack/goal.test.mjs
+node --test /etc/nixos/pkgs/pi-stack/extensions/optchat-branch-memory/test.mjs /etc/nixos/pkgs/pi-stack/extensions/optchat-branch-memory/gc.test.mjs
 
-# Бесшовная проверка/запуск rollover сервисов
+# Обновление каталога моделей pi-web
+pi-refresh-models
+
+# Бесшовный reload/rollover
 sudo systemctl reload easycliproxyapi.service easycliproxyapi-proxy.service
 sudo systemctl reload freehand-web.service freehand-web-proxy.service
 systemctl --user reload gemini-gateway.service gemini-gateway-proxy.service
-prime-agent shutdown
 ```
 
 ---
 
-## 5. Чек-лист перед завершением любой задачи
+## 5. Чек-лист перед завершением задачи
 
-1. **Бесшовность**: работают ли прокси через `systemd.sockets` + `zero-downtime-proxy-supervisor.mjs` (`reloadIfChanged = true`), без `restartIfChanged = false` и без обрыва активных запросов/сессий?
-2. **Актуальность**: подключены ли внешние пакеты к `nix-update` (`passthru.updateScript`) в `modules/system-update.nix` вместо жёстко устаревших версий? При изменении зависимостей `prime-agent` обновлены ли соответствующие `package-lock.json` и `npmDepsHash`?
-3. **Каноничность и чистота**: соблюдено ли разделение `host.nix` / `modules/` / `pkgs/` / `scripts/` / `tests/`, отсутствуют ли дублирование констант, временные `*.bak*` файлы и любые секреты в репозитории?
-4. **Git и проверки**: добавлены ли новые файлы через `git add` (чтобы flake их видел) и пройдены ли профильные тесты и сборка?
+1. **Бесшовность**: не перезапускать `pi-stack.service` при активной сессии `pi-web`; использовать `reloadIfChanged = true` и rollover-контроллеры для проксируемых сервисов.
+2. **Декларативность**: структурные настройки `EasyCLIProxyAPI` менять через `modules/easycliproxyapi.nix`, не хранить секреты в `/etc/nixos` и `/nix/store`.
+3. **Свежесть и чистота**: не ломать `nix-update` в `modules/system-update.nix`, держать внутренние части `pi-stack` в `pkgs/pi-stack/`, не оставлять временных и untracked-файлов.
+4. **Проверки**: прогонять профильные тесты и `nixos-rebuild build` перед отчётом.
+5. **Коммиты**: закоммитить проверенные изменения отдельными логическими коммитами (Conventional Commits) и убедиться, что `git status` чист.
