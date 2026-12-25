@@ -42,7 +42,7 @@ def detect_mime(data: bytes) -> str | None:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="img-read",
-        description="Attach local PNG/JPEG/GIF/WebP images directly into the model's vision context via the active xonsh call.",
+        description="Attach local PNG/JPEG/GIF/WebP images directly into the model's vision context via the active bash call.",
     )
     parser.add_argument("paths", nargs="+", help="Image file path(s) to attach")
     parser.add_argument(
@@ -56,7 +56,7 @@ def main() -> int:
     queue_path = os.environ.get("PI_IMAGE_QUEUE", "").strip()
     if not queue_path:
         print(
-            "img-read: PI_IMAGE_QUEUE is not set (run img-read inside the pi-stack xonsh tool).",
+            "img-read: PI_IMAGE_QUEUE is not set (run img-read inside the pi-stack bash tool).",
             file=sys.stderr,
         )
         return 1

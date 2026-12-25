@@ -62,8 +62,8 @@ import {
 export interface BranchMemoryConfig {
   enabled: boolean;
   compactor?: {
-    provider: string;
-    model: string;
+    provider?: string;
+    model?: string;
     thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   };
   previousExchange: boolean;
@@ -78,14 +78,14 @@ export interface BranchMemoryConfig {
 
 const DEFAULT_CONFIG: BranchMemoryConfig = {
   enabled: true,
-  compactor: undefined,
+  compactor: { thinking: "low" },
   previousExchange: true,
   previousExchangeKB: 16,
   memorySearch: false,
   summaryAcceptBytes: ACCEPTED_BYTES,
   jobs: 8,
   refreshAt: 0.3,
-  syncCompaction: true,
+  syncCompaction: false,
 };
 
 const BRANCH_MASTER = `You are OptChat, an AI agent that works for one user with persistent summary-tree memory.
@@ -98,6 +98,7 @@ const IGNORED_CUSTOM_TYPES = new Set([
   "pi-web:tool-selection",
   "optchat.profile",
   "optchat.run",
+  "auto-continue-retry",
 ]);
 
 function agentDir(): string {
@@ -111,7 +112,20 @@ function loadConfig(): BranchMemoryConfig {
     const raw = JSON.parse(readFileSync(file, "utf8")) as Partial<BranchMemoryConfig>;
     return {
       enabled: raw.enabled !== false,
-      compactor: raw.compactor && raw.compactor.provider && raw.compactor.model ? raw.compactor : undefined,
+      compactor:
+        raw.compactor && typeof raw.compactor === "object"
+          ? {
+              ...(typeof raw.compactor.provider === "string" && raw.compactor.provider.trim()
+                ? { provider: raw.compactor.provider.trim() }
+                : {}),
+              ...(typeof raw.compactor.model === "string" && raw.compactor.model.trim()
+                ? { model: raw.compactor.model.trim() }
+                : {}),
+              ...(typeof raw.compactor.thinking === "string"
+                ? { thinking: raw.compactor.thinking }
+                : { thinking: DEFAULT_CONFIG.compactor?.thinking }),
+            }
+          : DEFAULT_CONFIG.compactor,
       previousExchange: raw.previousExchange ?? DEFAULT_CONFIG.previousExchange,
       previousExchangeKB:
         typeof raw.previousExchangeKB === "number" && raw.previousExchangeKB > 0
@@ -402,18 +416,67 @@ function imageRefFor(cache: MerkleTreeCache): (image: ImageContent) => string {
   };
 }
 
+function omittedEntryIds(branch: readonly SessionEntry[]): Set<string> {
+  const omitted = new Set<string>();
+  for (const row of branch) {
+    if (row.type === "context_edit" && row.replacement === null && typeof row.targetId === "string") {
+      omitted.add(row.targetId);
+    }
+  }
+  return omitted;
+}
+
+/**
+ * Strict semi-synchronous wait: blocks ONLY until every node in `mem.view`
+ * has a real summary (`mem.ready === true`), never releasing on `stalled`
+ * (so `(not summarized yet: zoom it)` placeholders never leak into context),
+ * while allowing merges and nodes outside `view` to keep running asynchronously.
+ */
+export async function waitForViewReady(mem: Memory, signal?: AbortSignal): Promise<void> {
+  while (!mem.ready) {
+    if (signal?.aborted) throw new Error("Memory wait cancelled.");
+    await mem.settle(signal, "turn");
+    if (mem.ready) return;
+    // `settle(..., "turn")` returned because `mem` stalled (all pending summaries failed
+    // and are waiting for retry). Wait for the next state change or abort without busy-looping.
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new Error("Memory wait cancelled."));
+        return;
+      }
+      let unsub = () => {};
+      const cleanup = () => {
+        unsub();
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new Error("Memory wait cancelled."));
+      };
+      unsub = mem.onChange(() => {
+        cleanup();
+        resolve();
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+}
+
 export function extractBranchMessages(
   branch: readonly SessionEntry[],
   imageRef: (image: ImageContent) => string,
+  omittedIds?: ReadonlySet<string>,
 ): { messages: AnyMessage[]; entries: { kind: Kind; text: string; date: string }[]; fingerprint: string } {
   const messages: AnyMessage[] = [];
   const entries: { kind: Kind; text: string; date: string }[] = [];
   const ids: string[] = [];
+  const omitted = omittedIds ?? omittedEntryIds(branch);
 
   for (const row of branch) {
+    if (typeof (row as any).id === "string" && omitted.has((row as any).id)) continue;
     if (row.type === "message") {
       const msg = row.message as AnyMessage;
-      if (!msg || msg.role === "system") continue;
+      if (!msg || msg.role === "system" || isSkippedAssistantMessage(msg)) continue;
       const bounded = boundedMessage(msg);
       messages.push(bounded);
       ids.push(row.id);
@@ -423,15 +486,10 @@ export function extractBranchMessages(
       }
     } else if (row.type === "custom_message") {
       if (IGNORED_CUSTOM_TYPES.has(row.customType)) continue;
-      const ts = Date.parse(row.timestamp) || Date.now();
-      const msg: AnyMessage = {
-        role: "user",
-        timestamp: ts,
-        content: row.content as string,
-      };
+      const msg = normalizeCustomMessage(row.content, row.timestamp);
       messages.push(msg);
       ids.push(row.id);
-      const date = row.timestamp || new Date(ts).toISOString();
+      const date = row.timestamp || new Date(msg.timestamp).toISOString();
       for (const [kind, text] of said(msg, { imageRef })) {
         entries.push({ kind, text, date });
       }
@@ -449,18 +507,149 @@ export function computePreviousExchange(
   branch: readonly SessionEntry[],
   limitBytes: number,
   imageRef: (image: ImageContent) => string,
+  omittedIds?: ReadonlySet<string>,
 ): AnyMessage[] {
   // Collect the most recent completed user -> ... -> assistant text exchange.
   const msgs: AnyMessage[] = [];
+  const omitted = omittedIds ?? omittedEntryIds(branch);
   for (const row of branch) {
+    if (typeof (row as any).id === "string" && omitted.has((row as any).id)) continue;
     if (row.type === "message") {
       const msg = row.message as AnyMessage;
-      if (msg && msg.role !== "system") msgs.push(msg);
+      if (msg && msg.role !== "system" && !isSkippedAssistantMessage(msg)) msgs.push(msg);
+    } else if (row.type === "custom_message" && !IGNORED_CUSTOM_TYPES.has(row.customType)) {
+      msgs.push(normalizeCustomMessage(row.content, row.timestamp));
     }
   }
   const ex = completedExchange(msgs, imageRef);
   const bytes = ex.reduce((sum, m) => sum + Buffer.byteLength(textContent(m.content), "utf8"), 0);
   return bytes <= limitBytes ? ex : [];
+}
+
+export function isRetryStartEvent(event: unknown): boolean {
+  if (!event || typeof event !== "object") return false;
+  const e = event as Record<string, any>;
+  return (
+    e.messageType === "custom" &&
+    e.message?.role === "custom" &&
+    e.message?.customType === "auto-continue-retry"
+  );
+}
+
+/**
+ * Split a session branch for `/retry` so OptChat sees the exact same state it
+ * would have seen if the permanent error had never occurred:
+ *   - `historyBranch`: all entries strictly before the current unfinished user task
+ *   - `unfinishedRun`: bounded messages from the start of the unfinished user task onward
+ *   - `omitted`: `context_edit` tombstones computed from the FULL branch
+ *
+ * Returns `hasUnfinishedTask: false` when there is no non-omitted user message
+ * in the branch (caller falls back to normal branch loading).
+ */
+export function splitBranchForRetry(branch: readonly SessionEntry[]): {
+  historyBranch: readonly SessionEntry[];
+  unfinishedRun: AnyMessage[];
+  omitted: Set<string>;
+  hasUnfinishedTask: boolean;
+} {
+  const omitted = omittedEntryIds(branch);
+
+  // Locate the last non-omitted user message row (fallback to non-ignored custom_message).
+  let lastUserRowIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const row = branch[i];
+    if (typeof (row as any).id === "string" && omitted.has((row as any).id)) continue;
+    if (row.type === "message" && row.message?.role === "user") {
+      lastUserRowIdx = i;
+      break;
+    }
+  }
+  if (lastUserRowIdx < 0) {
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const row = branch[i];
+      if (typeof (row as any).id === "string" && omitted.has((row as any).id)) continue;
+      if (row.type === "custom_message" && !IGNORED_CUSTOM_TYPES.has(row.customType)) {
+        lastUserRowIdx = i;
+        break;
+      }
+    }
+  }
+
+  if (lastUserRowIdx < 0) {
+    return { historyBranch: branch, unfinishedRun: [], omitted, hasUnfinishedTask: false };
+  }
+
+  // Keep any contiguous leading user messages belonging to the same task verbatim,
+  // matching `taskOf(run)` in pi-optchat.
+  let taskStartRowIdx = lastUserRowIdx;
+  for (let i = lastUserRowIdx - 1; i >= 0; i--) {
+    const row = branch[i];
+    if (typeof (row as any).id === "string" && omitted.has((row as any).id)) continue;
+    if (row.type === "message") {
+      const role = row.message?.role;
+      if (role === "system") continue;
+      if (role === "user") {
+        taskStartRowIdx = i;
+        continue;
+      }
+      break;
+    }
+    if (row.type === "custom_message" && !IGNORED_CUSTOM_TYPES.has(row.customType)) {
+      break;
+    }
+  }
+
+  const unfinishedRun: AnyMessage[] = [];
+  for (let i = taskStartRowIdx; i < branch.length; i++) {
+    const row = branch[i];
+    if (typeof (row as any).id === "string" && omitted.has((row as any).id)) continue;
+    if (row.type === "message") {
+      const msg = row.message as AnyMessage;
+      if (!msg || msg.role === "system" || isSkippedAssistantMessage(msg)) continue;
+      unfinishedRun.push(boundedMessage(msg));
+    } else if (row.type === "custom_message" && !IGNORED_CUSTOM_TYPES.has(row.customType)) {
+      unfinishedRun.push(normalizeCustomMessage(row.content, row.timestamp));
+    }
+  }
+
+  return {
+    historyBranch: branch.slice(0, taskStartRowIdx),
+    unfinishedRun,
+    omitted,
+    hasUnfinishedTask: unfinishedRun.some((m) => m.role === "user"),
+  };
+}
+
+function isEmptyAssistantContent(content: unknown): boolean {
+  if (typeof content === "string") return content.trim().length === 0;
+  if (!Array.isArray(content)) return true;
+  return content.every((block: any) => {
+    if (!block || typeof block !== "object") return true;
+    if (block.type === "toolCall") return false;
+    if (block.type === "text") return typeof block.text !== "string" || block.text.trim().length === 0;
+    if (block.type === "thinking") return typeof block.thinking !== "string" || block.thinking.trim().length === 0;
+    return false;
+  });
+}
+
+export function isSkippedAssistantMessage(msg: any): boolean {
+  if (!msg || msg.role !== "assistant") return false;
+  if (msg.stopReason === "error" || msg.stopReason === "aborted") {
+    return true;
+  }
+  return msg.stopReason === "stop" && isEmptyAssistantContent(msg.content);
+}
+
+export function normalizeCustomMessage(content: unknown, rawTimestamp?: number | string): AnyMessage {
+  const ts =
+    typeof rawTimestamp === "number" && Number.isFinite(rawTimestamp)
+      ? rawTimestamp
+      : (typeof rawTimestamp === "string" ? Date.parse(rawTimestamp) : NaN) || Date.now();
+  return {
+    role: "user",
+    timestamp: ts,
+    content: content as string,
+  };
 }
 
 function getSystemPromptFromMessages(canonical: readonly AnyMessage[], fallback: string): AnyMessage {
@@ -495,6 +684,33 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
   let view: string | undefined;
   let previous: AnyMessage[] = [];
   let inRun = false;
+  const seenCustomIds = new Set<string>();
+
+  function seedSeenCustomIds(branch: readonly SessionEntry[]): void {
+    seenCustomIds.clear();
+    for (const row of branch) {
+      if (row.type === "custom_message" && typeof (row as any).id === "string") {
+        seenCustomIds.add((row as any).id);
+      }
+    }
+  }
+
+  /**
+   * Single source of truth for custom messages (`sendMessage` AND `agent_before_settle`
+   * boundary drafts, which do NOT emit `message_end`). Appends every newly persisted,
+   * non-omitted, non-ignored `custom_message` from `getBranch()` to `run[]` exactly once.
+   */
+  function syncNewCustomMessages(branch: readonly SessionEntry[]): void {
+    const omitted = omittedEntryIds(branch);
+    for (const row of branch) {
+      if (row.type !== "custom_message") continue;
+      const id = (row as any).id;
+      if (typeof id !== "string" || seenCustomIds.has(id)) continue;
+      seenCustomIds.add(id);
+      if (omitted.has(id) || IGNORED_CUSTOM_TYPES.has(row.customType)) continue;
+      run.push(normalizeCustomMessage(row.content, row.timestamp));
+    }
+  }
 
   function captureMainSelection(ctx: ExtensionContext): void {
     if (ctx.model) liveModel = ctx.model;
@@ -509,9 +725,10 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     if (!ctx) throw new Error("OptChat branch memory has no active ExtensionContext.");
     captureMainSelection(ctx);
     const desired = cfg.compactor;
-    const explicit = desired ? ctx.modelRegistry.find(desired.provider, desired.model) : undefined;
-    if (desired && !explicit) {
-      throw new Error(`Compactor model unavailable: ${desired.provider}/${desired.model}.`);
+    const hasExplicitModel = Boolean(desired?.provider && desired?.model);
+    const explicit = hasExplicitModel ? ctx.modelRegistry.find(desired!.provider!, desired!.model!) : undefined;
+    if (hasExplicitModel && !explicit) {
+      throw new Error(`Compactor model unavailable: ${desired!.provider}/${desired!.model}.`);
     }
     const model = explicit ?? ctx.model ?? liveModel;
     if (!model) {
@@ -533,8 +750,12 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     accepted: () => cfg.summaryAcceptBytes,
   });
 
-  function ensureMemory(branch: readonly SessionEntry[], force = false): Memory {
-    const extracted = extractBranchMessages(branch, imageRef);
+  function ensureMemory(
+    branch: readonly SessionEntry[],
+    force = false,
+    omittedIds?: ReadonlySet<string>,
+  ): Memory {
+    const extracted = extractBranchMessages(branch, imageRef, omittedIds);
     if (!force && memory && currentFingerprint === extracted.fingerprint) {
       return memory;
     }
@@ -579,10 +800,12 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     view = undefined;
     previous = [];
     inRun = false;
+    seenCustomIds.clear();
   }
 
   pi.on("session_start", async (_event, ctx) => {
     resetRunState(ctx);
+    seedSeenCustomIds(branch);
     syncSearchTool();
     ensureMemory(ctx.sessionManager.getBranch(), true);
   });
@@ -614,12 +837,28 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     view = undefined;
 
     const branch = ctx.sessionManager.getBranch();
-    previous = cfg.previousExchange
-      ? computePreviousExchange(branch, cfg.previousExchangeKB * 1000, imageRef)
-      : [];
+    if (isRetryStartEvent(event)) {
+      const split = splitBranchForRetry(branch);
+      if (split.hasUnfinishedTask) {
+        previous = cfg.previousExchange
+          ? computePreviousExchange(split.historyBranch, cfg.previousExchangeKB * 1000, imageRef, split.omitted)
+          : [];
+        run = split.unfinishedRun;
+        ensureMemory(split.historyBranch, false, split.omitted);
+      } else {
+        previous = cfg.previousExchange
+          ? computePreviousExchange(branch, cfg.previousExchangeKB * 1000, imageRef)
+          : [];
+        ensureMemory(branch, false);
+      }
+    } else {
+      previous = cfg.previousExchange
+        ? computePreviousExchange(branch, cfg.previousExchangeKB * 1000, imageRef)
+        : [];
 
-    // Capture exact history BEFORE the new user message lands in getBranch().
-    ensureMemory(branch, true);
+      // Capture exact history BEFORE the new user message lands in getBranch().
+      ensureMemory(branch, false);
+    }
     syncSearchTool();
 
     if (event.systemPromptOptions) {
@@ -633,6 +872,17 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
   pi.on("message_end", async (event, ctx) => {
     currentCtx = ctx;
     if (!inRun) return;
+    const rawMsg = event.message as any;
+    if (rawMsg?.role === "custom") {
+      // Persisted after message_end (sendMessage) or via _commitBoundaryDrafts (agent_before_settle);
+      // ingested strictly once from getBranch() by syncNewCustomMessages().
+      return;
+    }
+    // Keep live run[] and Memory immune to extension load order (`readdirSync`) and retries:
+    // never ingest failed/aborted assistant turns or empty suppressed `stop` placeholders.
+    if (isSkippedAssistantMessage(rawMsg)) {
+      return;
+    }
     const bounded = boundedMessage(event.message as AnyMessage);
     run.push(bounded);
     if (view !== undefined && memory) {
@@ -654,7 +904,9 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     try {
       // Keep the Memory snapshot captured at before_agent_start so Pi's newly persisted
       // user message in getBranch() is never loaded twice alongside flushRunIntoMemory(mem).
-      const mem = memory ?? ensureMemory(ctx.sessionManager.getBranch(), false);
+      const liveBranch = ctx.sessionManager.getBranch();
+      const mem = memory ?? ensureMemory(liveBranch, false);
+      syncNewCustomMessages(liveBranch);
       if (view === undefined) {
         await waitForCompactor(mem, ctx, ctx.signal);
         view = mem.render();
@@ -694,6 +946,8 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
 
   pi.on("agent_settled", async (event, ctx) => {
     currentCtx = ctx;
+    const settledBranch = ctx.sessionManager.getBranch();
+    syncNewCustomMessages(settledBranch);
     if (memory) {
       try {
         flushRunIntoMemory(memory);
@@ -708,8 +962,7 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     logged = 0;
     view = undefined;
     // Update fingerprint so the next turn on this same branch knows the new tail exists.
-    const branch = ctx.sessionManager.getBranch();
-    currentFingerprint = extractBranchMessages(branch, imageRef).fingerprint;
+    currentFingerprint = extractBranchMessages(settledBranch, imageRef).fingerprint;
   });
 
   pi.on("before_provider_request", (event, ctx) =>
@@ -723,8 +976,6 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     return { cancel: true };
   });
 
-  const settleMode = () => (cfg.syncCompaction ? "tree" : "turn");
-
   async function waitForCompactor(mem: Memory, ctx: ExtensionContext, signal?: AbortSignal): Promise<void> {
     let shown: string | undefined;
     const show = () => {
@@ -735,7 +986,11 @@ export default function optchatBranchMemory(pi: ExtensionAPI) {
     show();
     const unsub = mem.onChange(show);
     try {
-      await mem.settle(signal, settleMode());
+      if (cfg.syncCompaction) {
+        await mem.settle(signal, "tree");
+      } else {
+        await waitForViewReady(mem, signal);
+      }
     } finally {
       unsub();
       ctx.ui.setWorkingMessage();

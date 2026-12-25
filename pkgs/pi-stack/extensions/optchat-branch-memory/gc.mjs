@@ -146,30 +146,79 @@ export function markSessionFile(filePath, reachable) {
     }
   };
 
-  // Use explicit stack to avoid JS call-stack overflow on 50k-message sessions.
-  const work = roots.map((id) => ({ id, exiting: false, undos: null }));
-  while (work.length > 0) {
-    const frame = work.pop();
-    if (frame.exiting) {
-      for (let i = frame.undos.length - 1; i >= 0; i--) {
-        popEntry(frame.undos[i]);
+  // Collect root-to-leaf branches and group them by their exact `context_edit`
+  // omission set so DFS computes the exact same Merkle hashes as `extractBranchMessages(branch, ...)`.
+  // Without this, passing `[row]` dropped every tombstone and caused GC to delete live cache nodes.
+  const leaves = [];
+  for (const id of byId.keys()) {
+    const kids = children.get(id);
+    if (!kids || kids.length === 0) leaves.push(id);
+  }
+  // Fallback for a degenerate cycle with no childless nodes.
+  if (leaves.length === 0 && roots.length > 0) {
+    leaves.push(...roots);
+  }
+
+  const groups = new Map(); // omissionKey -> { omitted: Set<string>, allowedIds: Set<string> }
+  for (const leafId of leaves) {
+    const pathIds = [];
+    const omitted = new Set();
+    const seen = new Set();
+    let cur = leafId;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const row = byId.get(cur);
+      if (!row) break;
+      pathIds.push(cur);
+      if (row.type === "context_edit" && row.replacement === null && typeof row.targetId === "string") {
+        omitted.add(row.targetId);
       }
-      visited.delete(frame.id);
-      continue;
+      cur = typeof row.parentId === "string" ? row.parentId : null;
     }
-    if (visited.has(frame.id)) continue;
-    const row = byId.get(frame.id);
-    if (!row) continue;
+    const key = omitted.size === 0 ? "" : [...omitted].sort().join("\0");
+    let group = groups.get(key);
+    if (!group) {
+      group = { omitted, allowedIds: new Set() };
+      groups.set(key, group);
+    }
+    for (const id of pathIds) group.allowedIds.add(id);
+  }
 
-    visited.add(frame.id);
-    const { entries } = extractBranchMessages([row], imageRef);
-    const undos = entries.map((e) => pushEntry(e.kind, e.text));
-    work.push({ id: frame.id, exiting: true, undos });
+  // Run one explicit-stack DFS per distinct omission set, restricted to branches sharing it.
+  for (const { omitted, allowedIds } of groups.values()) {
+    visited.clear();
+    leafStack.length = 0;
+    levelStacks.length = 1;
+    levelStacks[0] = [];
+    chain = "root";
 
-    const kids = children.get(frame.id);
-    if (kids) {
-      for (let i = kids.length - 1; i >= 0; i--) {
-        work.push({ id: kids[i], exiting: false, undos: null });
+    const groupRoots = roots.filter((id) => allowedIds.has(id));
+    const work = groupRoots.map((id) => ({ id, exiting: false, undos: null }));
+    while (work.length > 0) {
+      const frame = work.pop();
+      if (frame.exiting) {
+        for (let i = frame.undos.length - 1; i >= 0; i--) {
+          popEntry(frame.undos[i]);
+        }
+        visited.delete(frame.id);
+        continue;
+      }
+      if (!allowedIds.has(frame.id) || visited.has(frame.id)) continue;
+      const row = byId.get(frame.id);
+      if (!row) continue;
+
+      visited.add(frame.id);
+      const { entries } = extractBranchMessages([row], imageRef, omitted);
+      const undos = entries.map((e) => pushEntry(e.kind, e.text));
+      work.push({ id: frame.id, exiting: true, undos });
+
+      const kids = children.get(frame.id);
+      if (kids) {
+        for (let i = kids.length - 1; i >= 0; i--) {
+          if (allowedIds.has(kids[i])) {
+            work.push({ id: kids[i], exiting: false, undos: null });
+          }
+        }
       }
     }
   }

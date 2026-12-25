@@ -3,40 +3,42 @@
 , symlinkJoin
 , jq
 , piStack
-, cliproxyProvider ? null
-, appendBriefExtension ? ../../prime-agent-extensions/append-brief.ts
-, defaultTimeoutExtension ? ../../prime-agent-extensions/default-timeout.ts
-, xonshToolExtension ? ../../prime-agent-extensions/xonsh-tool.ts
-, autoContinueExtension ? ../../prime-agent-extensions/auto-continue.ts
-, cliproxyTemplate ? ../../cliproxyapi-template.json
+, appendBriefExtension ? ./extensions/append-brief.ts
+, defaultTimeoutExtension ? ./extensions/default-timeout.ts
+, bashToolExtension ? ./extensions/bash-tool.ts
+, autoContinueExtension ? ./extensions/auto-continue.ts
+, goalExtension ? ./extensions/goal.ts
+, extraExtensions ? {}
+, extraConfigFiles ? {}
+, defaultSettings ? {
+    transport = "sse";
+    defaultTools = [ "bash" "date" "zoom" ];
+    codemode = { mode = "off"; };
+    retry = {
+      enabled = false;
+      maxRetries = 0;
+      baseDelayMs = 2000;
+      maxAgentDelayMs = 30000;
+      provider = { timeoutMs = 3600000; };
+    };
+  }
 }:
 
 let
+  defaultSettingsJson = builtins.toJSON defaultSettings;
   syncEnv = ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
-    # Always bypass proxy for local EasyCLIProxyAPI (127.0.0.1:8317) and loopback/LAN hosts
+    # Always bypass proxy for loopback and LAN hosts
     export NO_PROXY="localhost,127.0.0.1,::1,100.*,192.168.*''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"
     export no_proxy="$NO_PROXY"
 
     mkdir -p "$PI_CODING_AGENT_DIR/extensions"
 
-    # Remove stale provider/bridge/full-optchat symlinks left by older generations
-    for stale in pi-gemini-app pi-optchat bridge-tools.ts seamless-resume.ts; do
-      if [ -L "$PI_CODING_AGENT_DIR/extensions/$stale" ]; then
-        target="$(readlink "$PI_CODING_AGENT_DIR/extensions/$stale" 2>/dev/null || true)"
-        case "$target" in
-          /nix/store/*)
-            rm -f "$PI_CODING_AGENT_DIR/extensions/$stale"
-            ;;
-        esac
-      fi
-    done
-
-    # EasyCLIProxyAPI provider (only external provider integration)
-    ${lib.optionalString (cliproxyProvider != null) ''
-    ln -sfn "${cliproxyProvider}/lib/node_modules/@router-for-me/pi-cliproxyapi-provider" "$PI_CODING_AGENT_DIR/extensions/pi-cliproxyapi-provider"
-    ''}
+    # Optional external provider/addon extensions
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: path: ''
+      ln -sfn ${lib.escapeShellArg (toString path)} "$PI_CODING_AGENT_DIR/extensions/${name}"
+    '') extraExtensions)}
 
     # Canonical OptChat summary-tree memory with Merkle cache (non-blocking for fork/edit/side-chat)
     ln -sfn "${piStack.optchatBranchMemory}/lib/node_modules/pi-optchat-branch-memory" "$PI_CODING_AGENT_DIR/extensions/optchat-branch-memory"
@@ -52,42 +54,46 @@ let
       ln -sfn "${defaultTimeoutExtension}" "$PI_CODING_AGENT_DIR/extensions/default-timeout.ts"
     fi
     ''}
-    ${lib.optionalString (xonshToolExtension != null) ''
-    ln -sfn "${xonshToolExtension}" "$PI_CODING_AGENT_DIR/extensions/xonsh-tool.ts"
+    ${lib.optionalString (bashToolExtension != null) ''
+    ln -sfn "${bashToolExtension}" "$PI_CODING_AGENT_DIR/extensions/bash-tool.ts"
     ''}
     ${lib.optionalString (autoContinueExtension != null) ''
-    if [ ! -e "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts" ]; then
-      ln -sfn "${autoContinueExtension}" "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts"
-    fi
+    ln -sfn "${autoContinueExtension}" "$PI_CODING_AGENT_DIR/extensions/auto-continue.ts"
+    ''}
+    ${lib.optionalString (goalExtension != null) ''
+    ln -sfn "${goalExtension}" "$PI_CODING_AGENT_DIR/extensions/goal.ts"
     ''}
 
     # Seed optchat-memory.json config if missing
     if [ ! -e "$PI_CODING_AGENT_DIR/optchat-memory.json" ]; then
       ${jq}/bin/jq -n '{
         enabled: true,
+        compactor: {
+          thinking: "low"
+        },
         previousExchange: true,
         previousExchangeKB: 16,
         memorySearch: false,
         jobs: 8,
         refreshAt: 0.3,
-        syncCompaction: true
+        syncCompaction: false
       }' > "$PI_CODING_AGENT_DIR/optchat-memory.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/optchat-memory.json"
     fi
 
-    # Seed retry settings
+    # Seed settings.json if missing
     if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
-      ${jq}/bin/jq -n '{ defaultProvider: "cliproxyapi", defaultModel: "gemini-helium-pool", defaultTools: ["xonsh", "date", "zoom"], codemode: { mode: "off" }, retry: { enabled: true, maxRetries: 1000, baseDelayMs: 2000, maxAgentDelayMs: 30000, provider: { timeoutMs: 3600000 } } }' > "$PI_CODING_AGENT_DIR/settings.json"
+      ${jq}/bin/jq -n ${lib.escapeShellArg defaultSettingsJson} > "$PI_CODING_AGENT_DIR/settings.json"
       chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
     fi
 
-    # Seed EasyCLIProxyAPI config template if missing
-    ${lib.optionalString (cliproxyTemplate != null) ''
-    if [ ! -e "$PI_CODING_AGENT_DIR/cliproxyapi.json" ]; then
-      cp "${cliproxyTemplate}" "$PI_CODING_AGENT_DIR/cliproxyapi.json"
-      chmod 0600 "$PI_CODING_AGENT_DIR/cliproxyapi.json"
-    fi
-    ''}
+    # Seed optional external config files if missing
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: srcPath: ''
+      if [ ! -e "$PI_CODING_AGENT_DIR/${name}" ]; then
+        cp "${srcPath}" "$PI_CODING_AGENT_DIR/${name}"
+        chmod 0600 "$PI_CODING_AGENT_DIR/${name}"
+      fi
+    '') extraConfigFiles)}
   '';
 
   wrappedCli = writeShellScriptBin "pi-stack-cli" ''
@@ -109,6 +115,6 @@ symlinkJoin {
     piStack
   ];
   meta = piStack.meta // {
-    description = "${piStack.meta.description or "pi-stack"} (EasyCLIProxyAPI + OptChat core branch memory)";
+    description = "${piStack.meta.description or "pi-stack"} (wrapped with OptChat branch memory)";
   };
 }

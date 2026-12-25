@@ -6,6 +6,7 @@
   gzip,
   jq,
   python3,
+  proxyUrl ? null,
 }:
 
 stdenvNoCC.mkDerivation rec {
@@ -35,6 +36,14 @@ if [ -z "\''${EXA_API_KEY:-}" ] && [ -f "\$HOME/.prime/agent/auth.json" ]; then
     export EXA_API_KEY
   fi
 fi
+${lib.optionalString (proxyUrl != null) ''
+if [ -z "\''${HTTPS_PROXY:-}\''${https_proxy:-}\''${HTTP_PROXY:-}\''${http_proxy:-}\''${ALL_PROXY:-}\''${all_proxy:-}" ]; then
+  export HTTPS_PROXY="${proxyUrl}"
+  export HTTP_PROXY="${proxyUrl}"
+  export https_proxy="${proxyUrl}"
+  export http_proxy="${proxyUrl}"
+fi
+''}
 exec "$out/libexec/exa" "\$@"
 WRAPPER
     chmod +x "$out/bin/exa"

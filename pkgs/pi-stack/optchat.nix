@@ -3,8 +3,6 @@
   stdenv,
   fetchurl,
   gnutar,
-  patch,
-  patchFile ? null,
 }:
 
 stdenv.mkDerivation rec {
@@ -16,9 +14,8 @@ stdenv.mkDerivation rec {
     hash = "sha256-49yLBXcCBTl1TqOkQ3ItoP6JurM9BJASqr3evin6hoY=";
   };
 
-  nativeBuildInputs = [ gnutar ] ++ lib.optional (patchFile != null) patch;
+  nativeBuildInputs = [ gnutar ];
   dontBuild = true;
-  patches = lib.optional (patchFile != null) patchFile;
 
   installPhase = ''
     runHook preInstall

@@ -4,12 +4,17 @@
   runCommand,
   symlinkJoin,
   nodejs_24,
+  python3,
   pi-coding-agent,
   callPackage,
   optchat ? callPackage ./optchat.nix {},
   optchatBranchMemory ? callPackage ./optchat-branch-memory.nix { inherit optchat pi-coding-agent; },
   web ? callPackage ./pi-web {},
   gui ? callPackage ./gui.nix {},
+  proxyUrl ? null,
+  exaCli ? callPackage ./exa-cli.nix { inherit proxyUrl; },
+  imgRead ? callPackage ./img-read.nix {},
+  rea ? callPackage ./rea.nix { inherit proxyUrl; },
 }:
 
 let
@@ -30,8 +35,156 @@ let
     export PI_BIN="''${PI_BIN:-${cli}/bin/pi-stack-cli}"
     export PATH="${lib.makeBinPath [ nodejs_24 ]}:$PATH"
 
-    echo "[pi-stack] Starting pure pi-web on $HOST:$PORT (no bridge)..."
-    exec "${web}/bin/pi-web" --port "$PORT" --hostname "$HOST" --no-open
+    # pi-web >=0.25.0 enforces rotating previewModeId/signing/encryption keys inside
+    # .next/prerender-manifest.json and .next/server/preview-props.json on every launch.
+    # Stage a tiny writable runtime directory (~85 KB copied) while symlinking node_modules,
+    # public, and read-only .next artifacts from the Nix store.
+    SRC_DIR="${web}/lib/node_modules/pi-web"
+    RUNTIME_DIR="''${PI_WEB_RUNTIME_DIR:-''${RUNTIME_DIRECTORY:+''${RUNTIME_DIRECTORY}/pi-web}}"
+    if [ -z "$RUNTIME_DIR" ]; then
+      RUNTIME_DIR="''${TMPDIR:-/tmp}/pi-web-runtime-$(id -u)-$PORT"
+    fi
+
+    rm -rf "$RUNTIME_DIR"
+    mkdir -p -m 0700 "$RUNTIME_DIR" "$RUNTIME_DIR/bin" "$RUNTIME_DIR/.next" "$RUNTIME_DIR/.next/server"
+
+    for entry in "$SRC_DIR"/* "$SRC_DIR"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      name="$(basename "$entry")"
+      case "$name" in
+        .|..|.next|bin|next.config.ts|package.json) ;;
+        *) ln -sfn "$entry" "$RUNTIME_DIR/$name" ;;
+      esac
+    done
+    cp -f "$SRC_DIR/next.config.ts" "$SRC_DIR/package.json" "$RUNTIME_DIR/"
+    chmod 0644 "$RUNTIME_DIR/next.config.ts" "$RUNTIME_DIR/package.json"
+
+    cp -f "$SRC_DIR/bin"/* "$RUNTIME_DIR/bin/"
+    chmod 0644 "$RUNTIME_DIR/bin"/*.js 2>/dev/null || true
+    chmod 0755 "$RUNTIME_DIR/bin/pi-web.js"
+
+    for entry in "$SRC_DIR/.next"/* "$SRC_DIR/.next"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      name="$(basename "$entry")"
+      case "$name" in
+        .|..|server|static|prerender-manifest.json) ;;
+        *) ln -sfn "$entry" "$RUNTIME_DIR/.next/$name" ;;
+      esac
+    done
+    cp -f "$SRC_DIR/.next/prerender-manifest.json" "$RUNTIME_DIR/.next/prerender-manifest.json"
+    chmod 0600 "$RUNTIME_DIR/.next/prerender-manifest.json"
+
+    # Stage writable .next/static/css so Compact/Stop compaction hide CSS applies without rebuilding pi-web (884 MB).
+    mkdir -p -m 0700 "$RUNTIME_DIR/.next/static" "$RUNTIME_DIR/.next/static/css"
+    for entry in "$SRC_DIR/.next/static"/* "$SRC_DIR/.next/static"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      name="$(basename "$entry")"
+      case "$name" in
+        .|..|css) ;;
+        *) ln -sfn "$entry" "$RUNTIME_DIR/.next/static/$name" ;;
+      esac
+    done
+    for css_src in "$SRC_DIR/.next/static/css"/*.css; do
+      [ -f "$css_src" ] || continue
+      css_dst="$RUNTIME_DIR/.next/static/css/$(basename "$css_src")"
+      cp -f "$css_src" "$css_dst"
+      chmod 0644 "$css_dst"
+      cat >> "$css_dst" << 'CSS_EOF'
+button[aria-label="Compact context"],
+button[title="Compact context"],
+button[aria-label="Stop compaction"],
+button[title="Stop compaction"],
+button[aria-label="Сжать контекст"],
+button[title="Сжать контекст"],
+button[aria-label="Остановить сжатие"],
+button[title="Остановить сжатие"],
+button[aria-label="压缩上下文"],
+button[title="压缩上下文"],
+button[aria-label="停止压缩"],
+button[title="停止压缩"],
+button[aria-label="壓縮上下文"],
+button[title="壓縮上下文"],
+button[aria-label="停止壓縮"],
+button[title="停止壓縮"],
+button[aria-label="컨텍스트 압축"],
+button[title="컨텍스트 압축"],
+button[aria-label="압축 중지"],
+button[title="압축 중지"],
+button[aria-label="ضغط السياق"],
+button[title="ضغط السياق"],
+button[aria-label="إيقاف الضغط"],
+button[title="إيقاف الضغط"] {
+  display: none !important;
+}
+CSS_EOF
+    done
+
+    for entry in "$SRC_DIR/.next/server"/* "$SRC_DIR/.next/server"/.[!.]*; do
+      [ -e "$entry" ] || continue
+      name="$(basename "$entry")"
+      case "$name" in
+        .|..|app|preview-props.json) ;;
+        *) ln -sfn "$entry" "$RUNTIME_DIR/.next/server/$name" ;;
+      esac
+    done
+    cp -f "$SRC_DIR/.next/server/preview-props.json" "$RUNTIME_DIR/.next/server/preview-props.json"
+    chmod 0600 "$RUNTIME_DIR/.next/server/preview-props.json"
+
+    # Stage writable app/api/models/refresh/route.js so Refresh catalog resets __piWebSharedModelRuntime.
+    if [ -f "$SRC_DIR/.next/server/app/api/models/refresh/route.js" ]; then
+      mkdir -p -m 0700 "$RUNTIME_DIR/.next/server/app" "$RUNTIME_DIR/.next/server/app/api" "$RUNTIME_DIR/.next/server/app/api/models" "$RUNTIME_DIR/.next/server/app/api/models/refresh"
+      for entry in "$SRC_DIR/.next/server/app"/* "$SRC_DIR/.next/server/app"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name="$(basename "$entry")"
+        case "$name" in
+          .|..|api) ;;
+          *) ln -sfn "$entry" "$RUNTIME_DIR/.next/server/app/$name" ;;
+        esac
+      done
+      for entry in "$SRC_DIR/.next/server/app/api"/* "$SRC_DIR/.next/server/app/api"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name="$(basename "$entry")"
+        case "$name" in
+          .|..|models) ;;
+          *) ln -sfn "$entry" "$RUNTIME_DIR/.next/server/app/api/$name" ;;
+        esac
+      done
+      for entry in "$SRC_DIR/.next/server/app/api/models"/* "$SRC_DIR/.next/server/app/api/models"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name="$(basename "$entry")"
+        case "$name" in
+          .|..|refresh) ;;
+          *) ln -sfn "$entry" "$RUNTIME_DIR/.next/server/app/api/models/$name" ;;
+        esac
+      done
+      for entry in "$SRC_DIR/.next/server/app/api/models/refresh"/* "$SRC_DIR/.next/server/app/api/models/refresh"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        name="$(basename "$entry")"
+        case "$name" in
+          .|..|route.js) ;;
+          *) ln -sfn "$entry" "$RUNTIME_DIR/.next/server/app/api/models/refresh/$name" ;;
+        esac
+      done
+      cp -f "$SRC_DIR/.next/server/app/api/models/refresh/route.js" "$RUNTIME_DIR/.next/server/app/api/models/refresh/route.js"
+      chmod 0644 "$RUNTIME_DIR/.next/server/app/api/models/refresh/route.js"
+      ${python3}/bin/python3 - "$RUNTIME_DIR/.next/server/app/api/models/refresh/route.js" << 'PY_WEB'
+import sys
+from pathlib import Path
+refresh = Path(sys.argv[1])
+rsrc = refresh.read_text(encoding="utf-8")
+old_r = "let l=i(b.getModels())!==h;return l&&(0,f.kn)(),{completed:k,changed:l}"
+new_r = "let l=i(b.getModels())!==h;return (0,e.nx)(),(0,f.kn)(),{completed:k,changed:l}"
+if old_r in rsrc:
+    refresh.write_text(rsrc.replace(old_r, new_r, 1), encoding="utf-8")
+elif new_r not in rsrc:
+    print("[pi-stack] WARNING: /api/models/refresh anchor not found; skipping patch", file=sys.stderr)
+PY_WEB
+    else
+      ln -sfn "$SRC_DIR/.next/server/app" "$RUNTIME_DIR/.next/server/app"
+    fi
+
+    echo "[pi-stack] Starting pure pi-web on $HOST:$PORT (runtime=$RUNTIME_DIR, no bridge)..."
+    exec "${nodejs_24}/bin/node" "$RUNTIME_DIR/bin/pi-web.js" --port "$PORT" --hostname "$HOST" --no-open
   '';
 
   systemdUnits = runCommand "pi-stack-systemd-units" {} ''
@@ -71,22 +224,30 @@ Environment=PI_WEB_HOSTNAME=127.0.0.1
 WantedBy=default.target
 UNIT_EOF
   '';
+  webBin = runCommand "pi-web-bin" {} ''
+    mkdir -p "$out/bin"
+    ln -s "${web}/bin/pi-web" "$out/bin/pi-web"
+  '';
+  optchatGcBin = runCommand "optchat-cache-gc-bin" {} ''
+    mkdir -p "$out/bin"
+    ln -s "${optchatBranchMemory}/bin/optchat-cache-gc" "$out/bin/optchat-cache-gc"
+  '';
 in
 symlinkJoin {
   name = "pi-stack-0.2.0";
   paths = [
     runner
     cli
-    web
-    optchatBranchMemory
+    webBin
+    optchatGcBin
     gui
   ];
   passthru = {
-    inherit optchat optchatBranchMemory web cli gui pi-coding-agent systemdUnits;
+    inherit optchat optchatBranchMemory web cli gui pi-coding-agent systemdUnits exaCli imgRead rea;
     nixosModule = ./module.nix;
   };
   meta = with lib; {
-    description = "Pure Pi Web + EasyCLIProxyAPI + canonical OptChat summary-tree branch memory";
+    description = "Pure Pi Web + canonical OptChat summary-tree branch memory";
     license = licenses.mit;
     platforms = [ "x86_64-linux" ];
     mainProgram = "pi-stack";

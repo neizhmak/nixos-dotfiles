@@ -137,6 +137,94 @@ test("GC deletes orphaned chat nodes while keeping 100% of nodes shared with a s
   assert.equal(listAllFiles(cacheDir).length, 0, "all cache files must be gone when no sessions remain");
 });
 
+
+test("GC preserves 100% of live nodes in branches that contain context_edit omissions and sweeps only unreferenced nodes", async () => {
+  const sessionsDir = path.join(tmp, "sessions-omit");
+  const cacheDir = path.join(tmp, "cache-omit");
+  const cache = new MerkleTreeCache(cacheDir);
+  const compress = async (inp) => `O(${inp.part.l}:${inp.part.i}): ${inp.source.slice(0, 16)} ` + "y".repeat(260);
+
+  // Build a branch where an assistant error message was omitted by a later context_edit
+  // (plus a second fork WITHOUT the context_edit to verify per-branch isolation).
+  const errRow = {
+    type: "message",
+    id: "err1",
+    parentId: "u0",
+    timestamp: ts,
+    message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 quota", content: [], timestamp: 2001 },
+  };
+  const omitRows = [
+    { type: "session", version: 3, id: "omit-chat", timestamp: ts },
+    { type: "message", id: "u0", parentId: null, timestamp: ts, message: { role: "user", content: long("OMIT_U0"), timestamp: 2000 } },
+    errRow,
+    { type: "context_edit", id: "ed1", parentId: "err1", timestamp: ts, targetId: "err1", replacement: null },
+    { type: "custom_message", id: "cm1", parentId: "ed1", timestamp: ts, customType: "auto-continue-retry", content: "[retry 1]", display: false },
+    { type: "message", id: "a1", parentId: "cm1", timestamp: ts, message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: long("OMIT_A1") }], timestamp: 2002 } },
+    { type: "message", id: "u2", parentId: "a1", timestamp: ts, message: { role: "user", content: long("OMIT_U2"), timestamp: 2003 } },
+  ];
+  // Populate cache using the REAL extractBranchMessages (matching optchat-branch-memory/index.ts)
+  const { extractBranchMessages } = await import(path.join(tmp, "index.ts"));
+  const extracted = extractBranchMessages(omitRows, () => "[image]");
+  const store = new MerkleBranchStore(cache);
+  const seeded = store.seed(extracted.entries);
+  const mem = new Memory({ store, saved: seeded.saved }, compress, () => {}, VIEW, 4);
+  await mem.settle(undefined, "tree");
+  mem.close();
+
+  // Also inject a genuinely orphaned node in the cache
+  cache.putNode("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "orphan", 6);
+
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionsDir, "omit.jsonl"), omitRows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+  const stats = runGc({ sessionsDir, cacheDir, minAgeSeconds: 0 });
+  assert.equal(stats.deletedFiles, 1, `expected only the 1 orphan deleted, got ${JSON.stringify(stats)}`);
+
+  // Verify 0 LLM calls needed when reloading the branch with context_edit
+  let recompute = 0;
+  const vStore = new MerkleBranchStore(cache);
+  const vSeed = vStore.seed(extracted.entries);
+  const vMem = new Memory(
+    { store: vStore, saved: vSeed.saved },
+    async () => { recompute++; return "SHOULD_NOT_RUN"; },
+    () => {},
+    VIEW,
+    4,
+  );
+  await vMem.settle(undefined, "tree");
+  vMem.close();
+  assert.equal(recompute, 0, "branch with context_edit must keep 100% cache hit after GC");
+});
+
+
+test("GC keeps 100% of nodes in branches with unomitted error/aborted and non-ignored custom_message", async () => {
+  const sessionsDir = path.join(tmp, "sessions-sym");
+  const cacheDir = path.join(tmp, "cache-sym");
+  const cache = new MerkleTreeCache(cacheDir);
+  const compress = async (inp) => `M(${inp.part.l}:${inp.part.i}): ${inp.source.slice(0, 16)} ` + "z".repeat(260);
+  const rows = [
+    { type: "session", version: 3, id: "sym-chat", timestamp: ts },
+    { type: "message", id: "u0", parentId: null, timestamp: ts, message: { role: "user", content: long("SYM_U0"), timestamp: 3000 } },
+    { type: "message", id: "e_raw", parentId: "u0", timestamp: ts, message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429", content: [], timestamp: 3001 } },
+    { type: "message", id: "a_raw", parentId: "e_raw", timestamp: ts, message: { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted", content: [], timestamp: 3002 } },
+    { type: "custom_message", id: "cm_keep", parentId: "a_raw", timestamp: ts, customType: "ancu-completion-guard", content: long("SYM_CM"), display: false },
+    { type: "message", id: "a1", parentId: "cm_keep", timestamp: ts, message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: long("SYM_A1") }], timestamp: 3003 } },
+  ];
+  const { extractBranchMessages } = await import(path.join(tmp, "index.ts"));
+  const extracted = extractBranchMessages(rows, () => "[image]");
+  const store = new MerkleBranchStore(cache);
+  const seeded = store.seed(extracted.entries);
+  const mem = new Memory({ store, saved: seeded.saved }, compress, () => {}, VIEW, 4);
+  await mem.settle(undefined, "tree");
+  mem.close();
+
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  fs.writeFileSync(path.join(sessionsDir, "sym.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+
+  const stats = runGc({ sessionsDir, cacheDir, minAgeSeconds: 0 });
+  assert.equal(stats.deletedFiles, 0, `expected 0 deleted files, got ${JSON.stringify(stats)}`);
+});
+
 test.after(() => {
   const walk = (d) => {
     fs.chmodSync(d, 0o755);

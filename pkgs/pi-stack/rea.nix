@@ -7,6 +7,7 @@
   nodejs_24,
   binutils,
   file,
+  proxyUrl ? null,
 }:
 
 stdenv.mkDerivation rec {
@@ -57,11 +58,12 @@ stdenv.mkDerivation rec {
     for binName in rea rea-agents; do
       makeWrapper ${nodejs_24}/bin/node "$out/bin/$binName" \
         --prefix PATH : ${lib.makeBinPath [ nodejs_24 binutils file ]} \
-        --run 'export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-http://127.0.0.1:10809}}"' \
+        ${lib.optionalString (proxyUrl != null) ''
+        --run 'export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-${proxyUrl}}}"' \
         --run 'export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"' \
         --run 'export NO_PROXY="localhost,127.0.0.1,::1''${NO_PROXY:+,$NO_PROXY}''${no_proxy:+,$no_proxy}"' \
         --run 'export https_proxy="$HTTPS_PROXY" http_proxy="$HTTP_PROXY" no_proxy="$NO_PROXY"' \
-        --add-flags "$out/lib/node_modules/rea-agents/scripts/rea.mjs"
+        ''}--add-flags "$out/lib/node_modules/rea-agents/scripts/rea.mjs"
     done
 
     runHook postInstall

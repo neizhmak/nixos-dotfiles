@@ -11,14 +11,14 @@
 
 buildNpmPackage rec {
   pname = "pi-web";
-  version = "0.23.0";
+  version = "0.25.0";
 
   src = fetchurl {
     url = "https://registry.npmjs.org/@agegr/pi-web/-/pi-web-${version}.tgz";
-    hash = "sha256-fxEEyOwprQnBOkLz+rumvyNlwihcT6vykMQhlOo3rcE=";
+    hash = "sha256-ANd4nej5ok5wWDTQoHqTzKM1k0xlGljJZm7eCHlrsiQ=";
   };
 
-  npmDepsHash = "sha256-UgSehDKlNLnG/kQG5M+2YpI2+VUncNJZqlwbKWGOBGY=";
+  npmDepsHash = "sha256-sLm+kZHBlY7ER0ZJo847jgx69kRz9ickULvcgE87l8k=";
 
   nodejs = nodejs_24;
   env.NEXT_TELEMETRY_DISABLED = "1";

@@ -37,7 +37,7 @@ fs.copyFileSync("/etc/nixos/pkgs/pi-stack/extensions/optchat-branch-memory/index
 const { Memory, VIEW, memoryTools, searchTool } = await import(
   path.join(nm, "pi-optchat", "dist", "core", "index.js")
 );
-const { MerkleTreeCache, MerkleBranchStore, extractBranchMessages } = await import(extCopy);
+const { default: optchatBranchMemory, MerkleTreeCache, MerkleBranchStore, extractBranchMessages, computePreviousExchange, isRetryStartEvent, isSkippedAssistantMessage, normalizeCustomMessage, splitBranchForRetry, waitForViewReady } = await import(extCopy);
 
 test("MerkleBranchStore reuses 100% cached summary nodes on fork and side chat (btw), and only misses edited tail on Edit-from-here", async () => {
   const cacheDir = path.join(tmp, "cache");
@@ -278,4 +278,311 @@ test.after(() => {
     try { walk(distDir); } catch {}
   }
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("extractBranchMessages and computePreviousExchange respect context_edit omissions and ignore auto-continue-retry", () => {
+  const branch = [
+    { type: "message", id: "u1", timestamp: "2026-12-22T00:00:00.000Z", message: { role: "user", timestamp: 1, content: "hello" } },
+    { type: "message", id: "a1", timestamp: "2026-12-22T00:00:01.000Z", message: { role: "assistant", timestamp: 2, stopReason: "stop", content: [{ type: "text", text: "world" }] } },
+    { type: "message", id: "e1", timestamp: "2026-12-22T00:00:02.000Z", message: { role: "assistant", timestamp: 3, stopReason: "error", errorMessage: "HTTP 401 unauthorized", content: [] } },
+    { type: "context_edit", id: "ce1", timestamp: "2026-12-22T00:00:03.000Z", targetId: "e1", replacement: null },
+    { type: "custom_message", id: "cm1", timestamp: "2026-12-22T00:00:04.000Z", customType: "auto-continue-retry", content: "[retry 123]", display: false },
+  ];
+
+  const extracted = extractBranchMessages(branch, () => "[image]");
+  assert.equal(extracted.messages.length, 2);
+  assert.deepEqual(extracted.entries.map((e) => e.text), ["hello", "world"]);
+  assert.ok(!extracted.entries.some((e) => e.text.includes("401") || e.text.includes("[retry")));
+
+  const prev = computePreviousExchange(branch, 16000, () => "[image]");
+  assert.equal(prev.length, 2);
+  assert.equal(prev[0].role, "user");
+  assert.equal(prev[1].role, "assistant");
+});
+
+test("waitForViewReady waits past transient compactor stall (zero placeholders) without waiting for unrelated merges", async () => {
+  const cacheDir = path.join(tmp, "semi-sync-cache");
+  const cache = new MerkleTreeCache(cacheDir);
+  const store = new MerkleBranchStore(cache);
+  const longText = (tag) => `${tag} `.repeat(120).trim();
+  const entries = [
+    { kind: "user", text: longText("semi-u0"), date: "2026-12-22T10:00:00.000Z" },
+    { kind: "talk", text: longText("semi-t0"), date: "2026-12-22T10:01:00.000Z" },
+  ];
+  const seeded = store.seed(entries);
+  let calls = 0;
+  // Fail once (causes `stalled` under plain `turn`!), then succeed on retry.
+  const compressor = async (input) => {
+    calls++;
+    if (calls === 1) throw new Error("transient 429");
+    return `Summary(${calls}, ${input.part.l}:${input.part.i}): ${String(input.source).slice(0, 24)} ` + "x".repeat(280);
+  };
+  const mem = new Memory({ store, saved: seeded.saved }, compressor, () => {}, 64_000, 8, 50);
+  try {
+    // Plain settle("turn") would return early while stalled with placeholder text;
+    // waitForViewReady MUST keep waiting until the retry builds the view node.
+    await waitForViewReady(mem);
+    assert.equal(mem.ready, true);
+    const rendered = mem.render();
+    assert.ok(!rendered.includes("not summarized yet"), `unexpected placeholder in view: ${rendered}`);
+    assert.ok(calls >= 2, `expected retry after stall, got calls=${calls}`);
+
+    // AbortSignal must cancel cleanly even if stalled.
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(() => waitForViewReady({
+      ready: false,
+      settle: async (sig) => { if (sig?.aborted) throw new Error("Memory wait cancelled."); },
+      onChange: () => () => {},
+    }, ac.signal), /cancelled/i);
+  } finally {
+    mem.close();
+  }
+});
+
+test("splitBranchForRetry and isRetryStartEvent preserve exact uninterrupted state on /retry without over-compression", async () => {
+  assert.equal(isRetryStartEvent({ messageType: "custom", message: { role: "custom", customType: "auto-continue-retry" } }), true);
+  assert.equal(isRetryStartEvent({ messageType: "user", message: { role: "user", content: "hello" } }), false);
+  assert.equal(isRetryStartEvent({ messageType: "custom", message: { role: "custom", customType: "other" } }), false);
+
+  const imgRef = () => "[image]";
+  // Long chat: 2 completed exchanges + 1 unfinished task that ran a tool call before failing permanently.
+  const branch = [
+    { type: "message", id: "sys", timestamp: "2026-12-23T00:00:00.000Z", message: { role: "system", content: "sys", timestamp: 0 } },
+    { type: "message", id: "u1", timestamp: "2026-12-23T00:00:01.000Z", message: { role: "user", content: "first task", timestamp: 1 } },
+    { type: "message", id: "a1", timestamp: "2026-12-23T00:00:02.000Z", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "first answer" }], timestamp: 2 } },
+    { type: "message", id: "u2", timestamp: "2026-12-23T00:00:03.000Z", message: { role: "user", content: "second task", timestamp: 3 } },
+    { type: "message", id: "a2", timestamp: "2026-12-23T00:00:04.000Z", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "second answer" }], timestamp: 4 } },
+    // Unfinished turn 3
+    { type: "message", id: "u3", timestamp: "2026-12-23T00:00:05.000Z", message: { role: "user", content: "third task", timestamp: 5 } },
+    { type: "message", id: "a3_tc", timestamp: "2026-12-23T00:00:06.000Z", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } }], timestamp: 6 } },
+    { type: "message", id: "tr1", timestamp: "2026-12-23T00:00:07.000Z", message: { role: "toolResult", toolCallId: "c1", toolName: "bash", content: [{ type: "text", text: "file.txt" }], timestamp: 7 } },
+    // Permanent error omitted by /retry
+    { type: "message", id: "a3_err", timestamp: "2026-12-23T00:00:08.000Z", message: { role: "assistant", stopReason: "error", content: [], errorMessage: "quota error", timestamp: 8 } },
+    { type: "context_edit", targetId: "a3_err", replacement: null },
+    // Earlier message omitted after u3 must still be respected in historyBranch!
+    { type: "context_edit", targetId: "a1", replacement: null },
+    // Hidden retry trigger must be ignored
+    { type: "custom_message", id: "cm_retry", timestamp: "2026-12-23T00:00:09.000Z", customType: "auto-continue-retry", content: "[retry 999]", display: false },
+  ];
+
+  const split = splitBranchForRetry(branch);
+  assert.equal(split.hasUnfinishedTask, true);
+
+  // History strictly before u3, honoring omissions from the FULL branch (a1 omitted)
+  const hist = extractBranchMessages(split.historyBranch, imgRef, split.omitted);
+  assert.deepEqual(
+    hist.entries.map((e) => e.text),
+    ["first task", "second task", "second answer"],
+  );
+
+  // Because a1 was omitted, u1 + u2 + a2 is the single trailing completed exchange.
+  const prevOmitted = computePreviousExchange(split.historyBranch, 16000, imgRef, split.omitted);
+  assert.deepEqual(prevOmitted.map((m) => m.role), ["user", "user", "assistant"]);
+  assert.equal(prevOmitted[0].content, "first task");
+  assert.equal(prevOmitted[1].content, "second task");
+  assert.equal(prevOmitted[2].content[0].text, "second answer");
+
+  // `previous` on /retry must equal byte-for-byte what `computePreviousExchange` returned BEFORE u3 started.
+  const branchBeforeU3 = [
+    ...branch.slice(0, 5),
+    { type: "context_edit", targetId: "a1", replacement: null },
+  ];
+  const prevBefore = computePreviousExchange(branchBeforeU3, 16000, imgRef);
+  assert.deepEqual(prevOmitted, prevBefore);
+
+  // `unfinishedRun` contains u3 -> a3_tc -> tr1 verbatim (NOT compressed into history, error & trigger excluded)
+  assert.deepEqual(
+    split.unfinishedRun.map((m) => m.role),
+    ["user", "assistant", "toolResult"],
+  );
+  assert.equal(split.unfinishedRun[0].content, "third task");
+
+  // Normal branch without any user message falls back safely
+  const emptySplit = splitBranchForRetry([
+    { type: "message", id: "sys", timestamp: "2026-12-23T00:00:00.000Z", message: { role: "system", content: "sys", timestamp: 0 } },
+  ]);
+  assert.equal(emptySplit.hasUnfinishedTask, false);
+  assert.equal(emptySplit.unfinishedRun.length, 0);
+
+  // Verify 100% Merkle cache hit on historyBranch (0 compactor calls for shared prefix before u3)
+  const cacheDir = path.join(tmp, "retry-merkle-cache");
+  const cache = new MerkleTreeCache(cacheDir);
+  const store1 = new MerkleBranchStore(cache);
+  const s1 = store1.seed(hist.entries);
+  let calls = 0;
+  const comp = async (input) => {
+    calls++;
+    return `Summary(${calls}, ${input.part.l}:${input.part.i}): ` + "z".repeat(280);
+  };
+  const m1 = new Memory({ store: store1, saved: s1.saved }, comp, () => {}, 64_000, 8, 50);
+  await waitForViewReady(m1);
+  m1.close();
+  const callsAfterHistory = calls;
+
+  const store2 = new MerkleBranchStore(cache);
+  const s2 = store2.seed(hist.entries);
+  const m2 = new Memory({ store: store2, saved: s2.saved }, comp, () => {}, 64_000, 8, 50);
+  await waitForViewReady(m2);
+  m2.close();
+  assert.equal(calls, callsAfterHistory, "retry historyBranch must hit Merkle cache with 0 compactor LLM calls");
+});
+
+test("optchat-branch-memory message_end ignores error, aborted, and empty suppressed stop messages regardless of load order", async () => {
+  const handlers = new Map();
+  const pi = {
+    on: (name, fn) => handlers.set(name, fn),
+    registerTool: () => {},
+    getActiveTools: () => [],
+    setActiveTools: () => {},
+    getThinkingLevel: () => "low",
+  };
+  optchatBranchMemory(pi);
+  const ctx = {
+    model: { provider: "cliproxyapi", id: "gemini-helium-pool", contextWindow: 1048576, input: ["text"] },
+    ui: { notify: () => {}, setWorkingMessage: () => {} },
+    sessionManager: { getBranch: () => [] },
+    getSystemPrompt: () => "sys",
+  };
+
+  await handlers.get("before_agent_start")({}, ctx);
+  const me = handlers.get("message_end");
+
+  const realUser = { role: "user", content: "hello", timestamp: 1 };
+  await me({ message: realUser }, ctx);
+
+  // Simulate optchat running BEFORE auto-continue (sees raw error/aborted)
+  assert.equal(await me({ message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429", content: [], timestamp: 2 } }, ctx), undefined);
+  assert.equal(await me({ message: { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted", content: [], timestamp: 3 } }, ctx), undefined);
+
+  // Simulate optchat running AFTER auto-continue (sees empty suppressed stop)
+  assert.equal(await me({ message: { role: "assistant", stopReason: "stop", content: [], timestamp: 4 } }, ctx), undefined);
+  assert.equal(await me({ message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "   " }], timestamp: 5 } }, ctx), undefined);
+
+  // Now inspect context_with_system: ONLY the real user message may be present (none of the 4 failed/suppressed placeholders)
+  // Avoid compactor network calls by testing via empty historyBranch; view is "" immediately.
+  const cw = await handlers.get("context_with_system")({
+    messages: [{ role: "system", content: "sys", timestamp: 0 }, realUser],
+  }, ctx);
+  assert.ok(cw && Array.isArray(cw.messages));
+  const assistantRoles = cw.messages.filter((m) => m.role === "assistant");
+  assert.equal(assistantRoles.length, 0);
+});
+
+test("extractBranchMessages, live syncNewCustomMessages, and splitBranchForRetry handle custom_message append-only without duplicates or cache breaks", async () => {
+  assert.equal(isSkippedAssistantMessage({ role: "assistant", stopReason: "error", content: [] }), true);
+  assert.equal(isSkippedAssistantMessage({ role: "assistant", stopReason: "aborted", content: [] }), true);
+  assert.equal(isSkippedAssistantMessage({ role: "assistant", stopReason: "stop", content: [] }), true);
+  assert.equal(isSkippedAssistantMessage({ role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "  " }] }), true);
+  assert.equal(isSkippedAssistantMessage({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] }), false);
+  assert.equal(isSkippedAssistantMessage({ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }] }), false);
+
+  const norm = normalizeCustomMessage("external reminder", "2026-12-25T10:00:00.000Z");
+  assert.equal(norm.role, "user");
+  assert.equal(norm.content, "external reminder");
+
+  const branch = [
+    { type: "message", id: "u1", timestamp: "2026-12-25T10:00:00.000Z", message: { role: "user", content: "hello", timestamp: 1 } },
+    { type: "message", id: "e_unomitted", timestamp: "2026-12-25T10:00:01.000Z", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429", content: [], timestamp: 2 } },
+    { type: "message", id: "a_unomitted", timestamp: "2026-12-25T10:00:02.000Z", message: { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted", content: [], timestamp: 3 } },
+    { type: "message", id: "s_empty", timestamp: "2026-12-25T10:00:03.000Z", message: { role: "assistant", stopReason: "stop", content: [], timestamp: 4 } },
+    { type: "custom_message", id: "cm_keep", timestamp: "2026-12-25T10:00:04.000Z", customType: "goal-continue", content: "keep going", display: false },
+    { type: "custom_message", id: "cm_drop", timestamp: "2026-12-25T10:00:05.000Z", customType: "auto-continue-retry", content: "[retry 1]", display: false },
+    { type: "message", id: "a1", timestamp: "2026-12-25T10:00:06.000Z", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], timestamp: 5 } },
+  ];
+
+  const extracted = extractBranchMessages(branch, () => "[image]");
+  assert.deepEqual(
+    extracted.entries.map((e) => [e.kind, e.text]),
+    [
+      ["user", "hello"],
+      ["user", "keep going"],
+      ["talk", "done"],
+    ],
+  );
+
+  // Verify splitBranchForRetry keeps non-ignored goal-continue inside unfinishedRun
+  const split = splitBranchForRetry(branch);
+  assert.equal(split.hasUnfinishedTask, true);
+  assert.deepEqual(
+    split.unfinishedRun.map((m) => [m.role, typeof m.content === "string" ? m.content : m.content[0]?.text]),
+    [
+      ["user", "hello"],
+      ["user", "keep going"],
+      ["assistant", "done"],
+    ],
+  );
+
+  // Verify live run:
+  //  1) `agent_before_settle` appends custom_message to getBranch() WITHOUT emitting message_end -> STILL appears!
+  //  2) Subsequent toolCall + toolResult keep goal-continue IN PLACE (append-only, zero cache break)!
+  //  3) `sendMessage` custom_message (emits message_end AND lands in getBranch()) -> ingested EXACTLY ONCE!
+  const liveBranch = [];
+  const handlers = new Map();
+  optchatBranchMemory({
+    on: (name, fn) => handlers.set(name, fn),
+    registerTool: () => {},
+    getActiveTools: () => [],
+    setActiveTools: () => {},
+    getThinkingLevel: () => "low",
+  });
+  const ctx = {
+    model: { provider: "cliproxyapi", id: "gemini-helium-pool", contextWindow: 1048576, input: ["text"] },
+    ui: { notify: () => {}, setWorkingMessage: () => {} },
+    sessionManager: { getBranch: () => liveBranch },
+    getSystemPrompt: () => "sys",
+  };
+  await handlers.get("before_agent_start")({}, ctx);
+  const u1 = { role: "user", content: "earn", timestamp: 1 };
+  const a1 = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "report" }], timestamp: 2 };
+  await handlers.get("message_end")({ message: u1 }, ctx);
+  await handlers.get("message_end")({ message: a1 }, ctx);
+  liveBranch.push(
+    { type: "message", id: "u1", timestamp: "2026-12-25T10:00:00.000Z", message: u1 },
+    { type: "message", id: "a1", timestamp: "2026-12-25T10:00:01.000Z", message: a1 },
+    // Committed by _commitBoundaryDrafts: NO message_end!
+    { type: "custom_message", id: "gc1", timestamp: "2026-12-25T10:00:02.000Z", customType: "goal-continue", content: "Goal is still active", display: false },
+  );
+
+  const textOf = (m) => (typeof m.content === "string" ? m.content : (m.content || []).map((b) => b.text || "").join(" ")).replace(/^<chat>[\s\S]*?<\/chat>\s*/, "");
+  const cw1 = await handlers.get("context_with_system")({ messages: [{ role: "system", content: "sys", timestamp: 0 }, u1, a1] }, ctx);
+  assert.deepEqual(
+    cw1.messages.slice(1).map((m) => [m.role, textOf(m).includes("Goal is still active") ? "goal-continue" : textOf(m).slice(0, 12)]),
+    [
+      ["user", "earn"],
+      ["assistant", "report"],
+      ["user", "goal-continue"],
+    ],
+  );
+
+  // Next step inside the same run: toolCall + toolResult -> goal-continue MUST remain right where it was!
+  const a2 = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "tc1", name: "bash", arguments: {} }], timestamp: 3 };
+  const tr2 = { role: "toolResult", toolCallId: "tc1", toolName: "bash", content: [{ type: "text", text: "ok" }], timestamp: 4 };
+  await handlers.get("message_end")({ message: a2 }, ctx);
+  await handlers.get("message_end")({ message: tr2 }, ctx);
+  // Also simulate a sendMessage custom message that emits message_end AND is appended to getBranch()
+  const cm2 = { role: "custom", customType: "ancu-completion-guard", content: "finish", display: false, timestamp: 5 };
+  assert.equal(await handlers.get("message_end")({ message: cm2 }, ctx), undefined);
+  liveBranch.push(
+    { type: "message", id: "a2", timestamp: "2026-12-25T10:00:03.000Z", message: a2 },
+    { type: "message", id: "tr2", timestamp: "2026-12-25T10:00:04.000Z", message: tr2 },
+    { type: "custom_message", id: "cm2", timestamp: "2026-12-25T10:00:05.000Z", customType: "ancu-completion-guard", content: "finish", display: false },
+  );
+
+  const cw2 = await handlers.get("context_with_system")({ messages: [{ role: "system", content: "sys", timestamp: 0 }, u1, a1, a2, tr2, cm2] }, ctx);
+  const seq2 = cw2.messages.slice(1).map((m) => [m.role, textOf(m).includes("Goal is still active") ? "goal-continue" : textOf(m).slice(0, 12)]);
+  assert.equal(seq2.filter(([, t]) => t === "goal-continue").length, 1);
+  assert.equal(seq2.filter(([, t]) => t === "finish").length, 1);
+  // Exact prefix preserved: [u1, a1, goal-continue] is untouched before [a2, tr2, finish]
+  assert.deepEqual(seq2.slice(0, 3), cw1.messages.slice(1).map((m) => [m.role, textOf(m).includes("Goal is still active") ? "goal-continue" : textOf(m).slice(0, 12)]));
+  assert.equal(seq2[3][0], "assistant");
+  assert.equal(seq2[4][0], "toolResult");
+  assert.deepEqual(seq2[5], ["user", "finish"]);
+
+  // Reloading from liveBranch must match the exact same sequence (100% cache hit on reload/GC)
+  const reloaded = extractBranchMessages(liveBranch, () => "[image]");
+  assert.deepEqual(
+    reloaded.entries.map((e) => e.kind),
+    ["user", "talk", "user", "tool", "echo", "user"],
+  );
 });
