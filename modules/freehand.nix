@@ -42,19 +42,19 @@ let
     export http_proxy="$HTTP_PROXY"
     export no_proxy="$NO_PROXY"
 
-    # Resolve EasyCLIProxyAPI key from ~/.prime/agent/cliproxyapi.json if present, else default to 123456
+    # Resolve EasyCLIProxyAPI key from ~/.pi/agent/cliproxyapi.json if present, else default to 123456
     key="123456"
-    if [ -f "$HOME/.prime/agent/cliproxyapi.json" ]; then
-      k="$(${pkgs.jq}/bin/jq -r '.apiKey // empty' "$HOME/.prime/agent/cliproxyapi.json" 2>/dev/null || true)"
+    if [ -f "$HOME/.pi/agent/cliproxyapi.json" ]; then
+      k="$(${pkgs.jq}/bin/jq -r '.apiKey // empty' "$HOME/.pi/agent/cliproxyapi.json" 2>/dev/null || true)"
       if [ -n "$k" ]; then
         key="$k"
       fi
     fi
     export EASYCLIPROXY_API_KEY="$key"
 
-    # Resolve EXA_API_KEY from ~/.prime/agent/auth.json if not already in environment
-    if [ -z "''${EXA_API_KEY:-}" ] && [ -f "$HOME/.prime/agent/auth.json" ]; then
-      EXA_API_KEY="$(${pkgs.jq}/bin/jq -r '.exa.key // empty' "$HOME/.prime/agent/auth.json" 2>/dev/null || true)"
+    # Resolve EXA_API_KEY from ~/.pi/agent/auth.json if not already in environment
+    if [ -z "''${EXA_API_KEY:-}" ] && [ -f "$HOME/.pi/agent/auth.json" ]; then
+      EXA_API_KEY="$(${pkgs.jq}/bin/jq -r '.exa.key // empty' "$HOME/.pi/agent/auth.json" 2>/dev/null || true)"
       if [ -n "$EXA_API_KEY" ]; then
         export EXA_API_KEY
       fi
@@ -200,9 +200,9 @@ let
       export http_proxy="$HTTP_PROXY"
       export no_proxy="$NO_PROXY"
 
-      # Resolve EXA_API_KEY from ~/.prime/agent/auth.json if not already in environment
-      if [ -z "''${EXA_API_KEY:-}" ] && [ -f "$home/.prime/agent/auth.json" ]; then
-        EXA_API_KEY="$(${pkgs.jq}/bin/jq -r '.exa.key // empty' "$home/.prime/agent/auth.json" 2>/dev/null || true)"
+      # Resolve EXA_API_KEY from ~/.pi/agent/auth.json if not already in environment
+      if [ -z "''${EXA_API_KEY:-}" ] && [ -f "$home/.pi/agent/auth.json" ]; then
+        EXA_API_KEY="$(${pkgs.jq}/bin/jq -r '.exa.key // empty' "$home/.pi/agent/auth.json" 2>/dev/null || true)"
         if [ -n "$EXA_API_KEY" ]; then
           export EXA_API_KEY
         fi

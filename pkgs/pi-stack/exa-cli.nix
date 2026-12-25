@@ -30,8 +30,8 @@ stdenvNoCC.mkDerivation rec {
 
     cat > "$out/bin/exa" << WRAPPER
 #!/bin/sh
-if [ -z "\''${EXA_API_KEY:-}" ] && [ -f "\$HOME/.prime/agent/auth.json" ]; then
-  EXA_API_KEY="\$(${jq}/bin/jq -r '.exa.key // empty' "\$HOME/.prime/agent/auth.json" 2>/dev/null || true)"
+if [ -z "\''${EXA_API_KEY:-}" ] && [ -f "\$HOME/.pi/agent/auth.json" ]; then
+  EXA_API_KEY="\$(${jq}/bin/jq -r '.exa.key // empty' "\$HOME/.pi/agent/auth.json" 2>/dev/null || true)"
   if [ -n "\$EXA_API_KEY" ]; then
     export EXA_API_KEY
   fi
