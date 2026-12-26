@@ -2,7 +2,7 @@
   lib,
   stdenvNoCC,
   makeWrapper,
-  nodejs_24,
+  nodejs,
   optchat,
   pi-coding-agent,
 }:
@@ -18,7 +18,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
 
-    # Put source outside node_modules so Node 24 native TypeScript stripping allows
+    # Put source outside node_modules so Node native TypeScript stripping allows
     # optchat-cache-gc to import ./index.ts directly (single source of truth for hashes).
     share="$out/share/pi-optchat-branch-memory"
     dest="$out/lib/node_modules/pi-optchat-branch-memory"
@@ -55,7 +55,7 @@ stdenvNoCC.mkDerivation {
 }
 PKG
 
-    makeWrapper ${nodejs_24}/bin/node "$out/bin/optchat-cache-gc" \
+    makeWrapper ${nodejs}/bin/node "$out/bin/optchat-cache-gc" \
       --add-flags "$share/gc.mjs"
 
     runHook postInstall

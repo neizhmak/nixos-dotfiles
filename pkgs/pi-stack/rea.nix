@@ -4,7 +4,7 @@
   fetchurl,
   makeWrapper,
   autoPatchelfHook,
-  nodejs_24,
+  nodejs,
   binutils,
   file,
   proxyUrl ? null,
@@ -56,8 +56,8 @@ stdenv.mkDerivation rec {
     fi
 
     for binName in rea rea-agents; do
-      makeWrapper ${nodejs_24}/bin/node "$out/bin/$binName" \
-        --prefix PATH : ${lib.makeBinPath [ nodejs_24 binutils file ]} \
+      makeWrapper ${nodejs}/bin/node "$out/bin/$binName" \
+        --prefix PATH : ${lib.makeBinPath [ nodejs binutils file ]} \
         ${lib.optionalString (proxyUrl != null) ''
         --run 'export HTTPS_PROXY="''${https_proxy:-''${HTTPS_PROXY:-${proxyUrl}}}"' \
         --run 'export HTTP_PROXY="''${http_proxy:-''${HTTP_PROXY:-$HTTPS_PROXY}}"' \

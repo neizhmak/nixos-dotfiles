@@ -3,7 +3,7 @@
   writeShellScriptBin,
   runCommand,
   symlinkJoin,
-  nodejs_24,
+  nodejs,
   python3,
   pi-coding-agent,
   callPackage,
@@ -33,7 +33,7 @@ let
     export PI_WEB_HOSTNAME="$HOST"
     export PI_WEB_NO_OPEN=1
     export PI_BIN="''${PI_BIN:-${cli}/bin/pi-stack-cli}"
-    export PATH="${lib.makeBinPath [ nodejs_24 ]}:$PATH"
+    export PATH="${lib.makeBinPath [ nodejs ]}:$PATH"
 
     # pi-web >=0.25.0 enforces rotating previewModeId/signing/encryption keys inside
     # .next/prerender-manifest.json and .next/server/preview-props.json on every launch.
@@ -184,7 +184,7 @@ PY_WEB
     fi
 
     echo "[pi-stack] Starting pure pi-web on $HOST:$PORT (runtime=$RUNTIME_DIR, no bridge)..."
-    exec "${nodejs_24}/bin/node" "$RUNTIME_DIR/bin/pi-web.js" --port "$PORT" --hostname "$HOST" --no-open
+    exec "${nodejs}/bin/node" "$RUNTIME_DIR/bin/pi-web.js" --port "$PORT" --hostname "$HOST" --no-open
   '';
 
   systemdUnits = runCommand "pi-stack-systemd-units" {} ''

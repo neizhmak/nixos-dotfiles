@@ -77,7 +77,7 @@ USAGE
       pkgs.nixos-rebuild
       pkgs.nix-update
       pkgs.prefetch-npm-deps
-      pkgs.nodejs_24
+      pkgs.nodejs
       pkgs.curl
       pkgs.jq
       pkgs.gnutar

@@ -103,7 +103,7 @@ PYEOF
 
       checks.${system} = {
         helpers = pkgs.runCommand "portable-nixos-helper-tests" {
-          nativeBuildInputs = [ pythonTestEnv pkgs.nodejs_24 ];
+          nativeBuildInputs = [ pythonTestEnv pkgs.nodejs ];
         } ''
           export PYTHONDONTWRITEBYTECODE=1
           python3 -B -m unittest discover -s ${self}/tests -v

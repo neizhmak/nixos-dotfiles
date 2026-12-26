@@ -5,7 +5,7 @@
   fetchurl,
   makeBinaryWrapper,
   autoPatchelfHook,
-  nodejs_24,
+  nodejs,
   libxcb,
   ripgrep,
   fd,
@@ -22,7 +22,7 @@ buildNpmPackage rec {
 
   npmDepsHash = "sha256-Wb0jWCkl+zmxUgVQykCq9wUUeiZamLCHnyaNsKpBQvw=";
 
-  nodejs = nodejs_24;
+  inherit nodejs;
   nativeBuildInputs = [
     makeBinaryWrapper
     autoPatchelfHook
@@ -50,7 +50,7 @@ buildNpmPackage rec {
       "$pkgDir/node_modules/@earendil-works/pi-tui/native/win32" \
       "$pkgDir/node_modules/@earendil-works/pi-tui/native/linux/prebuilds/linux-arm64"
 
-    makeWrapper ${nodejs_24}/bin/node "$out/bin/pi" \
+    makeWrapper ${nodejs}/bin/node "$out/bin/pi" \
       --add-flags "$pkgDir/dist/bundle/cli.js" \
       --prefix PATH : ${lib.makeBinPath [ ripgrep fd ]} \
       --set-default PI_SKIP_VERSION_CHECK 1 \

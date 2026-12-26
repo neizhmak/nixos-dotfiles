@@ -1,11 +1,5 @@
-final: prev:
-let
-  localPkg = final.callPackage ./pi-coding-agent {};
-in
-{
-  pi-coding-agent =
-    if prev ? pi-coding-agent && prev.lib.versionAtLeast prev.pi-coding-agent.version localPkg.version then
-      prev.pi-coding-agent
-    else
-      localPkg;
+# Always use the local npm-based recipe instead of nixpkgs' lagging monorepo build
+# so pi stays current and preserves the @earendil-works/pi-coding-agent layout.
+final: prev: {
+  pi-coding-agent = final.callPackage ./pi-coding-agent {};
 }

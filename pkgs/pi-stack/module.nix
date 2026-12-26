@@ -236,7 +236,7 @@ in {
       reloadIfChanged = true;
       restartTriggers = [ cfg.wrappedPackage piStackStart ];
       path = [
-        pkgs.nodejs_24
+        pkgs.nodejs
         pkgs.xonsh
         pkgs.bash
         pkgs.coreutils

@@ -6,7 +6,7 @@
   makeWrapper,
   autoPatchelfHook,
   libxcb,
-  nodejs_24,
+  nodejs,
 }:
 
 buildNpmPackage rec {
@@ -20,7 +20,7 @@ buildNpmPackage rec {
 
   npmDepsHash = "sha256-sLm+kZHBlY7ER0ZJo847jgx69kRz9ickULvcgE87l8k=";
 
-  nodejs = nodejs_24;
+  inherit nodejs;
   env.NEXT_TELEMETRY_DISABLED = "1";
 
   nativeBuildInputs = [
@@ -55,7 +55,7 @@ buildNpmPackage rec {
       $out/lib/node_modules/pi-web/node_modules/@earendil-works/pi-tui/native/win32
     find $out/lib/node_modules/pi-web/node_modules -maxdepth 3 -iname '*musl*' -exec rm -rf {} +
 
-    makeWrapper ${nodejs_24}/bin/node $out/bin/pi-web \
+    makeWrapper ${nodejs}/bin/node $out/bin/pi-web \
       --add-flags "$out/lib/node_modules/pi-web/bin/pi-web.js" \
       --set NEXT_TELEMETRY_DISABLED 1
 
