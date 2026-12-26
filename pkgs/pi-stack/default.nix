@@ -7,6 +7,7 @@
   python3,
   gnugrep,
   jetbrains-mono,
+  geist-font,
   pi-coding-agent,
   callPackage,
   optchat ? callPackage ./optchat.nix {},
@@ -79,7 +80,7 @@ let
     chmod 0600 "$RUNTIME_DIR/.next/prerender-manifest.json"
 
     # Stage writable .next/static/css and .next/static/media so hide-compaction CSS,
-    # minimalist monochrome theme, and JetBrains Mono woff2 apply without rebuilding pi-web (884 MB).
+    # minimalist monochrome theme, Geist, and JetBrains Mono apply without rebuilding pi-web (884 MB).
     mkdir -p -m 0700 "$RUNTIME_DIR/.next/static" "$RUNTIME_DIR/.next/static/css" "$RUNTIME_DIR/.next/static/media"
     for entry in "$SRC_DIR/.next/static"/* "$SRC_DIR/.next/static"/.[!.]*; do
       [ -e "$entry" ] || continue
@@ -95,21 +96,25 @@ let
         ln -sfn "$entry" "$RUNTIME_DIR/.next/static/media/$(basename "$entry")"
       done
     fi
-    for jb_pair in \
-      "JetBrainsMono[wght].woff2:pi-jetbrains-mono-wght.woff2" \
-      "JetBrainsMono-Italic[wght].woff2:pi-jetbrains-mono-italic-wght.woff2"; do
-      jb_src="${jetbrains-mono.webfont}/share/fonts/woff2/''${jb_pair%%:*}"
-      jb_dst="$RUNTIME_DIR/.next/static/media/''${jb_pair#*:}"
-      if [ -f "$jb_src" ]; then
-        ln -sfn "$jb_src" "$jb_dst"
+    for font_spec in \
+      "${jetbrains-mono.webfont}/share/fonts/woff2/JetBrainsMono[wght].woff2:pi-jetbrains-mono-wght.woff2" \
+      "${jetbrains-mono.webfont}/share/fonts/woff2/JetBrainsMono-Italic[wght].woff2:pi-jetbrains-mono-italic-wght.woff2" \
+      "${geist-font}/share/fonts/truetype/Geist[wght].ttf:pi-geist-wght.ttf" \
+      "${geist-font}/share/fonts/truetype/Geist-Italic[wght].ttf:pi-geist-italic-wght.ttf"; do
+      font_src="''${font_spec%%:*}"
+      font_dst="$RUNTIME_DIR/.next/static/media/''${font_spec#*:}"
+      if [ -f "$font_src" ]; then
+        ln -sfn "$font_src" "$font_dst"
       else
-        echo "[pi-stack] WARNING: font not found: $jb_src" >&2
+        echo "[pi-stack] WARNING: font not found: $font_src" >&2
       fi
     done
     theme_applied=0
+    theme_css_name=""
     for css_src in "$SRC_DIR/.next/static/css"/*.css; do
       [ -f "$css_src" ] || continue
-      css_dst="$RUNTIME_DIR/.next/static/css/$(basename "$css_src")"
+      css_base="$(basename "$css_src")"
+      css_dst="$RUNTIME_DIR/.next/static/css/$css_base"
       cp -f "$css_src" "$css_dst"
       chmod 0644 "$css_dst"
       cat >> "$css_dst" << 'CSS_EOF'
@@ -144,6 +149,7 @@ CSS_EOF
         printf '\n' >> "$css_dst"
         cat "${piWebTheme}" >> "$css_dst"
         theme_applied=1
+        theme_css_name="$css_base"
       fi
     done
     if [ "$theme_applied" -eq 0 ]; then
@@ -212,6 +218,66 @@ elif new_r not in rsrc:
 PY_WEB
     else
       ln -sfn "$SRC_DIR/.next/server/app" "$RUNTIME_DIR/.next/server/app"
+    fi
+
+    # Bust both Next.js immutable HTTP cache and pi-web's sw.js cacheFirst store
+    # whenever pi-web-theme.css changes by appending ?v=<sha256[:10]> to the patched
+    # stylesheet URL inside prerendered HTML, RSC payloads, and client manifests.
+    if [ -n "$theme_css_name" ]; then
+      ${python3}/bin/python3 - "$SRC_DIR/.next/server" "$RUNTIME_DIR/.next/server" "$theme_css_name" "$RUNTIME_DIR/.next/static/css/$theme_css_name" << 'PY_BUST'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+src_root = Path(sys.argv[1])
+dst_root = Path(sys.argv[2])
+css_name = sys.argv[3]
+css_path = Path(sys.argv[4])
+
+ver = hashlib.sha256(css_path.read_bytes()).hexdigest()[:10]
+pattern = re.compile(rf"(static/css/{re.escape(css_name)})(?!\?v=)")
+
+def ensure_real_dir(dst_dir: Path, src_dir: Path) -> None:
+    if dst_dir.is_symlink():
+        dst_dir.unlink()
+        dst_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for entry in src_dir.iterdir():
+            (dst_dir / entry.name).symlink_to(entry)
+    elif not dst_dir.exists():
+        dst_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for entry in src_dir.iterdir():
+            (dst_dir / entry.name).symlink_to(entry)
+
+patched = 0
+for src_file in sorted(src_root.rglob("*")):
+    if not src_file.is_file() or src_file.suffix not in (".html", ".rsc", ".js"):
+        continue
+    rel = src_file.relative_to(src_root)
+    if rel.as_posix() == "app/api/models/refresh/route.js":
+        continue
+    text = src_file.read_text(encoding="utf-8", errors="ignore")
+    if f"static/css/{css_name}" not in text:
+        continue
+    new_text, count = pattern.subn(rf"\1?v={ver}", text)
+    if count == 0:
+        continue
+    cur_src = src_root
+    cur_dst = dst_root
+    for part in rel.parts[:-1]:
+        cur_src = cur_src / part
+        cur_dst = cur_dst / part
+        ensure_real_dir(cur_dst, cur_src)
+    dst_file = cur_dst / rel.name
+    if dst_file.is_symlink() or dst_file.exists():
+        dst_file.unlink()
+    dst_file.write_text(new_text, encoding="utf-8")
+    dst_file.chmod(0o644)
+    patched += 1
+
+if patched == 0:
+    print(f"[pi-stack] WARNING: no .next/server references found for {css_name}; skipping CSS cache-busting", file=sys.stderr)
+PY_BUST
     fi
 
     echo "[pi-stack] Starting pure pi-web on $HOST:$PORT (runtime=$RUNTIME_DIR, no bridge)..."

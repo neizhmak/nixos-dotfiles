@@ -1,15 +1,34 @@
 /*
- * Minimalist monochrome theme layer for pure pi-web.
- * Inspired by unchat.ai, exe.dev, and freehand-web neutral zinc surfaces.
+ * Minimalist monochrome v2 theme layer for pure pi-web.
+ * Synthesizes the three user references:
+ *   - unchat.ai: pure black/white monochrome, focused reading column, mono uppercase h2 + hairline rule
+ *   - exe.dev: JetBrains Mono precision for metadata, section labels, stats, code, and controls
+ *   - freehand-web: calm tonal surfaces, borderless inline code tint, uncluttered top bar without cell walls
  *
- * Appended at runtime (via pkgs/pi-stack/default.nix) only to the stylesheet
- * containing [data-theme=light], leaving upstream package builds untouched and
- * preserving all other built-in themes (mist, rose, sand, lilac, pine, slate,
- * dusk, ember, contrast-light, contrast-dark, zenburn).
+ * Typography (all offline, bundled via pkgs/pi-stack/default.nix):
+ *   - UI / prose: Geist Variable 1.9.2 (full Cyrillic 66/66, crisp geometric editorial proportions)
+ *   - Mono / meta / code: JetBrains Mono 2.304 variable webfont (full Cyrillic)
  *
- * Selectors use html[data-theme=dark] (specificity 0,1,1) so overrides reliably
- * beat upstream html.dark rules for --danger/--warning/--success/--ansi-*.
+ * Scoped strictly to html[data-theme=light] and html[data-theme=dark] (plus initial unset light),
+ * preserving all other built-in themes (mist, rose, sand, lilac, pine, slate, dusk, ember,
+ * contrast-light, contrast-dark, zenburn).
  */
+
+@font-face {
+  font-family: "Geist";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/_next/static/media/pi-geist-wght.ttf") format("truetype");
+}
+
+@font-face {
+  font-family: "Geist";
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/_next/static/media/pi-geist-italic-wght.ttf") format("truetype");
+}
 
 @font-face {
   font-family: "JetBrains Mono";
@@ -27,42 +46,53 @@
   src: url("/_next/static/media/pi-jetbrains-mono-italic-wght.woff2") format("woff2");
 }
 
-/* --- Typography & font defaults (scoped to default light/dark themes) --- */
+/* --- Typography, geometry & density (scoped to default light/dark themes) --- */
 :is(html:not([data-theme]), html[data-theme=light], html[data-theme=dark]) {
-  --font-ui-default: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "Helvetica Neue", "Noto Sans", Arial, sans-serif;
+  --font-ui-default: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", "Noto Sans", Arial, sans-serif;
   --font-mono-default: "Terminal Drawing", "Terminal Drawing Windows", "JetBrains Mono", var(--font-noto-mono), ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   --font-ui: var(--font-ui-default);
   --font-mono: var(--font-mono-default);
+  --top-bar-height: 44px;
+  --row-height: 30px;
+  --row-button: 24px;
   --radius-sm: 4px;
   --radius-md: 6px;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* --- Strict monochrome light palette (unchat.ai / exe.dev / freehand) --- */
+@media (max-width: 640px), (pointer: coarse) {
+  :is(html:not([data-theme]), html[data-theme=light], html[data-theme=dark]) {
+    --top-bar-height: 46px;
+    --row-height: 44px;
+    --row-button: 32px;
+  }
+}
+
+/* --- Strict monochrome light palette (unchat.ai crisp paper + freehand soft sidebar) --- */
 :is(html:not([data-theme]), html[data-theme=light], .settings-theme-chip[data-theme=light], .settings-theme-fill[data-theme=light]) {
   color-scheme: light;
   --bg: #ffffff;
-  --bg-panel: #f7f7f8;
-  --bg-hover: #efefef;
-  --bg-selected: #e7e7ea;
-  --border: #e4e4e7;
+  --bg-panel: #f6f6f7;
+  --bg-hover: #ededf0;
+  --bg-selected: #e5e5e9;
+  --border: #e3e3e6;
   --text: #0b0b0c;
-  --text-muted: #52525b;
-  --text-dim: #71717a;
-  --accent: #18181b;
+  --text-muted: #55555c;
+  --text-dim: #7b7b84;
+  --accent: #0b0b0c;
   --accent-hover: #27272a;
   --accent-contrast: #ffffff;
-  --user-bg: #f4f4f5;
-  --user-border: #e4e4e7;
+  --user-bg: #f4f4f6;
+  --user-border: #e3e3e6;
   --assistant-bg: #ffffff;
-  --tool-bg: #f7f7f8;
-  --bg-subtle: rgba(24, 24, 27, 0.035);
+  --tool-bg: #f6f6f7;
+  --bg-subtle: rgba(11, 11, 12, 0.04);
   --danger: #9f2d2d;
   --warning: #7c5812;
   --success: #245b3a;
-  --diff-added-bg: rgba(36, 91, 58, 0.09);
-  --diff-removed-bg: rgba(159, 45, 45, 0.09);
+  --diff-added-bg: rgba(36, 91, 58, 0.085);
+  --diff-removed-bg: rgba(159, 45, 45, 0.085);
   --ansi-black: #18181b;
   --ansi-red: #9f2d2d;
   --ansi-green: #245b3a;
@@ -81,30 +111,30 @@
   --ansi-bright-white: #a1a1aa;
 }
 
-/* --- Strict monochrome dark palette (deep zinc, never pure harsh #000) --- */
+/* --- Strict monochrome dark palette (unchat.ai #0b0b0c canvas + calm zinc sidebar) --- */
 :is(html[data-theme=dark], .settings-theme-chip[data-theme=dark], .settings-theme-fill[data-theme=dark]) {
   color-scheme: dark;
-  --bg: #0c0c0e;
-  --bg-panel: #131316;
-  --bg-hover: #1c1c20;
-  --bg-selected: #242429;
-  --border: #27272c;
-  --text: #ececee;
-  --text-muted: #9e9ea7;
-  --text-dim: #75757f;
-  --accent: #ececee;
+  --bg: #0b0b0c;
+  --bg-panel: #111113;
+  --bg-hover: #1b1b1f;
+  --bg-selected: #232328;
+  --border: #232328;
+  --text: #f0f0f2;
+  --text-muted: #9b9ba4;
+  --text-dim: #6f6f78;
+  --accent: #f4f4f5;
   --accent-hover: #ffffff;
-  --accent-contrast: #0c0c0e;
-  --user-bg: #17171a;
-  --user-border: #2d2d33;
-  --assistant-bg: #0c0c0e;
-  --tool-bg: #131316;
-  --bg-subtle: rgba(255, 255, 255, 0.03);
+  --accent-contrast: #0b0b0c;
+  --user-bg: #151518;
+  --user-border: #28282e;
+  --assistant-bg: #0b0b0c;
+  --tool-bg: #111113;
+  --bg-subtle: rgba(255, 255, 255, 0.04);
   --danger: #d98282;
   --warning: #c8a86b;
   --success: #79b892;
-  --diff-added-bg: rgba(121, 184, 146, 0.12);
-  --diff-removed-bg: rgba(217, 130, 130, 0.12);
+  --diff-added-bg: rgba(121, 184, 146, 0.11);
+  --diff-removed-bg: rgba(217, 130, 130, 0.11);
   --ansi-black: #18181b;
   --ansi-red: #d98282;
   --ansi-green: #79b892;
@@ -123,103 +153,248 @@
   --ansi-bright-white: #ffffff;
 }
 
-/* --- Terminal panel aligned to neutral monochrome palette --- */
-html[data-theme=light] .terminal-panel[data-terminal-theme=light] {
-  --terminal-bg: #fafafa;
-  --terminal-header-bg: #f4f4f5;
-  --terminal-border: #e4e4e7;
-  --terminal-button-border: #d4d4d8;
-  --terminal-hover-bg: #e7e7ea;
-  --terminal-muted: #52525b;
-  --terminal-strong: #0b0b0c;
-  --terminal-key: #18181b;
-  --terminal-accent: #18181b;
-  --terminal-error-border: #e5c6c6;
-  --terminal-error-bg: #faf2f2;
-  --terminal-error-text: #9f2d2d;
-  --terminal-scrollbar: 113, 113, 122;
+/* --- Base body font enforcement --- */
+:is(html[data-theme=light], html[data-theme=dark]) body {
+  font-family: var(--font-ui);
+  background: var(--bg);
+  color: var(--text);
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .terminal-panel:not([data-terminal-theme=light]) {
-  --terminal-bg: #0f0f11;
-  --terminal-header-bg: #141417;
-  --terminal-border: #27272c;
-  --terminal-button-border: #323238;
-  --terminal-hover-bg: #1e1e23;
-  --terminal-muted: #9e9ea7;
-  --terminal-strong: #ececee;
-  --terminal-key: #d4d4d8;
-  --terminal-accent: #ececee;
-  --terminal-error-border: #4c2d2d;
-  --terminal-error-bg: #221515;
-  --terminal-error-text: #d98282;
-  --terminal-scrollbar: 117, 117, 127;
+/* --- Top bar: open canvas header without vertical spreadsheet cell dividers --- */
+:is(html[data-theme=light], html[data-theme=dark]) div:has(> div > .top-bar-actions) {
+  background: var(--bg) !important;
 }
 
-/* --- Selection --- */
-:is(html[data-theme=light], html[data-theme=dark]) ::selection {
-  background: color-mix(in srgb, var(--text) 14%, transparent);
+:is(html[data-theme=light], html[data-theme=dark]) div:has(> .top-bar-actions) {
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent) !important;
+  padding-inline: 8px !important;
+  gap: 2px !important;
 }
 
-/* --- Focused reading column (tighter than upstream 820px, roomier than 640px for code/tables) --- */
-:is(html[data-theme=light], html[data-theme=dark]) .chat-transcript,
-:is(html[data-theme=light], html[data-theme=dark]) .new-session-hero-inner,
-:is(html[data-theme=light], html[data-theme=dark]) .chat-input-shell > div[style*="--chat-content-max-width"] {
-  max-width: 760px !important;
+/* Left/right icon toggles in top bar */
+:is(html[data-theme=light], html[data-theme=dark]) div:has(> .top-bar-actions) > button {
+  border: 0 !important;
+  border-radius: 6px !important;
+  width: 30px !important;
+  height: 30px !important;
+  margin: auto 2px !important;
+  color: var(--text-dim) !important;
+  transition: background-color 0.12s ease, color 0.12s ease !important;
 }
 
-/* --- Brand mark & login screen --- */
+:is(html[data-theme=light], html[data-theme=dark]) div:has(> .top-bar-actions) > button:hover:not(:disabled) {
+  background: var(--bg-hover) !important;
+  color: var(--text) !important;
+}
+
+/* Action buttons inside .top-bar-actions: clean borderless pills, quiet until hovered */
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions {
+  align-items: center !important;
+  gap: 2px !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions > div:first-child {
+  align-items: center !important;
+  gap: 1px !important;
+  height: auto !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions button {
+  border: 0 !important;
+  border-radius: 6px !important;
+  height: 28px !important;
+  padding-inline: 7px !important;
+  gap: 5px !important;
+  font-family: var(--font-ui) !important;
+  font-size: 11.5px !important;
+  font-weight: 450 !important;
+  letter-spacing: -0.005em !important;
+  color: var(--text-dim) !important;
+  transition: background-color 0.12s ease, color 0.12s ease !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions button svg {
+  width: 13px;
+  height: 13px;
+  opacity: 0.78;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions button:disabled {
+  opacity: 0.35 !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions button:hover:not(:disabled) {
+  background: var(--bg-hover) !important;
+  color: var(--text) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions button[style*="--bg-selected"] {
+  background: var(--bg-selected) !important;
+  color: var(--text) !important;
+  font-weight: 500 !important;
+}
+
+/* Icon-only debug button in top bar */
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions > button[style*="margin-left: auto"] {
+  width: 28px !important;
+  padding: 0 !important;
+}
+
+/* Session token stats readout: crisp exe.dev tabular mono (never clipped if wrapped) */
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-actions > button:last-child:not([style*="margin-left: auto"]) {
+  font-family: var(--font-mono) !important;
+  font-size: 10.5px !important;
+  font-variant-numeric: tabular-nums !important;
+  line-height: 1.25 !important;
+  letter-spacing: -0.01em !important;
+  color: var(--text-dim) !important;
+  padding: 2px 8px !important;
+  column-gap: 8px !important;
+  row-gap: 1px !important;
+  height: auto !important;
+  min-height: 28px !important;
+  max-height: var(--top-bar-height) !important;
+  align-content: center !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .top-bar-session-title {
+  font-family: var(--font-ui);
+  font-size: 12.5px !important;
+  font-weight: 500 !important;
+  letter-spacing: -0.01em;
+}
+
+/* --- Sidebar: quiet freehand-inspired navigation without cell borders --- */
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-container {
+  background: var(--bg-panel) !important;
+  border-right: 1px solid color-mix(in srgb, var(--border) 85%, transparent) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-header {
+  height: var(--top-bar-height);
+  padding: 0 8px 0 10px;
+  gap: 3px;
+  align-items: center;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+}
+
 :is(html[data-theme=light], html[data-theme=dark]) .sidebar-brand {
   font-family: var(--font-mono);
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.02em;
+  margin: 0;
+  padding: 4px 6px;
+  color: var(--text);
 }
 
-html[data-theme=light] .new-session-logo,
-html[data-theme=light] .web-login-brand img {
-  filter: grayscale(1) contrast(1.08);
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-brand.is-version {
+  color: var(--text-muted);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-new-button {
+  height: 28px;
+  padding: 0 10px;
+  margin: 0 2px 0 0;
+  border: 1px solid var(--border);
   border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-html[data-theme=dark] .new-session-logo,
-html[data-theme=dark] .web-login-brand img {
-  filter: grayscale(1) brightness(1.3) contrast(1.1);
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-new-button:not(:disabled):hover {
+  background: var(--bg-hover);
+  border-color: color-mix(in srgb, var(--text) 20%, var(--border));
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-search-toggle,
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-list-mode-toggle {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
   border-radius: 6px;
+  color: var(--text-dim);
+  transition: background-color 0.12s ease, color 0.12s ease;
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .new-session-brand-name {
-  font-weight: 600;
-  letter-spacing: -0.025em;
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-search-toggle:hover,
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-list-mode-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .web-login-composer {
-  border-radius: 8px;
-  border-color: var(--border);
-  box-shadow: none;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .web-login-composer:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
-}
-
-/* --- Sidebar, tabs & status dots --- */
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-search-toggle.is-active,
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-list-mode-toggle.is-active,
 :is(html[data-theme=light], html[data-theme=dark]) .sidebar-tab.is-selected {
-  border-top-color: var(--text);
+  border: 0;
+  border-radius: 6px;
   background: var(--bg-selected);
+  color: var(--text);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-tab {
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  padding: 0 9px;
+  margin: 0;
+  font-size: 12px;
+}
+
+/* Section & group labels: unchat/exe.dev mono uppercase micro-labels */
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-group-toggle,
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-pinned-label,
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-files-section-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-group.is-current .session-tree-group-toggle,
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-group:hover .session-tree-group-toggle {
+  color: var(--text-muted);
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) .session-tree-session {
-  border-radius: 5px;
+  border-radius: 6px;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-title {
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  letter-spacing: -0.005em;
+  color: var(--text-muted);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-session:hover .session-tree-title,
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-session.is-selected .session-tree-title {
+  color: var(--text);
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) .session-tree-session.is-selected:not(.is-confirming):before {
   width: 2px;
-  top: 6px;
-  bottom: 6px;
+  top: 7px;
+  bottom: 7px;
   border-radius: 0;
   background: var(--text);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-project,
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-meta,
+:is(html[data-theme=light], html[data-theme=dark]) .session-tree-summary,
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-files-section-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) .session-tree-pinned-dot.is-unread,
@@ -232,85 +407,231 @@ html[data-theme=dark] .web-login-brand img {
   background: var(--warning);
 }
 
+:is(html[data-theme=light], html[data-theme=dark]) .session-sidebar.is-files-below .sidebar-files-panel {
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+}
+
 :is(html[data-theme=light], html[data-theme=dark]) .sidebar-search-input,
 :is(html[data-theme=light], html[data-theme=dark]) .project-picker-button {
   border-radius: 6px;
 }
 
+/* Sidebar footer: quiet hairline divider and soft buttons */
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-container > div:last-child {
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  padding: 6px 8px !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-container > div:last-child button {
+  border-radius: 6px !important;
+  font-size: 12px !important;
+  color: var(--text-dim) !important;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .sidebar-container > div:last-child button:hover:not(:disabled) {
+  background: var(--bg-hover) !important;
+  color: var(--text) !important;
+}
+
 html[data-theme=light] .sidebar-menu {
   border-radius: 8px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.1);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
 }
 
 html[data-theme=dark] .sidebar-menu {
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) .sidebar-menu-item {
   border-radius: 5px;
 }
 
-/* --- Composer & inline action buttons (flatten shadows, drop loud yellow/indigo/red fills) --- */
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row {
-  border-radius: 8px !important;
-  border-color: var(--border) !important;
-  background: var(--bg) !important;
-  box-shadow: none !important;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease !important;
+/* --- Focused editorial reading column (between unchat 640px and freehand 760px) --- */
+:is(html[data-theme=light], html[data-theme=dark]) .chat-transcript,
+:is(html[data-theme=light], html[data-theme=dark]) .new-session-hero-inner,
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-shell > div[style*="--chat-content-max-width"] {
+  max-width: 720px !important;
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row:focus-within {
-  border-color: color-mix(in srgb, var(--text) 48%, var(--border)) !important;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text) 8%, transparent) !important;
+/* --- Editorial markdown typography (unchat h2 rule + freehand borderless inline code) --- */
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body {
+  font-family: var(--font-ui);
+  font-size: calc(14.5px + var(--chat-font-size-offset, 0px));
+  line-height: 1.68;
+  letter-spacing: -0.006em;
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button,
-:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button {
-  border-radius: 6px !important;
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body p {
+  margin: 0 0 11px;
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button:disabled {
-  border-color: var(--border) !important;
-  background: transparent !important;
-  color: var(--text-dim) !important;
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h1 {
+  font-family: var(--font-ui);
+  font-size: 1.38em;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  color: var(--text);
+  margin: 22px 0 10px;
 }
 
-/* Steer & Follow-up buttons while running (enabled) */
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="234, 179, 8"]:not(:disabled),
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="129, 140, 248"]:not(:disabled) {
-  border-color: color-mix(in srgb, var(--text) 28%, var(--border)) !important;
-  background: var(--bg-panel) !important;
-  color: var(--text) !important;
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h2 {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  line-height: 1.4;
+  color: var(--text-muted);
+  margin: 24px 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="234, 179, 8"]:not(:disabled):hover,
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="129, 140, 248"]:not(:disabled):hover {
-  background: var(--bg-hover) !important;
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h3 {
+  font-family: var(--font-ui);
+  font-size: 1.04em;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+  color: var(--text);
+  margin: 18px 0 6px;
 }
 
-/* Stop button: calm muted crimson instead of bright pink-red fill */
-:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button[style*="239, 68, 68"],
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="239, 68, 68"] {
-  border-color: color-mix(in srgb, var(--danger) 35%, var(--border)) !important;
-  background: color-mix(in srgb, var(--danger) 6%, var(--bg)) !important;
-  color: var(--danger) !important;
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h4,
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h5,
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h6 {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin: 14px 0 5px;
 }
 
-:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button[style*="239, 68, 68"]:hover,
-:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="239, 68, 68"]:hover {
-  background: color-mix(in srgb, var(--danger) 12%, var(--bg)) !important;
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body ol,
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body ul {
+  margin: 6px 0 12px;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body li {
+  margin: 4px 0;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body li::marker {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body a {
+  color: var(--text);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  text-decoration-color: color-mix(in srgb, var(--text) 32%, transparent);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body a:hover {
+  text-decoration-color: var(--text);
+}
+
+/* Borderless tinted inline code (freehand-web): eliminates visual box noise */
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body .markdown-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  box-shadow: none;
+  border: 0;
+  border-radius: 4px;
+  padding: 1.5px 5px;
+  letter-spacing: -0.01em;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body blockquote {
+  border-inline-start: 2px solid var(--border);
+  color: var(--text-muted);
+  padding: 2px 0 2px 14px;
+  margin: 12px 0;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-code-block {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  box-shadow: none;
+  margin: 12px 0;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-code-header {
+  background: color-mix(in srgb, var(--text) 2.5%, var(--bg-panel));
+  border-bottom: 1px solid var(--border);
+  padding: 6px 12px;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-code-lang {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-code-action {
+  border-radius: 4px;
+  border-color: var(--border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+/* Editorial hairline tables (unchat.ai / freehand-web) */
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-table-frame {
+  border: 0;
+  border-radius: 0;
+  margin: 14px 0;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body th {
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  border-bottom: 1px solid var(--border);
+  padding: 7px 14px 7px 0;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body td {
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  padding: 8px 14px 8px 0;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .markdown-body hr {
+  background: var(--border);
+  height: 1px;
+  margin: 20px 0;
 }
 
 /* --- User message bubble --- */
 :is(html[data-theme=light], html[data-theme=dark]) .chat-transcript div[style*="--user-bg"] {
-  border-radius: 8px !important;
+  border-radius: 10px !important;
   border-color: var(--user-border) !important;
   background: var(--user-bg) !important;
+  padding: 10px 14px !important;
+  font-size: calc(14.5px + var(--chat-font-size-offset, 0px)) !important;
+  line-height: 1.58 !important;
   box-shadow: none !important;
 }
 
-/* --- Tool & transcript cards: neutral monochrome instead of neon green/red bars --- */
+/* --- Tool & transcript cards: neutral flat surfaces --- */
 :is(html[data-theme=light], html[data-theme=dark]) [data-transcript-card] {
   border-radius: 6px !important;
   box-shadow: none !important;
@@ -343,95 +664,207 @@ html[data-theme=dark] .sidebar-menu {
   background: color-mix(in srgb, var(--danger) 8%, var(--bg)) !important;
 }
 
-/* --- Notice/toast shelf --- */
+/* --- Composer dock: calm tonal surface (freehand-web) --- */
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-shell {
+  padding-bottom: 10px !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row {
+  border-radius: 10px !important;
+  border-color: var(--border) !important;
+  background: var(--bg-panel) !important;
+  padding: 10px 10px 10px 14px !important;
+  box-shadow: none !important;
+  transition: border-color 0.14s ease, background-color 0.14s ease !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row:focus-within {
+  border-color: color-mix(in srgb, var(--text) 34%, var(--border)) !important;
+  box-shadow: none !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-textarea {
+  font-family: var(--font-ui);
+  letter-spacing: -0.005em;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button,
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button {
+  border-radius: 7px !important;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button:disabled {
+  border-color: var(--border) !important;
+  background: transparent !important;
+  color: var(--text-dim) !important;
+}
+
+/* Steer & Follow-up buttons while running */
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="234, 179, 8"]:not(:disabled),
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="129, 140, 248"]:not(:disabled) {
+  border-color: color-mix(in srgb, var(--text) 26%, var(--border)) !important;
+  background: var(--bg) !important;
+  color: var(--text) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="234, 179, 8"]:not(:disabled):hover,
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="129, 140, 248"]:not(:disabled):hover {
+  background: var(--bg-hover) !important;
+}
+
+/* Stop button: calm muted crimson */
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button[style*="239, 68, 68"],
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="239, 68, 68"] {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--border)) !important;
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg)) !important;
+  color: var(--danger) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button[style*="239, 68, 68"]:hover,
+:is(html[data-theme=light], html[data-theme=dark]) .chat-composer-row button[style*="239, 68, 68"]:hover {
+  background: color-mix(in srgb, var(--danger) 12%, var(--bg)) !important;
+}
+
+/* Quiet mono model / effort metadata under composer */
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls {
+  margin-top: 6px !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button:not([style*="239, 68, 68"]) {
+  font-family: var(--font-mono) !important;
+  font-size: 11px !important;
+  color: var(--text-dim) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .chat-input-controls button:not([style*="239, 68, 68"]):hover:not(:disabled) {
+  background: var(--bg-hover) !important;
+  color: var(--text) !important;
+}
+
+/* Bottom status bar (Elapsed ...): airy mono footer without cell dividers */
+:is(html[data-theme=light], html[data-theme=dark]) .extension-status-shelf {
+  border-top: 1px solid color-mix(in srgb, var(--border) 50%, transparent) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .extension-status-line,
+:is(html[data-theme=light], html[data-theme=dark]) .extension-status-text {
+  min-height: 28px !important;
+  font-family: var(--font-mono) !important;
+  font-size: 10.5px !important;
+  color: var(--text-dim) !important;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .extension-status-item {
+  border-right: 0 !important;
+  padding: 5px 12px !important;
+}
+
+/* --- Brand mark, new session hero & login screen --- */
+html[data-theme=light] .new-session-logo,
+html[data-theme=light] .web-login-brand img {
+  filter: grayscale(1) contrast(1.08);
+  border-radius: 8px;
+}
+
+html[data-theme=dark] .new-session-logo,
+html[data-theme=dark] .web-login-brand img {
+  filter: grayscale(1) brightness(1.3) contrast(1.1);
+  border-radius: 8px;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .new-session-brand-text {
+  font-family: var(--font-ui);
+  gap: 3px;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .new-session-brand-name {
+  font-family: var(--font-ui);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .new-session-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .web-login-composer {
+  border-radius: 10px;
+  border-color: var(--border);
+  background: var(--bg-panel);
+  box-shadow: none;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .web-login-composer:focus-within {
+  border-color: color-mix(in srgb, var(--text) 34%, var(--border));
+  box-shadow: none;
+}
+
+/* --- Terminal panel aligned to neutral monochrome palette --- */
+html[data-theme=light] .terminal-panel[data-terminal-theme=light] {
+  --terminal-bg: #fafafa;
+  --terminal-header-bg: #f4f4f5;
+  --terminal-border: #e3e3e6;
+  --terminal-button-border: #d4d4d8;
+  --terminal-hover-bg: #e7e7ea;
+  --terminal-muted: #55555c;
+  --terminal-strong: #0b0b0c;
+  --terminal-key: #18181b;
+  --terminal-accent: #18181b;
+  --terminal-error-border: #e5c6c6;
+  --terminal-error-bg: #faf2f2;
+  --terminal-error-text: #9f2d2d;
+  --terminal-scrollbar: 113, 113, 122;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) .terminal-panel:not([data-terminal-theme=light]) {
+  --terminal-bg: #0f0f11;
+  --terminal-header-bg: #131316;
+  --terminal-border: #232328;
+  --terminal-button-border: #323238;
+  --terminal-hover-bg: #1d1d22;
+  --terminal-muted: #9b9ba4;
+  --terminal-strong: #f0f0f2;
+  --terminal-key: #d4d4d8;
+  --terminal-accent: #f0f0f2;
+  --terminal-error-border: #4c2d2d;
+  --terminal-error-bg: #221515;
+  --terminal-error-text: #d98282;
+  --terminal-scrollbar: 117, 117, 127;
+}
+
+/* --- Notice/toast shelf, settings & modals --- */
+:is(html[data-theme=light], html[data-theme=dark]) ::selection {
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+}
+
 html[data-theme=light] .notice-shelf-item {
   border-radius: 8px !important;
   border-color: var(--border) !important;
   background: var(--bg) !important;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08) !important;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.08) !important;
 }
 
 html[data-theme=dark] .notice-shelf-item {
   border-radius: 8px !important;
   border-color: var(--border) !important;
   background: var(--bg) !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45) !important;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.48) !important;
 }
 
-/* --- Editorial markdown typography & softer inline code --- */
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body {
-  line-height: 1.65;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h1,
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h2,
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h3,
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h4,
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h5,
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body h6 {
-  color: var(--text);
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body strong {
-  color: var(--text);
-  font-weight: 600;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body li::marker {
-  color: var(--text-dim);
-  font-weight: 500;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body a {
-  color: var(--text);
-  text-decoration-color: color-mix(in srgb, var(--text) 35%, transparent);
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body a:hover {
-  text-decoration-color: var(--text);
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body .markdown-inline-code {
-  background: var(--bg-panel);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 70%, transparent);
-  border-radius: 4px;
-  padding: 1px 4px;
-  font-size: 0.87em;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-code-block,
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-table-frame {
-  border-radius: 6px;
-  border-color: var(--border);
-  box-shadow: none;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-code-action {
-  border-radius: 4px;
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body th {
-  font-weight: 600;
-  color: var(--text);
-}
-
-:is(html[data-theme=light], html[data-theme=dark]) .markdown-body hr {
-  background: var(--border);
-}
-
-/* --- Settings & modals --- */
 html[data-theme=light] .settings-dialog-surface,
 html[data-theme=light] .config-panel-root.is-modal > .config-panel-surface {
-  border-radius: 8px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+  border-radius: 10px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.12);
 }
 
 html[data-theme=dark] .settings-dialog-surface,
 html[data-theme=dark] .config-panel-root.is-modal > .config-panel-surface {
-  border-radius: 8px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+  border-radius: 10px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.58);
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) .settings-theme-option,
@@ -440,7 +873,7 @@ html[data-theme=dark] .config-panel-root.is-modal > .config-panel-surface {
 }
 
 html[data-theme=light] .chat-scroll-to-bottom {
-  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.1);
 }
 
 html[data-theme=dark] .chat-scroll-to-bottom {
@@ -449,15 +882,19 @@ html[data-theme=dark] .chat-scroll-to-bottom {
 
 /* --- Subtle monochrome scrollbars --- */
 :is(html[data-theme=light], html[data-theme=dark]) ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
+}
+
+:is(html[data-theme=light], html[data-theme=dark]) ::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) ::-webkit-scrollbar-thumb {
-  background-color: color-mix(in srgb, var(--text-dim) 32%, transparent);
-  border-radius: 4px;
+  background-color: color-mix(in srgb, var(--text-dim) 28%, transparent);
+  border-radius: 3px;
 }
 
 :is(html[data-theme=light], html[data-theme=dark]) ::-webkit-scrollbar-thumb:hover {
-  background-color: color-mix(in srgb, var(--text-dim) 58%, transparent);
+  background-color: color-mix(in srgb, var(--text-dim) 55%, transparent);
 }
