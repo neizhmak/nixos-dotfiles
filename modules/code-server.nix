@@ -7,6 +7,8 @@ let
   ]);
   credentials = pkgs.writeText "nixos-credentials.py" (builtins.readFile ../scripts/credentials.py);
   settingsHelper = pkgs.writeText "code-server-settings.py" (builtins.readFile ../scripts/code-server-settings.py);
+  keybindingsHelper = pkgs.writeText "code-server-keybindings.py" (builtins.readFile ../scripts/code-server-keybindings.py);
+  managedKeybindings = pkgs.writeText "code-server-no-fn-keybindings.json" (builtins.readFile ./code-server-keybindings.json);
   secretsCLI = pkgs.writeShellScriptBin "nixos-secrets" ''
     exec ${python}/bin/python3 ${credentials} --config ${lib.escapeShellArg cfg.codeConfigFile} --key-file ${lib.escapeShellArg cfg.tailscaleAuthKeyFile} --port ${toString cfg.codePort} "$@"
   '';
@@ -788,9 +790,10 @@ in {
   systemd.services.code-server.environment = {
     NODE_OPTIONS = "--max-old-space-size=512";
   };
-  systemd.services.code-server.restartTriggers = [ managedSettings ];
+  systemd.services.code-server.restartTriggers = [ managedSettings managedKeybindings ];
   systemd.services.code-server.preStart = ''
     ${python}/bin/python3 ${credentials} --config ${lib.escapeShellArg cfg.codeConfigFile} --key-file ${lib.escapeShellArg cfg.tailscaleAuthKeyFile} --port ${toString cfg.codePort} ensure-code
     ${python}/bin/python3 ${settingsHelper} --path ${lib.escapeShellArg "${userHome}/.local/share/code-server/User/settings.json"} --managed ${managedSettings}
+    ${python}/bin/python3 ${keybindingsHelper} --path ${lib.escapeShellArg "${userHome}/.local/share/code-server/User/keybindings.json"} --managed ${managedKeybindings}
   '';
 }
