@@ -5,6 +5,8 @@
   symlinkJoin,
   nodejs,
   python3,
+  gnugrep,
+  jetbrains-mono,
   pi-coding-agent,
   callPackage,
   optchat ? callPackage ./optchat.nix {},
@@ -18,6 +20,8 @@
 }:
 
 let
+  piWebTheme = ./pi-web-theme.css;
+
   cli = writeShellScriptBin "pi-stack-cli" ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
     exec "${pi-coding-agent}/bin/pi" "$@"
@@ -74,16 +78,35 @@ let
     cp -f "$SRC_DIR/.next/prerender-manifest.json" "$RUNTIME_DIR/.next/prerender-manifest.json"
     chmod 0600 "$RUNTIME_DIR/.next/prerender-manifest.json"
 
-    # Stage writable .next/static/css so Compact/Stop compaction hide CSS applies without rebuilding pi-web (884 MB).
-    mkdir -p -m 0700 "$RUNTIME_DIR/.next/static" "$RUNTIME_DIR/.next/static/css"
+    # Stage writable .next/static/css and .next/static/media so hide-compaction CSS,
+    # minimalist monochrome theme, and JetBrains Mono woff2 apply without rebuilding pi-web (884 MB).
+    mkdir -p -m 0700 "$RUNTIME_DIR/.next/static" "$RUNTIME_DIR/.next/static/css" "$RUNTIME_DIR/.next/static/media"
     for entry in "$SRC_DIR/.next/static"/* "$SRC_DIR/.next/static"/.[!.]*; do
       [ -e "$entry" ] || continue
       name="$(basename "$entry")"
       case "$name" in
-        .|..|css) ;;
+        .|..|css|media) ;;
         *) ln -sfn "$entry" "$RUNTIME_DIR/.next/static/$name" ;;
       esac
     done
+    if [ -d "$SRC_DIR/.next/static/media" ]; then
+      for entry in "$SRC_DIR/.next/static/media"/* "$SRC_DIR/.next/static/media"/.[!.]*; do
+        [ -e "$entry" ] || continue
+        ln -sfn "$entry" "$RUNTIME_DIR/.next/static/media/$(basename "$entry")"
+      done
+    fi
+    for jb_pair in \
+      "JetBrainsMono[wght].woff2:pi-jetbrains-mono-wght.woff2" \
+      "JetBrainsMono-Italic[wght].woff2:pi-jetbrains-mono-italic-wght.woff2"; do
+      jb_src="${jetbrains-mono.webfont}/share/fonts/woff2/''${jb_pair%%:*}"
+      jb_dst="$RUNTIME_DIR/.next/static/media/''${jb_pair#*:}"
+      if [ -f "$jb_src" ]; then
+        ln -sfn "$jb_src" "$jb_dst"
+      else
+        echo "[pi-stack] WARNING: font not found: $jb_src" >&2
+      fi
+    done
+    theme_applied=0
     for css_src in "$SRC_DIR/.next/static/css"/*.css; do
       [ -f "$css_src" ] || continue
       css_dst="$RUNTIME_DIR/.next/static/css/$(basename "$css_src")"
@@ -117,7 +140,15 @@ button[title="إيقاف الضغط"] {
   display: none !important;
 }
 CSS_EOF
+      if [ "$theme_applied" -eq 0 ] && ${gnugrep}/bin/grep -qF '[data-theme=light]' "$css_src"; then
+        printf '\n' >> "$css_dst"
+        cat "${piWebTheme}" >> "$css_dst"
+        theme_applied=1
+      fi
     done
+    if [ "$theme_applied" -eq 0 ]; then
+      echo "[pi-stack] WARNING: [data-theme=light] stylesheet not found; skipping pi-web-theme.css" >&2
+    fi
 
     for entry in "$SRC_DIR/.next/server"/* "$SRC_DIR/.next/server"/.[!.]*; do
       [ -e "$entry" ] || continue
