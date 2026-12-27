@@ -5,13 +5,13 @@
 
 python312Packages.buildPythonApplication rec {
   pname = "freehand-ai";
-  version = "0.1.6";
+  version = "0.2.0";
   pyproject = true;
 
   src = python312Packages.fetchPypi {
     pname = "freehand_ai";
     inherit version;
-    hash = "sha256-gynoSpiX08FuYjVEYr0PnA/ALiV1Gt3XyBlcZP3Fr7U=";
+    hash = "sha256-dHGU3qes+EQbWw8jOSSyCCkSlQITJcpYE7XlHjDnxAk=";
   };
 
   nativeBuildInputs = [
