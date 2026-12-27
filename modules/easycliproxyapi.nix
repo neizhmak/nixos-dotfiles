@@ -537,7 +537,15 @@ in
             }
             {
               name = "gemini-helium";
+              alias = "gemini-helium-pool";
+              display-name = "Gemini Helium";
+              force-mapping = true;
+              max-context-length = 1048576;
+            }
+            {
+              name = "gemini-helium";
               alias = "app";
+              display-name = "Gemini Helium (app2api)";
               max-context-length = 1048576;
             }
             {
