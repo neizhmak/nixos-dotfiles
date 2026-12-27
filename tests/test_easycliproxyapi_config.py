@@ -459,5 +459,129 @@ class TestEasyCLIProxyAPIAutoPool(unittest.TestCase):
             self.assertEqual(toml_file.read_text(encoding="utf-8"), "port = 9999\n")
 
 
+
+
+class TestEasyCLIProxyAPIGeminiApiConsolidation(unittest.TestCase):
+    def setUp(self):
+        self.rec = load_reconciler()
+        self.ap = load_auto_pool()
+
+    def test_consolidates_gemini_and_interactions_keys_deduped(self):
+        existing = {
+            "oauth": {
+                "model-alias": {
+                    "aistudio2api": [
+                        {"name": "gemini-helium", "alias": "gemini-helium-pool"},
+                        {"name": "gemini-4-neon", "alias": "gemini-neon-pool"},
+                    ]
+                }
+            },
+            "api-keys": {
+                "interactions": [
+                    {"name": "interactions-1", "keys": [{"api-key": "k1"}]},
+                    {"name": "interactions-2", "keys": [{"api-key": "k2"}]},
+                    {"name": "interactions-3", "keys": [{"api-key": "k3"}]},
+                ],
+                "gemini": [
+                    {"name": "gemini-1", "keys": [{"api-key": "k3"}]},
+                    {"name": "gemini-2", "keys": [{"api-key": "k4"}]},
+                ],
+            },
+        }
+        gemini_cfg = {
+            "enable": True,
+            "migrateInteractions": True,
+            "groupName": "aistudio-api",
+            "baseUrl": "https://generativelanguage.googleapis.com",
+            "priority": -1,
+            "includeInPoolsAsFallback": True,
+            "aliasSuffix": "-api",
+            "maxContextLength": 1048576,
+            "thinkingLevels": ["low", "medium", "high"],
+            "models": ["gemini-4-helium", "gemini-4-neon", "gemini-4-argon"],
+            "extraModels": ["gemini-3.8-flash"],
+        }
+        state = {
+            "providers": {
+                "aistudio-api": [
+                    "gemini-4-helium",
+                    "gemini-helium",
+                    "gemini-4-neon",
+                    "gemini-4-argon",
+                    "gemini-3.8-flash",
+                ]
+            }
+        }
+        out = self.rec.reconcile_yaml_data(
+            existing,
+            {"config-version": 8},
+            [],
+            {},
+            auto_pool_config={"enable": True, "poolSuffix": "-pool"},
+            auto_pool_state=state,
+            gemini_api_config=gemini_cfg,
+        )
+        ak = out["api-keys"]
+        self.assertNotIn("interactions", ak)
+        self.assertEqual(len(ak["gemini"]), 1)
+        grp = ak["gemini"][0]
+        self.assertEqual(grp["name"], "aistudio-api")
+        self.assertEqual(grp["priority"], -1)
+        self.assertFalse(grp["disable-cooling"])
+        self.assertEqual([k["api-key"] for k in grp["keys"]], ["k3", "k4", "k1", "k2"])
+
+        pairs = [(m["name"], m.get("alias", "")) for m in grp["models"]]
+        # helium & neon have existing pools -> fallback pool entry + dedicated -api + raw
+        self.assertIn(("gemini-4-helium", "gemini-helium-pool"), pairs)
+        self.assertIn(("gemini-4-helium", "gemini-helium-api"), pairs)
+        self.assertIn(("gemini-4-helium", ""), pairs)
+        self.assertIn(("gemini-4-neon", "gemini-neon-pool"), pairs)
+        # argon has no existing pool -> only -api + raw
+        self.assertNotIn(("gemini-4-argon", "gemini-argon-pool"), pairs)
+        self.assertIn(("gemini-4-argon", "gemini-argon-api"), pairs)
+        # prefers versioned gemini-4-helium over unversioned gemini-helium
+        self.assertFalse(any(m["name"] == "gemini-helium" for m in grp["models"]))
+        # extra model included with explicit thinking levels and 1M ctx
+        extra = [m for m in grp["models"] if m["name"] == "gemini-3.8-flash"]
+        self.assertEqual(len(extra), 1)
+        self.assertEqual(extra[0]["max-context-length"], 1048576)
+        self.assertEqual(extra[0]["thinking"], {"levels": ["low", "medium", "high"]})
+
+    def test_discover_providers_queries_gemini_api_v1beta_models(self):
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            (data_dir / "cpa-core").mkdir(parents=True)
+            (data_dir / "cpa-core" / "config.yaml").write_text(
+                "api-keys:\n"
+                "  interactions:\n"
+                "    - name: i1\n"
+                "      keys:\n"
+                "        - api-key: secret-key-1\n",
+                encoding="utf-8",
+            )
+            calls = []
+
+            def fake_fetch(url, headers, timeout):
+                calls.append((url, dict(headers)))
+                return {
+                    "models": [
+                        {"name": "models/gemini-4-helium", "supportedGenerationMethods": ["generateContent"]},
+                        {"name": "models/gemini-embedding-001", "supportedGenerationMethods": ["embedContent"]},
+                    ]
+                }
+
+            fetched, errors = self.ap.discover_providers(
+                data_dir=data_dir,
+                backend_core_port=18317,
+                oauth_channels=[],
+                compat_provider="gemini-app2api",
+                gemini_api_config={"enable": True, "groupName": "aistudio-api"},
+                fetcher=fake_fetch,
+            )
+            self.assertEqual(fetched["aistudio-api"], ["gemini-4-helium"])
+            self.assertNotIn("aistudio-api", errors)
+            self.assertTrue(any("/v1beta/models?pageSize=200" in u and h.get("x-goog-api-key") == "secret-key-1" for u, h in calls))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -247,6 +247,7 @@ let
   pluginsJsonFile = pkgs.writeText "easycliproxyapi-plugins.json" (builtins.toJSON pluginSpecs);
   providerOverridesJsonFile = pkgs.writeText "easycliproxyapi-provider-overrides.json" (builtins.toJSON ecfg.openaiProviderOverrides);
   autoPoolConfigJsonFile = pkgs.writeText "easycliproxyapi-auto-pool.json" (builtins.toJSON ecfg.autoPool);
+  geminiApiConfigJsonFile = pkgs.writeText "easycliproxyapi-gemini-api.json" (builtins.toJSON ecfg.geminiApi);
   piStackPort = if options.services ? pi-stack then config.services.pi-stack.port else 30141;
   piStackHost = if options.services ? pi-stack then config.services.pi-stack.hostname else "127.0.0.1";
   piStackRefreshCacheFiles = if options.services ? pi-stack then config.services.pi-stack.refreshCacheFiles else [ "cliproxyapi-models.json" ];
@@ -372,6 +373,7 @@ let
       --plugins-json "${pluginsJsonFile}" \
       --provider-overrides-json "${providerOverridesJsonFile}" \
       --auto-pool-config "${autoPoolConfigJsonFile}" \
+      --gemini-api-config "${geminiApiConfigJsonFile}" \
       --cli-proxy-api "$data_dir/cpa-core/cli-proxy-api"
 
     # Ensure WebUI password exists and apply --password only when needed so active sessions survive restarts.
@@ -626,6 +628,75 @@ in
         description = "Fallback systemd timer interval between live auto-pool discovery runs (primary sync is triggered after service rollovers).";
       };
     };
+    geminiApi = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Consolidate official AI Studio / Gemini API keys into a single generateContent group (migrating api-keys.interactions) with proper thinking levels and context metadata.";
+      };
+      migrateInteractions = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Move unique API keys from api-keys.interactions into api-keys.gemini (avoids /v1beta/interactions tool/schema errors).";
+      };
+      groupName = lib.mkOption {
+        type = lib.types.str;
+        default = "aistudio-api";
+        description = "Group name under api-keys.gemini for consolidated AI Studio API keys.";
+      };
+      baseUrl = lib.mkOption {
+        type = lib.types.str;
+        default = "https://generativelanguage.googleapis.com";
+        description = "Official Gemini API base URL.";
+      };
+      priority = lib.mkOption {
+        type = lib.types.int;
+        default = -1;
+        description = "Routing priority for aistudio-api (lower than default 0 so pooled aliases prefer OAuth/app2api first and fall back to API keys when others are unavailable).";
+      };
+      includeInPoolsAsFallback = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Also bind codename models to existing gemini-<family>-pool aliases at the configured priority.";
+      };
+      aliasSuffix = lib.mkOption {
+        type = lib.types.str;
+        default = "-api";
+        description = "Suffix appended to gemini-<family> for dedicated direct API selector aliases.";
+      };
+      maxContextLength = lib.mkOption {
+        type = lib.types.int;
+        default = 1048576;
+        description = "Context window advertised for Gemini API model entries.";
+      };
+      thinkingLevels = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ "low" "medium" "high" ];
+        description = "Explicit thinking levels declared for Gemini API models (ensures CLIProxyAPI forwards thinkingConfig instead of dropping reasoning_effort).";
+      };
+      models = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [
+          "gemini-4-argon"
+          "gemini-4-carbon"
+          "gemini-4-helium"
+          "gemini-4-hydrogen"
+          "gemini-4-neon"
+        ];
+        description = "Baseline codename models used before live /v1beta/models discovery populates auto-pool-state.json.";
+      };
+      extraModels = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [
+          "gemini-3.8-flash"
+          "gemini-3.1-pro-preview"
+          "gemini-3.1-flash-lite"
+          "gemini-2.5-pro"
+          "gemini-2.5-flash"
+        ];
+        description = "Additional non-codename generateContent models advertised directly under aistudio-api.";
+      };
+    };
     webuiSettings = lib.mkOption {
       type = tomlFormat.type;
       default = {};
@@ -811,6 +882,8 @@ in
             "${providerOverridesJsonFile}"
             "--auto-pool-config"
             "${autoPoolConfigJsonFile}"
+            "--gemini-api-config"
+            "${geminiApiConfigJsonFile}"
             "--cli-proxy-api"
             (lib.escapeShellArg "${ecfg.dataDir}/cpa-core/cli-proxy-api")
             "--core-port"

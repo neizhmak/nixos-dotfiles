@@ -224,6 +224,194 @@ def _merge_named_alias_entry(
     entries.append(copy.deepcopy(new_entry))
 
 
+def _extract_gemini_key_strings(entries: Any) -> list[str]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(entries, list):
+        return keys
+    for group in entries:
+        if not isinstance(group, dict):
+            continue
+        raw_keys = group.get("keys")
+        if not isinstance(raw_keys, list):
+            continue
+        for item in raw_keys:
+            if not isinstance(item, dict):
+                continue
+            val = item.get("api-key")
+            if isinstance(val, str):
+                k = val.strip()
+                if k and k not in seen:
+                    seen.add(k)
+                    keys.append(k)
+    return keys
+
+
+def _default_gemini_api_model_entry(
+    name: str,
+    *,
+    alias: str | None = None,
+    display_name: str | None = None,
+    max_context_length: int = 1048576,
+    thinking_levels: list[str] | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {"name": name}
+    if alias:
+        entry["alias"] = alias
+    if display_name:
+        entry["display-name"] = display_name
+    entry["max-context-length"] = max_context_length
+    if thinking_levels:
+        entry["thinking"] = {"levels": list(thinking_levels)}
+    return entry
+
+
+def consolidate_gemini_api_groups(
+    result: dict[str, Any],
+    gemini_api_config: dict[str, Any] | None,
+    auto_pool_state: dict[str, Any] | None,
+    auto_pool_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Consolidate api-keys.gemini (and optionally migrate api-keys.interactions) into one clean group."""
+    if not isinstance(gemini_api_config, dict) or not gemini_api_config.get("enable"):
+        return result
+    api_keys = result.get("api-keys")
+    if not isinstance(api_keys, dict):
+        return result
+
+    migrate_interactions = bool(gemini_api_config.get("migrateInteractions", True))
+    group_name = str(gemini_api_config.get("groupName") or "aistudio-api")
+    base_url = str(gemini_api_config.get("baseUrl") or "https://generativelanguage.googleapis.com")
+    priority = int(gemini_api_config.get("priority", -1))
+    pool_fallback = bool(gemini_api_config.get("includeInPoolsAsFallback", True))
+    max_ctx = int(gemini_api_config.get("maxContextLength") or 1048576)
+    api_alias_suffix = str(gemini_api_config.get("aliasSuffix") or "-api")
+    thinking_levels = [
+        str(x) for x in (gemini_api_config.get("thinkingLevels") or ["low", "medium", "high"]) if x
+    ]
+    base_models = [str(x) for x in (gemini_api_config.get("models") or []) if x]
+    extra_models = [str(x) for x in (gemini_api_config.get("extraModels") or []) if x]
+
+    keys: list[str] = []
+    seen_keys: set[str] = set()
+    sources = ["gemini"]
+    if migrate_interactions:
+        sources.append("interactions")
+    for sec in sources:
+        for k in _extract_gemini_key_strings(api_keys.get(sec)):
+            if k not in seen_keys:
+                seen_keys.add(k)
+                keys.append(k)
+
+    if not keys:
+        return result
+
+    pool_suffix = str((auto_pool_config or {}).get("poolSuffix") or "-pool")
+    raw_excluded = (auto_pool_config or {}).get("excludedFamilies")
+    excluded_families = (
+        frozenset(str(x).lower() for x in raw_excluded)
+        if isinstance(raw_excluded, list)
+        else DEFAULT_EXCLUDED_FAMILIES
+    )
+
+    providers_state = (auto_pool_state or {}).get("providers")
+    discovered_raw = (
+        providers_state.get(group_name)
+        if isinstance(providers_state, dict) and isinstance(providers_state.get(group_name), list)
+        else []
+    )
+    discovered = [str(x) for x in discovered_raw if isinstance(x, str) and x.strip()]
+
+    family_map = pick_best_family_models(
+        discovered if discovered else base_models,
+        excluded_families=excluded_families,
+        strip_thinking_suffix=True,
+    )
+
+    existing_pool_aliases: set[str] = set()
+    oauth_aliases = (result.get("oauth") or {}).get("model-alias")
+    if isinstance(oauth_aliases, dict):
+        for entries in oauth_aliases.values():
+            if isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict):
+                        al = item.get("alias")
+                        if isinstance(al, str) and al.endswith(pool_suffix):
+                            existing_pool_aliases.add(al)
+    for entry in (api_keys.get("openai-compatibility") or []):
+        if isinstance(entry, dict):
+            for item in (entry.get("models") or []):
+                if isinstance(item, dict):
+                    al = item.get("alias")
+                    if isinstance(al, str) and al.endswith(pool_suffix):
+                        existing_pool_aliases.add(al)
+
+    models_out: list[dict[str, Any]] = []
+    for fam, upstream_name in sorted(family_map.items()):
+        display = format_family_display(fam)
+        pool_alias = f"gemini-{fam}{pool_suffix}"
+        if pool_fallback and pool_alias in existing_pool_aliases:
+            _merge_named_alias_entry(
+                models_out,
+                _default_gemini_api_model_entry(
+                    upstream_name,
+                    alias=pool_alias,
+                    display_name=display,
+                    max_context_length=max_ctx,
+                    thinking_levels=thinking_levels,
+                ),
+                fill_defaults=True,
+            )
+        _merge_named_alias_entry(
+            models_out,
+            _default_gemini_api_model_entry(
+                upstream_name,
+                alias=f"gemini-{fam}{api_alias_suffix}",
+                display_name=f"{display} (API)",
+                max_context_length=max_ctx,
+                thinking_levels=thinking_levels,
+            ),
+            fill_defaults=True,
+        )
+        _merge_named_alias_entry(
+            models_out,
+            _default_gemini_api_model_entry(
+                upstream_name,
+                max_context_length=max_ctx,
+                thinking_levels=thinking_levels,
+            ),
+            fill_defaults=True,
+        )
+
+    discovered_set = set(discovered)
+    for raw_name in extra_models:
+        if discovered_set and raw_name not in discovered_set:
+            continue
+        _merge_named_alias_entry(
+            models_out,
+            _default_gemini_api_model_entry(
+                raw_name,
+                max_context_length=max_ctx,
+                thinking_levels=thinking_levels,
+            ),
+            fill_defaults=True,
+        )
+
+    api_keys["gemini"] = [
+        {
+            "name": group_name,
+            "base-url": base_url,
+            "priority": priority,
+            "disable-cooling": False,
+            "models": models_out,
+            "keys": [{"api-key": k} for k in keys],
+        }
+    ]
+    if migrate_interactions and "interactions" in api_keys:
+        del api_keys["interactions"]
+    return result
+
+
 def merge_auto_pool_into_yaml(
     result: dict[str, Any],
     auto_pool_config: dict[str, Any] | None,
@@ -521,6 +709,7 @@ def reconcile_yaml_data(
     provider_overrides: dict[str, dict[str, Any]],
     auto_pool_config: dict[str, Any] | None = None,
     auto_pool_state: dict[str, Any] | None = None,
+    gemini_api_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge declarative YAML settings while preserving secrets, provider keys, and server-id."""
     result = deep_merge(existing, declarative)
@@ -559,6 +748,9 @@ def reconcile_yaml_data(
 
     # Merge auto-discovered cross-provider Gemini family pools on top of declarative baseline.
     merge_auto_pool_into_yaml(result, auto_pool_config, auto_pool_state)
+
+    # Consolidate official Gemini API (AI Studio API keys) onto generateContent with proper thinking/context metadata.
+    consolidate_gemini_api_groups(result, gemini_api_config, auto_pool_state, auto_pool_config)
 
     return result
 
@@ -599,6 +791,7 @@ def reconcile_files(
     dry_run: bool = False,
     auto_pool_config: dict[str, Any] | None = None,
     yaml_only: bool = False,
+    gemini_api_config: dict[str, Any] | None = None,
 ) -> dict[str, bool]:
     data_dir.mkdir(parents=True, exist_ok=True)
     lock_path = data_dir / ".reconcile.lock"
@@ -625,7 +818,7 @@ def reconcile_files(
                 if isinstance(loaded, dict):
                     existing_yaml = loaded
             decl_yaml = yaml.safe_load(declarative_yaml_path.read_text(encoding="utf-8")) or {}
-            auto_pool_state = load_auto_pool_state(data_dir) if auto_pool_config else None
+            auto_pool_state = load_auto_pool_state(data_dir) if (auto_pool_config or gemini_api_config) else None
             merged_yaml = reconcile_yaml_data(
                 existing_yaml,
                 decl_yaml,
@@ -633,6 +826,7 @@ def reconcile_files(
                 provider_overrides,
                 auto_pool_config=auto_pool_config,
                 auto_pool_state=auto_pool_state,
+                gemini_api_config=gemini_api_config,
             )
             yaml_text = render_yaml(merged_yaml)
 
@@ -674,6 +868,7 @@ def main() -> int:
     parser.add_argument("--plugins-json", required=True, type=Path)
     parser.add_argument("--provider-overrides-json", required=True, type=Path)
     parser.add_argument("--auto-pool-config", type=Path, default=None)
+    parser.add_argument("--gemini-api-config", type=Path, default=None)
     parser.add_argument("--cli-proxy-api", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--yaml-only", action="store_true")
@@ -684,6 +879,11 @@ def main() -> int:
     auto_pool_config = (
         json.loads(args.auto_pool_config.read_text(encoding="utf-8"))
         if args.auto_pool_config is not None and args.auto_pool_config.is_file()
+        else None
+    )
+    gemini_api_config = (
+        json.loads(args.gemini_api_config.read_text(encoding="utf-8"))
+        if args.gemini_api_config is not None and args.gemini_api_config.is_file()
         else None
     )
 
@@ -697,6 +897,7 @@ def main() -> int:
         dry_run=args.dry_run,
         auto_pool_config=auto_pool_config,
         yaml_only=args.yaml_only,
+        gemini_api_config=gemini_api_config,
     )
     print(json.dumps(res))
     return 0

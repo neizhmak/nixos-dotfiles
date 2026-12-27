@@ -111,6 +111,7 @@ def discover_providers(
     backend_core_port: int,
     oauth_channels: list[str],
     compat_provider: str,
+    gemini_api_config: dict[str, Any] | None = None,
     fetcher: Callable[[str, dict[str, str], float], Any] = fetch_json,
 ) -> tuple[dict[str, list[str] | None], dict[str, str]]:
     """Query local provider model catalogs without logging secrets."""
@@ -164,6 +165,41 @@ def discover_providers(
             errors[compat_provider] = type(exc).__name__
     else:
         errors[compat_provider] = "missing endpoint or key"
+
+    # Optionally discover generateContent-capable models directly from the configured official Gemini API group.
+    if isinstance(gemini_api_config, dict) and gemini_api_config.get("enable") and yaml_path.is_file():
+        group_name = str(gemini_api_config.get("groupName") or "aistudio-api")
+        yaml_cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
+        api_keys_sec = yaml_cfg.get("api-keys") or {}
+        g_base_url = str(gemini_api_config.get("baseUrl") or "https://generativelanguage.googleapis.com").rstrip("/")
+        g_key = ""
+        for entry in (api_keys_sec.get("gemini") or []):
+            if isinstance(entry, dict) and entry.get("name") == group_name:
+                g_base_url = str(entry.get("base-url") or g_base_url).rstrip("/")
+                g_key = _extract_first_key(entry.get("keys") or entry.get("api-key-entries"))
+                break
+        if not g_key:
+            for sec in ("gemini", "interactions"):
+                for entry in (api_keys_sec.get(sec) or []):
+                    if isinstance(entry, dict):
+                        g_key = _extract_first_key(entry.get("keys") or entry.get("api-key-entries"))
+                        if g_key:
+                            break
+                if g_key:
+                    break
+        if g_key:
+            url = f"{g_base_url}/v1beta/models?pageSize=200"
+            try:
+                payload = fetcher(url, {"x-goog-api-key": g_key}, 10.0)
+                ids = extract_oauth_model_ids(payload)
+                fetched[group_name] = ids or None
+                if not ids:
+                    errors[group_name] = "empty model list"
+            except Exception as exc:
+                fetched[group_name] = None
+                errors[group_name] = type(exc).__name__
+        else:
+            errors[group_name] = "missing gemini api key"
 
     return fetched, errors
 
@@ -245,6 +281,7 @@ def main() -> int:
     parser.add_argument("--plugins-json", required=True, type=Path)
     parser.add_argument("--provider-overrides-json", required=True, type=Path)
     parser.add_argument("--auto-pool-config", required=True, type=Path)
+    parser.add_argument("--gemini-api-config", type=Path, default=None)
     parser.add_argument("--cli-proxy-api", type=Path, default=None)
     parser.add_argument("--core-port", type=int, default=8317)
     parser.add_argument("--backend-core-port", type=int, default=18317)
@@ -254,6 +291,11 @@ def main() -> int:
     args = parser.parse_args()
 
     auto_pool_config = json.loads(args.auto_pool_config.read_text(encoding="utf-8"))
+    gemini_api_config = (
+        json.loads(args.gemini_api_config.read_text(encoding="utf-8"))
+        if args.gemini_api_config is not None and args.gemini_api_config.is_file()
+        else None
+    )
     if not auto_pool_config.get("enable"):
         return 0
 
@@ -266,6 +308,7 @@ def main() -> int:
         backend_core_port=args.backend_core_port,
         oauth_channels=oauth_channels,
         compat_provider=compat_provider,
+        gemini_api_config=gemini_api_config,
     )
     prev_state = mod.load_auto_pool_state(args.data_dir)
     next_state, state_changed = merge_provider_snapshots(prev_state, fetched)
@@ -289,6 +332,7 @@ def main() -> int:
         cli_proxy_api=args.cli_proxy_api,
         auto_pool_config=auto_pool_config,
         yaml_only=True,
+        gemini_api_config=gemini_api_config,
     )
 
     pi_refreshed = False
