@@ -3,6 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 
 const CORE_LISTEN_PORT = parseInt(process.env.ECPA_PROXY_CORE_PORT || '8317', 10);
 const CORE_TARGET_PORT = parseInt(process.env.ECPA_BACKEND_CORE_PORT || '18317', 10);
@@ -14,6 +15,12 @@ const HOLD_MAX_MS = parseInt(process.env.ECPA_PROXY_HOLD_MAX_MS || '45000', 10);
 const RETRY_WINDOW_MS = parseInt(process.env.ECPA_PROXY_RETRY_WINDOW_MS || '10000', 10);
 const DRAIN_TIMEOUT_MS = parseInt(process.env.ECPA_PROXY_DRAIN_TIMEOUT_MS || '120000', 10);
 const MAX_RETRY_AFTER_S = parseInt(process.env.ECPA_PROXY_MAX_RETRY_AFTER_S || '30', 10);
+const COOLDOWN_WAIT_ENABLED = process.env.ECPA_PROXY_COOLDOWN_WAIT_ENABLED === '1' || process.env.ECPA_PROXY_COOLDOWN_WAIT_ENABLED === 'true';
+const COOLDOWN_WAIT_MAX_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MAX_MS || '1800000', 10); // 30m default cap per request
+const COOLDOWN_WAIT_MIN_SLEEP_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MIN_SLEEP_MS || '5000', 10);
+const COOLDOWN_WAIT_MAX_SLEEP_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MAX_SLEEP_MS || '300000', 10); // 5m max single sleep
+const COOLDOWN_WAIT_KEEPALIVE_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_KEEPALIVE_MS || '15000', 10);
+const COOLDOWN_WAIT_MAX_BODY_BYTES = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MAX_BODY_BYTES || String(64 * 1024 * 1024), 10);
 
 function probeHttp(host, port, path, timeoutMs = 800) {
   return new Promise((resolve) => {
@@ -56,6 +63,217 @@ function capRetryAfterHeaders(statusCode, rawHeaders, maxSec) {
   return { ...rawHeaders, [key]: String(Math.floor(maxSec)) };
 }
 
+const INFERENCE_PATH_RE = /^\/(?:v1\/chat\/completions|v1\/responses|v1\/messages|backend-api\/codex\/responses|v1beta\/models\/[^/]+:(?:generateContent|streamGenerateContent)|v1beta\/interactions)(?:\?|$)/;
+const PERMANENT_429_RE = /\b(?:invalid (?:api )?key|unauthori[sz]ed|forbidden|terms of service|tos_violation|account suspended|account disabled|insufficient[_ ]balance|payment required)\b/i;
+
+function isInferenceRequest(method, url) {
+  return String(method || '').toUpperCase() === 'POST' && INFERENCE_PATH_RE.test(String(url || ''));
+}
+
+function getHeaderCaseInsensitive(headers, name) {
+  if (!headers) return undefined;
+  const target = name.toLowerCase();
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === target);
+  if (!key) return undefined;
+  const val = headers[key];
+  return Array.isArray(val) ? val[0] : val;
+}
+
+function parseRetryAfterHeaderSec(headers) {
+  const raw = getHeaderCaseInsensitive(headers, 'retry-after-ms');
+  if (raw !== undefined) {
+    const ms = Number(raw);
+    if (Number.isFinite(ms) && ms > 0) return ms / 1000;
+  }
+  const ra = getHeaderCaseInsensitive(headers, 'retry-after');
+  if (ra === undefined) return null;
+  const num = Number(ra);
+  if (Number.isFinite(num) && num > 0) return num;
+  const parsedMs = Date.parse(String(ra));
+  if (Number.isFinite(parsedMs)) {
+    const sec = (parsedMs - Date.now()) / 1000;
+    if (sec > 0) return sec;
+  }
+  return null;
+}
+
+function parseDurationPartsSec(text) {
+  let total = 0;
+  let matched = false;
+  let pos = 0;
+  const s = String(text || '');
+  const partRx = /^\s*(?:(?:,|and)\s*)?(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|ms|m|seconds?|secs?|s)(?![a-zA-Z])/i;
+  while (pos < s.length) {
+    const m = partRx.exec(s.slice(pos));
+    if (!m) break;
+    const val = Number(m[1]);
+    if (!Number.isFinite(val)) break;
+    const u = m[2].toLowerCase();
+    matched = true;
+    if (u.startsWith('ms')) total += val / 1000;
+    else if (u.startsWith('h')) total += val * 3600;
+    else if (u.startsWith('m')) total += val * 60;
+    else total += val;
+    pos += m[0].length;
+  }
+  return matched && total > 0 ? total : null;
+}
+
+/**
+ * Compute exact cooldown wait duration (ms) from a 429 response emitted by CLIProxyAPI
+ * when ALL eligible accounts/providers for the requested model are in cooldown.
+ * Never returns null for ambiguous bodies — falls back to bounded backoff instead of hammering.
+ */
+function parseCooldownWaitMs(rawHeaders, bodyText, attempt, {
+  minSleepMs = COOLDOWN_WAIT_MIN_SLEEP_MS,
+  maxSleepMs = COOLDOWN_WAIT_MAX_SLEEP_MS,
+} = {}) {
+  const candidatesSec = [];
+
+  // 1. Structured JSON hints (CPA model_cooldown reset_seconds / nested last_upstream_error)
+  let parsed = null;
+  try {
+    parsed = JSON.parse(bodyText || '');
+  } catch {}
+  const errObj = parsed && typeof parsed === 'object' ? (parsed.error || parsed) : null;
+  if (errObj && typeof errObj === 'object') {
+    if (typeof errObj.reset_seconds === 'number' && errObj.reset_seconds > 0) {
+      candidatesSec.push(errObj.reset_seconds);
+    }
+    if (typeof errObj.retry_after_seconds === 'number' && errObj.retry_after_seconds > 0) {
+      candidatesSec.push(errObj.retry_after_seconds);
+    }
+  }
+
+  // 2. HTTP Retry-After / Retry-After-Ms header
+  const headerSec = parseRetryAfterHeaderSec(rawHeaders);
+  if (headerSec !== null) {
+    candidatesSec.push(headerSec);
+  }
+
+  // 3. Explicit upstream reset timestamps / durations inside body text
+  const searchTexts = [String(bodyText || '')];
+  if (errObj && typeof errObj.last_upstream_error === 'string') {
+    searchTexts.push(errObj.last_upstream_error);
+  }
+  for (const txt of searchTexts) {
+    const isoRx = /earliest available at\s+(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/gi;
+    for (const m of txt.matchAll(isoRx)) {
+      const targetMs = Date.parse(m[1]);
+      if (Number.isFinite(targetMs)) {
+        const sec = (targetMs - Date.now()) / 1000;
+        if (sec > 0) candidatesSec.push(sec);
+      }
+    }
+    const retryInRx = /(?:please\s+retry\s+in|try\s+again\s+in|retry\s+in|resets\s+in)\s+([^;\n)\]]{1,64})/gi;
+    for (const m of txt.matchAll(retryInRx)) {
+      const sec = parseDurationPartsSec(m[1]);
+      if (sec !== null) candidatesSec.push(sec);
+    }
+    const delayRx = /"(?:retryDelay|retry_delay|quotaResetDelay|quota_reset_delay)"\s*:\s*"([^"]+)"/gi;
+    for (const m of txt.matchAll(delayRx)) {
+      const sec = parseDurationPartsSec(m[1]);
+      if (sec !== null) candidatesSec.push(sec);
+    }
+  }
+
+  // Prefer the strongest real hint: if we have a hint > 2s, use the SMALLEST hint > 2s
+  // (wait for the earliest recovering provider, never sleep longer than needed when
+  // one provider gave 45s and another gave 17h). If all hints are <= 2s (CPA's default
+  // fallback Retry-After: 1 for unparseable upstream messages), fall back to exponential backoff.
+  const meaningful = candidatesSec.filter((s) => Number.isFinite(s) && s > 2);
+  let waitMs;
+  if (meaningful.length > 0) {
+    waitMs = Math.ceil(Math.min(...meaningful) * 1000) + 1000; // +1s safety margin past reset boundary
+  } else {
+    waitMs = minSleepMs * (2 ** Math.min(Math.max(0, attempt - 1), 6));
+  }
+  return Math.max(minSleepMs, Math.min(waitMs, maxSleepMs));
+}
+
+function isWaitablePool429(statusCode, rawHeaders, bodyText) {
+  if (statusCode !== 429) return false;
+  const shouldRetry = String(getHeaderCaseInsensitive(rawHeaders, 'x-should-retry') || '').toLowerCase();
+  if (shouldRetry === 'false') return false;
+  if (PERMANENT_429_RE.test(String(bodyText || ''))) return false;
+  return true;
+}
+
+function buildSseErrorPayload(reqUrl, statusCode, bodyText) {
+  let msg = '';
+  try {
+    const parsed = JSON.parse(bodyText || '');
+    msg = parsed?.error?.message || parsed?.message || '';
+  } catch {}
+  if (!msg) msg = String(bodyText || `HTTP ${statusCode}`).trim();
+  const url = String(reqUrl || '');
+  if (url.startsWith('/backend-api/codex/responses') || url.startsWith('/v1/responses')) {
+    return `event: response.failed\ndata: ${JSON.stringify({
+      type: 'response.failed',
+      response: {
+        status: 'failed',
+        error: { code: statusCode === 429 ? 'rate_limit_exceeded' : 'upstream_error', message: msg },
+      },
+    })}\n\n`;
+  }
+  return `data: ${JSON.stringify({
+    error: {
+      message: msg,
+      type: statusCode === 429 ? 'rate_limit_error' : 'upstream_error',
+      code: statusCode === 429 ? 'model_cooldown' : `http_${statusCode}`,
+    },
+  })}\n\n`;
+}
+
+function detectClientWantsStream(req, reqBodyBuf) {
+  const url = String(req.url || '');
+  if (url.includes(':streamGenerateContent')) return true;
+  const accept = String(req.headers?.accept || '').toLowerCase();
+  if (accept.includes('text/event-stream')) return true;
+  if (!reqBodyBuf || reqBodyBuf.length === 0) return false;
+  try {
+    const enc = String(req.headers?.['content-encoding'] || '').toLowerCase();
+    let jsonStr = '';
+    if (enc === 'zstd' && typeof zlib.zstdDecompressSync === 'function') {
+      jsonStr = zlib.zstdDecompressSync(reqBodyBuf).toString('utf8');
+    } else if (enc === 'gzip') {
+      jsonStr = zlib.gunzipSync(reqBodyBuf).toString('utf8');
+    } else if (enc === 'br') {
+      jsonStr = zlib.brotliDecompressSync(reqBodyBuf).toString('utf8');
+    } else if (!enc || enc === 'identity') {
+      jsonStr = reqBodyBuf.toString('utf8');
+    } else {
+      return false;
+    }
+    const obj = JSON.parse(jsonStr);
+    return obj && obj.stream === true;
+  } catch {
+    return false;
+  }
+}
+
+function sleepAbortable(ms, isCancelled, onCancelRegister) {
+  return new Promise((resolve) => {
+    if (isCancelled()) {
+      resolve(false);
+      return;
+    }
+    let done = false;
+    let timer = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      onCancelRegister(null);
+      resolve(ok);
+    };
+    timer = setTimeout(() => finish(true), ms);
+    onCancelRegister(() => finish(false));
+  });
+}
+
+export { parseDurationPartsSec, parseCooldownWaitMs, isWaitablePool429 };
+
 export function createEasyProxy({
   host = LISTEN_HOST,
   coreListenPort = CORE_LISTEN_PORT,
@@ -66,6 +284,12 @@ export function createEasyProxy({
   holdMaxMs = HOLD_MAX_MS,
   retryWindowMs = RETRY_WINDOW_MS,
   maxRetryAfterSec = MAX_RETRY_AFTER_S,
+  cooldownWaitEnabled = COOLDOWN_WAIT_ENABLED,
+  cooldownWaitMaxMs = COOLDOWN_WAIT_MAX_MS,
+  cooldownWaitMinSleepMs = COOLDOWN_WAIT_MIN_SLEEP_MS,
+  cooldownWaitMaxSleepMs = COOLDOWN_WAIT_MAX_SLEEP_MS,
+  cooldownWaitKeepaliveMs = COOLDOWN_WAIT_KEEPALIVE_MS,
+  cooldownWaitMaxBodyBytes = COOLDOWN_WAIT_MAX_BODY_BYTES,
 } = {}) {
   const coreAgent = new http.Agent({ keepAlive: true, maxSockets: 256, keepAliveMsecs: 15000 });
   const webAgent = new http.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
@@ -73,6 +297,7 @@ export function createEasyProxy({
   let mode = 'NORMAL'; // 'NORMAL' | 'HOLDING'
   let holdTimer = null;
   let activeCoreRequests = 0;
+  let waitingCoreRequests = 0;
   let activeWebMutatingRequests = 0;
   let activeWebReadRequests = 0;
   let activeUpgrades = 0;
@@ -82,8 +307,12 @@ export function createEasyProxy({
   const queuedActions = [];
   const idleWaiters = [];
 
+  function getBusyCoreRequests() {
+    return Math.max(0, activeCoreRequests - waitingCoreRequests);
+  }
+
   function notifyIdleWaiters() {
-    if (activeCoreRequests === 0 && activeWebMutatingRequests === 0) {
+    if (getBusyCoreRequests() === 0 && activeWebMutatingRequests === 0) {
       while (idleWaiters.length > 0) {
         const resolve = idleWaiters.shift();
         resolve();
@@ -132,10 +361,69 @@ export function createEasyProxy({
     }
 
     let activeUpstreamReq = null;
+    let isWaitingCooldown = false;
+    let cancelWait = null;
+    let keepaliveTimer = null;
+    let sseKeepaliveStarted = false;
+    let cooldownAttempts = 0;
+    const canWaitForCooldown = trackKind === 'core' && cooldownWaitEnabled && cooldownWaitMaxMs > 0 && isInferenceRequest(req.method, req.url);
+
+    const stopKeepalive = () => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    };
+
+    const setWaitingCooldown = (flag) => {
+      if (isWaitingCooldown === flag) return;
+      isWaitingCooldown = flag;
+      const entry = activeCoreMap.get(reqId);
+      if (entry) entry.waitingCooldown = flag;
+      if (flag) {
+        waitingCoreRequests++;
+        notifyIdleWaiters();
+      } else {
+        waitingCoreRequests = Math.max(0, waitingCoreRequests - 1);
+      }
+    };
+
+    const startSseKeepalive = () => {
+      if (sseKeepaliveStarted || res.headersSent || res.destroyed || reqAborted) return;
+      sseKeepaliveStarted = true;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write(': waiting-for-quota\n\n');
+      if (cooldownWaitKeepaliveMs > 0) {
+        keepaliveTimer = setInterval(() => {
+          if (res.destroyed || res.writableEnded || reqAborted) {
+            stopKeepalive();
+            return;
+          }
+          try {
+            res.write(': waiting-for-quota\n\n');
+          } catch {
+            stopKeepalive();
+          }
+        }, cooldownWaitKeepaliveMs);
+        keepaliveTimer.unref?.();
+      }
+    };
 
     const doneTracking = () => {
       if (settled) return;
       settled = true;
+      stopKeepalive();
+      if (cancelWait) {
+        const fn = cancelWait;
+        cancelWait = null;
+        fn();
+      }
+      setWaitingCooldown(false);
       if (trackKind === 'core') {
         activeCoreRequests = Math.max(0, activeCoreRequests - 1);
         activeCoreMap.delete(reqId);
@@ -149,14 +437,20 @@ export function createEasyProxy({
 
     res.once('finish', doneTracking);
     res.once('close', () => {
-      if (!res.writableFinished && activeUpstreamReq && !activeUpstreamReq.destroyed) {
-        activeUpstreamReq.destroy();
+      if (!res.writableFinished) {
+        reqAborted = true;
+        if (activeUpstreamReq && !activeUpstreamReq.destroyed) {
+          activeUpstreamReq.destroy();
+        }
       }
       doneTracking();
     });
 
-    // Buffer incoming request body while queued or connecting so retries never lose body bytes
+    // Buffer incoming request body while queued/connecting and for waitable inference retries
     const bufferedChunks = [];
+    let bufferedBytes = 0;
+    let bodyOverflow = false;
+    let attemptCount = 0;
     let reqEnded = false;
     let reqAborted = false;
     let upstreamWritable = false;
@@ -164,8 +458,22 @@ export function createEasyProxy({
     req.on('data', (chunk) => {
       if (!upstreamWritable) {
         bufferedChunks.push(chunk);
-      } else if (activeUpstreamReq && !activeUpstreamReq.destroyed) {
-        activeUpstreamReq.write(chunk);
+        bufferedBytes += chunk.length;
+        if (bufferedBytes > cooldownWaitMaxBodyBytes) bodyOverflow = true;
+      } else {
+        if (canWaitForCooldown && !bodyOverflow) {
+          if (bufferedBytes + chunk.length <= cooldownWaitMaxBodyBytes) {
+            bufferedChunks.push(chunk);
+            bufferedBytes += chunk.length;
+          } else {
+            bufferedChunks.length = 0;
+            bufferedBytes = 0;
+            bodyOverflow = true;
+          }
+        }
+        if (activeUpstreamReq && !activeUpstreamReq.destroyed) {
+          activeUpstreamReq.write(chunk);
+        }
       }
     });
     req.on('end', () => {
@@ -176,6 +484,12 @@ export function createEasyProxy({
     });
     req.on('aborted', () => {
       reqAborted = true;
+      stopKeepalive();
+      if (cancelWait) {
+        const fn = cancelWait;
+        cancelWait = null;
+        fn();
+      }
       if (activeUpstreamReq && !activeUpstreamReq.destroyed) {
         activeUpstreamReq.destroy();
       }
@@ -202,6 +516,13 @@ export function createEasyProxy({
       if (!headers['x-forwarded-proto']) {
         headers['x-forwarded-proto'] = 'http';
       }
+      if (canWaitForCooldown) {
+        delete headers['accept-encoding'];
+      }
+      if (attemptCount > 0) {
+        delete headers['expect'];
+      }
+      attemptCount++;
 
       upstreamWritable = false;
       const proxyReq = http.request(
@@ -216,6 +537,144 @@ export function createEasyProxy({
         (proxyRes) => {
           released = true;
           const outStatus = proxyRes.statusCode || 502;
+
+          // If this is a pooled inference POST returning 429 (all accounts/providers cooling down),
+          // wait until the earliest reset window instead of failing the turn immediately.
+          // NOTE: CLIProxyAPI already exhausted all eligible providers/keys for this request
+          // before emitting 429, so retrying after the cooldown window hits whichever provider
+          // recovers first (and never pins to a single account).
+          if (canWaitForCooldown && outStatus === 429 && !reqAborted && !res.destroyed) {
+            const chunks = [];
+            proxyRes.on('data', (c) => chunks.push(c));
+            proxyRes.on('error', () => {
+              if (!reqAborted && !res.destroyed && !res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Upstream 429 body read failed' }));
+              }
+              doneTracking();
+            });
+            proxyRes.on('end', async () => {
+              if (reqAborted || res.destroyed || settled) {
+                doneTracking();
+                return;
+              }
+              const bodyBuf = Buffer.concat(chunks);
+              const bodyText = bodyBuf.toString('utf8');
+              const elapsedMs = Date.now() - startTime;
+              const remainingBudgetMs = cooldownWaitMaxMs - elapsedMs;
+              const wantStream = sseKeepaliveStarted || (!bodyOverflow && detectClientWantsStream(req, Buffer.concat(bufferedChunks)));
+
+              if (activeUpstreamReq === proxyReq) activeUpstreamReq = null;
+              const waitable = reqEnded && !bodyOverflow && isWaitablePool429(outStatus, proxyRes.headers, bodyText);
+              let budgetExhausted = false;
+              if (waitable) {
+                if (remainingBudgetMs >= Math.min(cooldownWaitMinSleepMs, cooldownWaitMaxMs)) {
+                  cooldownAttempts++;
+                  const computedSleepMs = parseCooldownWaitMs(
+                    proxyRes.headers,
+                    bodyText,
+                    cooldownAttempts,
+                    { minSleepMs: cooldownWaitMinSleepMs, maxSleepMs: cooldownWaitMaxSleepMs },
+                  );
+                  const sleepMs = Math.min(computedSleepMs, remainingBudgetMs);
+                  if (sleepMs > 0) {
+                    if (wantStream) {
+                      startSseKeepalive();
+                    }
+                    setWaitingCooldown(true);
+                    const entry = activeCoreMap.get(reqId);
+                    if (entry) {
+                      entry.cooldownAttempts = cooldownAttempts;
+                      entry.nextRetryAt = Date.now() + sleepMs;
+                    }
+                    console.log(
+                      `[ecpa-proxy] pool 429 on ${req.url} (attempt=${cooldownAttempts}, wait=${Math.round(sleepMs / 1000)}s, ` +
+                      `elapsed=${Math.round(elapsedMs / 1000)}s/${Math.round(cooldownWaitMaxMs / 1000)}s, stream=${wantStream})`,
+                    );
+                    const ok = await sleepAbortable(sleepMs, () => reqAborted || res.destroyed || settled, (fn) => { cancelWait = fn; });
+                    setWaitingCooldown(false);
+                    if (!ok || reqAborted || res.destroyed || settled) {
+                      doneTracking();
+                      return;
+                    }
+                    attemptForward();
+                    return;
+                  }
+                }
+                budgetExhausted = cooldownAttempts > 0;
+              }
+
+              // Budget exhausted or non-waitable 429: return error to client cleanly.
+              stopKeepalive();
+              let finalBodyText = bodyText;
+              let finalBodyBuf = bodyBuf;
+              if (budgetExhausted) {
+                const suffix = `Cooldown wait budget exhausted after ${Math.round(elapsedMs / 1000)}s`;
+                try {
+                  const parsedErr = JSON.parse(bodyText || '{}');
+                  if (parsedErr && typeof parsedErr === 'object' && parsedErr.error && typeof parsedErr.error === 'object') {
+                    const prevMsg = String(parsedErr.error.message || '').trim();
+                    parsedErr.error.message = prevMsg ? `${suffix}: ${prevMsg}` : suffix;
+                    finalBodyText = JSON.stringify(parsedErr);
+                    finalBodyBuf = Buffer.from(finalBodyText, 'utf8');
+                  } else {
+                    finalBodyText = `${suffix}: ${bodyText}`;
+                    finalBodyBuf = Buffer.from(finalBodyText, 'utf8');
+                  }
+                } catch {
+                  finalBodyText = `${suffix}: ${bodyText}`;
+                  finalBodyBuf = Buffer.from(finalBodyText, 'utf8');
+                }
+              }
+              if (sseKeepaliveStarted) {
+                try {
+                  res.end(buildSseErrorPayload(req.url, outStatus, finalBodyText));
+                } catch {}
+                doneTracking();
+                return;
+              }
+              const outHeaders = {
+                ...capRetryAfterHeaders(outStatus, proxyRes.headers, maxRetryAfterSec),
+              };
+              if (budgetExhausted) {
+                outHeaders['x-should-retry'] = 'false';
+              }
+              delete outHeaders['content-length'];
+              delete outHeaders['transfer-encoding'];
+              res.writeHead(outStatus, outHeaders);
+              res.end(finalBodyBuf);
+              doneTracking();
+            });
+            return;
+          }
+
+          // Non-429 response (or non-waitable request)
+          if (sseKeepaliveStarted) {
+            stopKeepalive();
+            if (outStatus >= 200 && outStatus < 300) {
+              // Keepalive already sent 200 text/event-stream headers; pipe SSE body directly.
+              proxyRes.on('error', () => {
+                if (!res.destroyed && !res.writableEnded) {
+                  try { res.end(buildSseErrorPayload(req.url, 502, 'Upstream stream interrupted')); } catch {}
+                }
+                doneTracking();
+              });
+              proxyRes.pipe(res);
+            } else {
+              const chunks = [];
+              proxyRes.on('data', (c) => chunks.push(c));
+              proxyRes.on('end', () => {
+                const bodyText = Buffer.concat(chunks).toString('utf8');
+                try {
+                  res.end(buildSseErrorPayload(req.url, outStatus, bodyText));
+                } catch {}
+                doneTracking();
+              });
+              proxyRes.on('error', () => doneTracking());
+            }
+            return;
+          }
+
           const outHeaders = trackKind === 'core'
             ? capRetryAfterHeaders(outStatus, proxyRes.headers, maxRetryAfterSec)
             : proxyRes.headers;
@@ -260,9 +719,14 @@ export function createEasyProxy({
             return;
           }
         }
+        stopKeepalive();
         if (!res.headersSent) {
           res.writeHead(502, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'EasyCLIProxyAPI upstream unavailable', details: err.message }));
+        } else if (sseKeepaliveStarted && !res.destroyed) {
+          try {
+            res.end(buildSseErrorPayload(req.url, 502, err.message));
+          } catch {}
         } else if (!res.destroyed) {
           res.destroy();
         }
@@ -345,6 +809,8 @@ export function createEasyProxy({
   const coreServer = http.createServer((req, res) =>
     forwardHttp(req, res, { targetPort: coreTargetPort, agent: coreAgent, trackKind: 'core' }),
   );
+  // Disable Node's default 300s requestTimeout so pool cooldown waits (up to cooldownWaitMaxMs) stay alive
+  coreServer.requestTimeout = 0;
   coreServer.on('upgrade', (req, sock, head) =>
     forwardUpgrade(req, sock, head, { targetPort: coreTargetPort }),
   );
@@ -377,6 +843,7 @@ export function createEasyProxy({
       res.end(JSON.stringify({
         mode,
         activeCoreRequests,
+        waitingCoreRequests,
         activeWebMutatingRequests,
         activeCoreDetails: [...activeCoreMap.values()].map((x) => ({ ...x, ageMs: now - x.startedAt })),
         queuedRequests: queuedActions.length,
@@ -389,7 +856,7 @@ export function createEasyProxy({
 
     if (parsed.pathname === '/rollover/arm' && req.method === 'POST') {
       const timeoutMs = Math.max(100, parseInt(parsed.searchParams.get('timeoutMs') || '25000', 10));
-      if (activeCoreRequests > 0 || activeWebMutatingRequests > 0) {
+      if (getBusyCoreRequests() > 0 || activeWebMutatingRequests > 0) {
         await new Promise((resolve) => {
           const timer = setTimeout(() => {
             const idx = idleWaiters.indexOf(onIdle);
@@ -404,11 +871,13 @@ export function createEasyProxy({
         });
       }
 
-      if (activeCoreRequests > 0 || activeWebMutatingRequests > 0) {
+      const busyCoreRequests = getBusyCoreRequests();
+      if (busyCoreRequests > 0 || activeWebMutatingRequests > 0) {
         res.writeHead(409, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           held: false,
-          activeCoreRequests,
+          activeCoreRequests: busyCoreRequests,
+          waitingCoreRequests,
           activeWebMutatingRequests,
         }));
         return;
@@ -488,7 +957,7 @@ export function createEasyProxy({
     controlServer,
     listen,
     close,
-    getState: () => ({ mode, activeCoreRequests, activeWebMutatingRequests, activeWebReadRequests, activeUpgrades, queuedRequests: queuedActions.length }),
+    getState: () => ({ mode, activeCoreRequests, waitingCoreRequests, activeWebMutatingRequests, activeWebReadRequests, activeUpgrades, queuedRequests: queuedActions.length }),
   };
 }
 

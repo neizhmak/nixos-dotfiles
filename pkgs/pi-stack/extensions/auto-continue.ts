@@ -87,6 +87,8 @@ const PERMANENT_FAILURE = new RegExp(
     "\\bsubscription_sharing_workplace_individual_usage_limit_exceeded\\b",
     '"code"\\s*:\\s*"?1308(?![0-9])',
     "\\bMonthly Google AI Ultra allowance reached\\b",
+    // Balancer already waited its full cooldown budget; surface error instead of multiplying waits
+    "\\bcooldown wait budget exhausted\\b",
     "\\bis not available on the Google AI Ultra plan\\b",
     // Explicit cancellation
     "\\baborted\\b",

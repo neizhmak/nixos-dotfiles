@@ -47,6 +47,7 @@ test("classifies real transient errors and rejects permanent/false-positive erro
     "available balance exhausted",
     "GoUsageLimitError",
     "FreeUsageLimitError",
+    "Cooldown wait budget exhausted after 1800s: All credentials cooling down",
     "request aborted",
     "cancelled by user",
     "unrecognized provider error",

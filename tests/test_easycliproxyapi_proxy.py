@@ -209,6 +209,233 @@ class EasyCLIProxyApiProxyTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
 
 
+
+    def test_cooldown_wait_parsers_and_waitability(self):
+        js = f"""
+        import assert from 'node:assert/strict';
+        import {{ parseDurationPartsSec, parseCooldownWaitMs, isWaitablePool429 }} from {json.dumps(PROXY_SCRIPT.as_uri())};
+
+        assert.equal(parseDurationPartsSec('59.5s'), 59.5);
+        assert.equal(parseDurationPartsSec('17 hours, 45 minutes'), 17 * 3600 + 45 * 60);
+        assert.equal(parseDurationPartsSec('17h1m36.5s or upgrade'), 17 * 3600 + 60 + 36.5);
+        assert.equal(parseDurationPartsSec('2 hours and 5 minutes'), 2 * 3600 + 5 * 60);
+        assert.equal(parseDurationPartsSec('500ms'), 0.5);
+
+        // Picks smallest meaningful (>2s) hint + 1s safety margin, clamped to maxSleepMs
+        const soonIso = new Date(Date.now() + 18_000).toISOString().replace(/\\.\\d{{3}}Z$/, 'Z');
+        const wIso = parseCooldownWaitMs(
+          {{ 'retry-after': '1' }},
+          JSON.stringify({{ error: {{ message: `earliest available at ${{soonIso}}; resets in 17 hours` }} }}),
+          1,
+          {{ minSleepMs: 5000, maxSleepMs: 300_000 }},
+        );
+        assert.ok(wIso >= 15_000 && wIso <= 22_000, `unexpected wIso=${{wIso}}`);
+
+        // Go compound retry string falls back to maxSleepMs when far away
+        const wFar = parseCooldownWaitMs(
+          {{ 'retry-after': '1' }},
+          JSON.stringify({{ error: {{ message: 'Please retry in 17h1m36.687837804s or upgrade' }} }}),
+          1,
+          {{ minSleepMs: 5000, maxSleepMs: 300_000 }},
+        );
+        assert.equal(wFar, 300_000);
+
+        // Retry-After <= 2 with no body hint uses bounded exponential backoff
+        assert.equal(parseCooldownWaitMs({{ 'retry-after': '1' }}, '{{"error":{{"message":"NATIVE_QUOTA_INSUFFICIENT"}}}}', 1, {{ minSleepMs: 5000, maxSleepMs: 60_000 }}), 5000);
+        assert.equal(parseCooldownWaitMs({{ 'retry-after': '1' }}, '{{"error":{{"message":"NATIVE_QUOTA_INSUFFICIENT"}}}}', 2, {{ minSleepMs: 5000, maxSleepMs: 60_000 }}), 10000);
+        assert.equal(parseCooldownWaitMs({{ 'retry-after': '1' }}, '{{"error":{{"message":"NATIVE_QUOTA_INSUFFICIENT"}}}}', 3, {{ minSleepMs: 5000, maxSleepMs: 60_000 }}), 20000);
+
+        // Waitability: AI Studio quota message mentioning "billing details" MUST remain waitable
+        assert.equal(isWaitablePool429(429, {{}}, 'You exceeded your current quota, please check your plan and billing details.'), true);
+        assert.equal(isWaitablePool429(429, {{ 'x-should-retry': 'false' }}, 'quota'), false);
+        assert.equal(isWaitablePool429(429, {{}}, 'This account has been disabled for violation of terms of service'), false);
+        assert.equal(isWaitablePool429(403, {{}}, 'forbidden'), false);
+        """
+        res = subprocess.run([NODE_BIN, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+    def test_cooldown_wait_streams_keepalive_recovers_and_allows_rollover(self):
+        js = f"""
+        import assert from 'node:assert/strict';
+        import http from 'node:http';
+        import {{ createEasyProxy }} from {json.dumps(PROXY_SCRIPT.as_uri())};
+
+        const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+        const closeSrv = (srv) => new Promise((r) => {{ srv.closeAllConnections?.(); srv.close(() => r()); }});
+
+        let calls = 0;
+        const seenBodies = [];
+        const core = http.createServer((req, res) => {{
+          if (req.url === '/healthz') {{
+            res.writeHead(200);
+            res.end('ok');
+            return;
+          }}
+          const chunks = [];
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', () => {{
+            calls++;
+            seenBodies.push(Buffer.concat(chunks).toString('utf8'));
+            if (req.url === '/backend-api/codex/responses' && calls === 1) {{
+              res.writeHead(429, {{ 'Content-Type': 'application/json', 'Retry-After': '1' }});
+              res.end(JSON.stringify({{ error: {{ code: 'model_cooldown', message: 'All cooling' }} }}));
+              return;
+            }}
+            res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+            res.end('data: {{"type":"response.completed","ok":true}}\\n\\n');
+          }});
+        }});
+        const web = http.createServer((req, res) => {{
+          res.writeHead(200);
+          res.end('ok');
+        }});
+        const coreTargetPort = await listen(core);
+        const webTargetPort = await listen(web);
+        const proxy = createEasyProxy({{
+          coreListenPort: 0, webListenPort: 0, controlListenPort: 0,
+          coreTargetPort, webTargetPort,
+          cooldownWaitEnabled: true,
+          cooldownWaitMaxMs: 5000,
+          cooldownWaitMinSleepMs: 120,
+          cooldownWaitMaxSleepMs: 500,
+          cooldownWaitKeepaliveMs: 40,
+        }});
+        const addrs = await proxy.listen({{ reusePort: false }});
+
+        const post = (path, payload) => new Promise((resolve, reject) => {{
+          const body = JSON.stringify(payload);
+          const req = http.request({{
+            host: '127.0.0.1', port: addrs.corePort, path, method: 'POST',
+            headers: {{ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }},
+          }}, (res) => {{
+            const out = [];
+            res.on('data', (c) => out.push(c));
+            res.on('end', () => resolve({{ status: res.statusCode, headers: res.headers, body: Buffer.concat(out).toString('utf8') }}));
+          }});
+          req.on('error', reject);
+          req.end(body);
+        }});
+        const ctrl = (path, method = 'GET') => new Promise((resolve, reject) => {{
+          const req = http.request({{ host: '127.0.0.1', port: addrs.controlPort, path, method }}, (res) => {{
+            const out = [];
+            res.on('data', (c) => out.push(c));
+            res.on('end', () => resolve({{ status: res.statusCode, body: JSON.parse(Buffer.concat(out).toString('utf8')) }}));
+          }});
+          req.on('error', reject);
+          req.end();
+        }});
+        try {{
+          const payload = {{ model: 'gemini-helium-pool', stream: true, input: [{{ role: 'user', content: 'hi' }}] }};
+          const reqPromise = post('/backend-api/codex/responses', payload);
+          await new Promise((r) => setTimeout(r, 50));
+
+          // While sleeping on cooldown timer, /status shows waitingCoreRequests=1 and /rollover/arm succeeds (not blocked)
+          const st = await ctrl('/status');
+          assert.equal(st.body.waitingCoreRequests, 1);
+          const arm = await ctrl('/rollover/arm?timeoutMs=200', 'POST');
+          assert.equal(arm.status, 200);
+          assert.equal(arm.body.held, true);
+          await ctrl('/rollover/release?waitMs=500', 'POST');
+
+          const resp = await reqPromise;
+          assert.equal(resp.status, 200);
+          assert.ok(resp.body.includes(': waiting-for-quota'), `missing keepalive: ${{resp.body}}`);
+          assert.ok(resp.body.includes('response.completed'), `missing completion: ${{resp.body}}`);
+          assert.equal(calls, 2);
+          assert.equal(seenBodies[0], seenBodies[1]);
+        }} finally {{
+          proxy.close();
+          await Promise.all([closeSrv(core), closeSrv(web)]);
+        }}
+        """
+        res = subprocess.run([NODE_BIN, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+    def test_cooldown_wait_budget_exhausted_and_client_abort(self):
+        js = f"""
+        import assert from 'node:assert/strict';
+        import http from 'node:http';
+        import {{ createEasyProxy }} from {json.dumps(PROXY_SCRIPT.as_uri())};
+
+        const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+        const closeSrv = (srv) => new Promise((r) => {{ srv.closeAllConnections?.(); srv.close(() => r()); }});
+
+        let calls = 0;
+        const core = http.createServer((req, res) => {{
+          req.resume();
+          req.on('end', () => {{
+            calls++;
+            res.writeHead(429, {{ 'Content-Type': 'application/json', 'Retry-After': '1' }});
+            res.end(JSON.stringify({{ error: {{ code: 'model_cooldown', message: 'still cooling' }} }}));
+          }});
+        }});
+        const web = http.createServer((req, res) => {{ res.writeHead(200); res.end('ok'); }});
+        const coreTargetPort = await listen(core);
+        const webTargetPort = await listen(web);
+        const proxy = createEasyProxy({{
+          coreListenPort: 0, webListenPort: 0, controlListenPort: 0,
+          coreTargetPort, webTargetPort,
+          cooldownWaitEnabled: true,
+          cooldownWaitMaxMs: 280,
+          cooldownWaitMinSleepMs: 110,
+          cooldownWaitMaxSleepMs: 150,
+          cooldownWaitKeepaliveMs: 40,
+        }});
+        const addrs = await proxy.listen({{ reusePort: false }});
+
+        const post = (path, payload) => new Promise((resolve, reject) => {{
+          const body = JSON.stringify(payload);
+          const req = http.request({{
+            host: '127.0.0.1', port: addrs.corePort, path, method: 'POST',
+            headers: {{ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }},
+          }}, (res) => {{
+            const out = [];
+            res.on('data', (c) => out.push(c));
+            res.on('end', () => resolve({{ status: res.statusCode, headers: res.headers, body: Buffer.concat(out).toString('utf8') }}));
+          }});
+          req.on('error', reject);
+          req.end(body);
+        }});
+
+        try {{
+          // 1. Streaming budget exhaustion emits response.failed with Cooldown wait budget exhausted
+          calls = 0;
+          const sResp = await post('/backend-api/codex/responses', {{ model: 'pool', stream: true }});
+          assert.equal(sResp.status, 200);
+          assert.ok(sResp.body.includes('event: response.failed'), sResp.body);
+          assert.ok(sResp.body.includes('Cooldown wait budget exhausted'), sResp.body);
+          assert.ok(calls >= 2, `expected retries before exhaustion, got ${{calls}}`);
+
+          // 2. Non-stream budget exhaustion returns 429 with x-should-retry: false
+          calls = 0;
+          const nResp = await post('/v1/chat/completions', {{ model: 'pool', stream: false }});
+          assert.equal(nResp.status, 429);
+          assert.equal(nResp.headers['x-should-retry'], 'false');
+          assert.ok(nResp.body.includes('Cooldown wait budget exhausted'), nResp.body);
+
+          // 3. Client abort cancels waiting timer and does NOT retry afterwards
+          calls = 0;
+          const req = http.request({{
+            host: '127.0.0.1', port: addrs.corePort, path: '/backend-api/codex/responses', method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+          }});
+          req.on('error', () => {{}});
+          req.end(JSON.stringify({{ model: 'pool', stream: true }}));
+          await new Promise((r) => setTimeout(r, 40));
+          req.destroy();
+          await new Promise((r) => setTimeout(r, 260));
+          assert.equal(calls, 1, `aborted request must not retry, got ${{calls}}`);
+          assert.equal(proxy.getState().activeCoreRequests, 0);
+          assert.equal(proxy.getState().waitingCoreRequests, 0);
+        }} finally {{
+          proxy.close();
+          await Promise.all([closeSrv(core), closeSrv(web)]);
+        }}
+        """
+        res = subprocess.run([NODE_BIN, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+
 import importlib.util
 import tempfile
 import http.server

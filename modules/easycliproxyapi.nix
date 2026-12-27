@@ -58,7 +58,7 @@ let
     disable-cooling = false;
     request-retry = 3;
     max-retry-credentials = 0;
-    max-retry-interval = 30;
+    max-retry-interval = 0;
     streaming-bootstrap-retries = 0;
     proxy-override = true;
     auth-dir-user-selected = false;
@@ -118,7 +118,7 @@ let
       retry = {
         request-retry = 3;
         max-retry-credentials = 0;
-        max-retry-interval = 30;
+        max-retry-interval = 0;
       };
     };
     client = {
@@ -262,6 +262,11 @@ let
       ECPA_PROXY_WEB_PORT = toString ecfg.webPort;
       ECPA_BACKEND_WEB_PORT = toString ecfg.backendWebPort;
       ECPA_PROXY_CONTROL_PORT = toString ecfg.controlPort;
+      ECPA_PROXY_COOLDOWN_WAIT_ENABLED = if ecfg.cooldownWait.enable then "1" else "0";
+      ECPA_PROXY_COOLDOWN_WAIT_MAX_MS = toString (ecfg.cooldownWait.maxWaitSeconds * 1000);
+      ECPA_PROXY_COOLDOWN_WAIT_MIN_SLEEP_MS = toString (ecfg.cooldownWait.minSleepSeconds * 1000);
+      ECPA_PROXY_COOLDOWN_WAIT_MAX_SLEEP_MS = toString (ecfg.cooldownWait.maxSleepSeconds * 1000);
+      ECPA_PROXY_COOLDOWN_WAIT_KEEPALIVE_MS = toString (ecfg.cooldownWait.keepaliveSeconds * 1000);
     };
   };
 
@@ -695,6 +700,33 @@ in
           "gemini-2.5-flash"
         ];
         description = "Additional non-codename generateContent models advertised directly under aistudio-api.";
+      };
+    };
+    cooldownWait = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Hold inference POST requests inside the EasyCLIProxyAPI proxy when all providers/accounts for a model are cooling down, send SSE keepalives, and retry after the earliest reset window.";
+      };
+      maxWaitSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 1800;
+        description = "Maximum total time (seconds) a single inference request waits for pool cooldown recovery before returning an error.";
+      };
+      minSleepSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 5;
+        description = "Minimum sleep/backoff interval (seconds) between cooldown retry attempts to avoid hammering upstreams.";
+      };
+      maxSleepSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 300;
+        description = "Maximum single sleep interval (seconds) before re-checking pool recovery (handles multi-hour reset hints when another account/provider may recover sooner).";
+      };
+      keepaliveSeconds = lib.mkOption {
+        type = lib.types.int;
+        default = 15;
+        description = "Interval (seconds) for SSE ': waiting-for-quota' keepalive comments emitted to streaming clients during cooldown waits.";
       };
     };
     webuiSettings = lib.mkOption {
