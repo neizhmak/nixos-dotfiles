@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -10,11 +11,26 @@ ROOT = Path(__file__).resolve().parent.parent
 PATCH_SCRIPT = ROOT / "pkgs" / "freehand-content-policy-continue.py"
 
 
+def _pkg_version_key(pkg_dir: Path) -> tuple[int, ...]:
+    store_name = pkg_dir.parents[3].name
+    m = re.search(r"-freehand-ai-([0-9]+(?:\.[0-9]+)*)$", store_name)
+    return tuple(int(part) for part in m.group(1).split(".")) if m else ()
+
+
 def find_installed_freehand_pkg() -> Path | None:
-    for p in sorted(Path("/nix/store").glob("*-freehand-ai-*/lib/python3.12/site-packages/freehand")):
-        if (p / "runtime" / "agent.py").is_file():
-            return p
-    return None
+    cur_py = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates = [
+        p
+        for p in Path("/nix/store").glob("*-freehand-ai-*/lib/python*/site-packages/freehand")
+        if (p / "runtime" / "agent.py").is_file()
+    ]
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda p: (p.parents[1].name == cur_py, _pkg_version_key(p), str(p)),
+        reverse=True,
+    )
+    return candidates[0]
 
 
 class FreehandContentPolicyContinueTests(unittest.TestCase):
@@ -116,6 +132,7 @@ calls = []
 class FakeProvider:
     name = "openai-chat"
     api_key_env = "EASYCLIPROXY_API_KEY"
+    api_base = "http://127.0.0.1:8317/v1"
     def user(self, parts):
         return {{"role": "user", "content": "".join(p.get("text", "") for p in parts)}}
     def add_note(self, agent, text):

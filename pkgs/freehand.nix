@@ -26,9 +26,6 @@ python3Packages.buildPythonApplication rec {
   #    so `own_command()` would otherwise emit `/nix/store/.../python3 -m freehand` in `<mcp_servers>`.
   # 2. Auto-continue with "Продолжай" on transient Gemini AI Studio `content policy: OTHER` stream cuts
   #    while preserving the cached conversation prefix.
-  # 3. Temporary workaround until upstream Freehand paginates/virtualizes web session history:
-  #    trim older tool outputs and intermediate steps in the web UI response without touching
-  #    model context (`agent.py` / `transcript.json`) or `/export`.
   postPatch = ''
     substituteInPlace src/freehand/session.py \
       --replace-fail \
@@ -36,7 +33,6 @@ python3Packages.buildPythonApplication rec {
         'if found and (Path(found).resolve().parent == Path(sys.executable).parent or str(Path(__file__).resolve()).startswith("/nix/store/")):'
 
     ${python3Packages.python.interpreter} ${./freehand-content-policy-continue.py} src/freehand/runtime/agent.py
-    ${python3Packages.python.interpreter} ${./freehand-web-history-trim.py} src/freehand --version "${version}"
   '';
 
   # Ensure PYTHONPATH contains Freehand's site-packages so child processes find it
