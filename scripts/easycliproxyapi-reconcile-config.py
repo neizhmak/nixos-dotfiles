@@ -2,8 +2,9 @@
 """Declarative config reconciler for EasyCLIProxyAPI (config.toml + cpa-core/config.yaml).
 
 Applies Nix-generated declarative configuration authoritatively using real TOML/YAML
-parsers (no regex or indentation hacks), preserves runtime-only secrets/OAuth/session
-state, validates config.yaml via `cli-proxy-api -check-config`, and writes atomically
+parsers (no regex or indentation hacks), merges optional auto-discovered Gemini family
+pools from auto-pool-state.json, preserves runtime-only secrets/OAuth/session state,
+validates changed config.yaml via `cli-proxy-api -check-config`, and writes atomically
 only when content actually changes.
 """
 
@@ -11,8 +12,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,49 @@ YAML_PRESERVED_PATHS: tuple[tuple[str, ...], ...] = (
     ("access", "api-keys"),
     ("management", "secret-key"),
 )
+
+DEFAULT_EXCLUDED_FAMILIES = frozenset({
+    "auto",
+    "live",
+    "flash",
+    "pro",
+    "ultra",
+    "nano",
+    "mini",
+    "plus",
+    "fast",
+    "omni",
+    "image",
+    "tts",
+    "transcribe",
+    "robotics",
+    "decision",
+    "embedding",
+    "computer",
+    "research",
+    "banana",
+    "audio",
+    "preview",
+    "latest",
+    "lite",
+    "customtools",
+    "thinking",
+    "tiered",
+    "search",
+    "sonar",
+    "code",
+    "codex",
+    "chat",
+    "instruct",
+    "exp",
+    "experimental",
+})
+
+THINKING_SUFFIX_RE = re.compile(r"-(?:minimal|low|medium|high|xhigh|max|tiered|thinking)$")
+GEMINI_FAMILY_RE = re.compile(
+    r"^gemini-(?:(\d+(?:\.\d+)?)-)?([a-z][a-z0-9]*?)(?:-(?:minimal|low|medium|high|xhigh|max|tiered|thinking))?$"
+)
+AUTO_POOL_STATE_NAME = "auto-pool-state.json"
 
 
 def deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -99,6 +145,270 @@ def atomic_write_if_changed(path: Path, content: str, mode: int = 0o600) -> bool
         tmp_path.unlink(missing_ok=True)
         raise
     return True
+
+
+def extract_gemini_family(
+    model_id: str,
+    excluded_families: set[str] | frozenset[str] = DEFAULT_EXCLUDED_FAMILIES,
+    strip_thinking_suffix: bool = True,
+) -> tuple[str, str, tuple[int, ...]] | None:
+    """Return (family, upstream_name, version_tuple) for a Gemini codename model, else None."""
+    if not isinstance(model_id, str):
+        return None
+    mid = model_id.strip().lower()
+    match = GEMINI_FAMILY_RE.match(mid)
+    if not match:
+        return None
+    ver_str, family = match.group(1), match.group(2)
+    if family in excluded_families:
+        return None
+    upstream_name = THINKING_SUFFIX_RE.sub("", mid) if strip_thinking_suffix else mid
+    ver_tuple = tuple(int(part) for part in ver_str.split(".")) if ver_str else ()
+    return family, upstream_name, ver_tuple
+
+
+def format_family_display(family: str) -> str:
+    return f"Gemini {family.capitalize()}"
+
+
+def pick_best_family_models(
+    model_ids: list[str],
+    excluded_families: set[str] | frozenset[str],
+    strip_thinking_suffix: bool = True,
+) -> dict[str, str]:
+    """Pick the highest-versioned upstream model name per Gemini codename family."""
+    best: dict[str, tuple[tuple[int, ...], int, str]] = {}
+    for mid in model_ids:
+        parsed = extract_gemini_family(
+            mid,
+            excluded_families=excluded_families,
+            strip_thinking_suffix=strip_thinking_suffix,
+        )
+        if parsed is None:
+            continue
+        family, upstream_name, ver_tuple = parsed
+        # Prefer higher numeric version, then un-suffixed exact match over stripped suffix.
+        exact_bonus = 1 if upstream_name == mid.strip().lower() else 0
+        candidate = (ver_tuple, exact_bonus, upstream_name)
+        prev = best.get(family)
+        if prev is None or (candidate[0], candidate[1]) > (prev[0], prev[1]):
+            best[family] = candidate
+    return {family: info[2] for family, info in sorted(best.items())}
+
+
+def load_auto_pool_state(data_dir: Path) -> dict[str, Any]:
+    state_path = data_dir / AUTO_POOL_STATE_NAME
+    if not state_path.is_file():
+        return {}
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _merge_named_alias_entry(
+    entries: list[dict[str, Any]],
+    new_entry: dict[str, Any],
+    fill_defaults: bool = True,
+) -> None:
+    name = new_entry.get("name")
+    alias = new_entry.get("alias") or ""
+    for existing in entries:
+        if existing.get("name") == name and (existing.get("alias") or "") == alias:
+            if fill_defaults:
+                for k, v in new_entry.items():
+                    if k not in existing or existing[k] in (None, ""):
+                        existing[k] = copy.deepcopy(v)
+            return
+    entries.append(copy.deepcopy(new_entry))
+
+
+def merge_auto_pool_into_yaml(
+    result: dict[str, Any],
+    auto_pool_config: dict[str, Any] | None,
+    auto_pool_state: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge discovered cross-provider Gemini family pools into reconciled YAML without dropping baseline entries."""
+    if not isinstance(auto_pool_config, dict) or not auto_pool_config.get("enable"):
+        return result
+    providers_state = (auto_pool_state or {}).get("providers")
+    if not isinstance(providers_state, dict) or not providers_state:
+        return result
+
+    oauth_channels = [str(c) for c in (auto_pool_config.get("oauthChannels") or []) if c]
+    compat_provider = str(auto_pool_config.get("compatProvider") or "gemini-app2api")
+    pool_suffix = str(auto_pool_config.get("poolSuffix") or "-pool")
+    compat_alias_suffix = str(auto_pool_config.get("compatAliasSuffix") or "-app2api")
+    family_app_aliases = {
+        str(k).lower(): str(v)
+        for k, v in (auto_pool_config.get("familyAppAliases") or {}).items()
+        if k and v
+    }
+    max_ctx = int(auto_pool_config.get("maxContextLength") or 1048576)
+    min_providers = max(2, int(auto_pool_config.get("minProviders") or 2))
+    raw_excluded = auto_pool_config.get("excludedFamilies")
+    excluded_families = (
+        frozenset(str(x).lower() for x in raw_excluded)
+        if isinstance(raw_excluded, list)
+        else DEFAULT_EXCLUDED_FAMILIES
+    )
+
+    # Normalize discovered models per provider into {family: upstream_name}.
+    by_provider: dict[str, dict[str, str]] = {}
+    all_providers = list(dict.fromkeys([*oauth_channels, compat_provider]))
+    for prov in all_providers:
+        raw_ids = providers_state.get(prov)
+        if isinstance(raw_ids, list):
+            ids = [str(x) for x in raw_ids if isinstance(x, str)]
+            by_provider[prov] = pick_best_family_models(
+                ids,
+                excluded_families=excluded_families,
+                strip_thinking_suffix=(prov in oauth_channels),
+            )
+
+    # Determine which families exist across >= min_providers.
+    family_providers: dict[str, dict[str, str]] = {}
+    for prov, fam_map in by_provider.items():
+        for fam, upstream_name in fam_map.items():
+            family_providers.setdefault(fam, {})[prov] = upstream_name
+
+    pooled_families = {
+        fam: prov_map
+        for fam, prov_map in sorted(family_providers.items())
+        if len(prov_map) >= min_providers
+    }
+
+    # Also enrich any baseline pool aliases already declared in OAuth channels.
+    oauth_sec = result.setdefault("oauth", {})
+    if isinstance(oauth_sec, dict) and pooled_families:
+        model_alias = oauth_sec.setdefault("model-alias", {})
+        settings = oauth_sec.setdefault("settings", {})
+        if isinstance(model_alias, dict) and isinstance(settings, dict):
+            for ch in oauth_channels:
+                ch_aliases = list(model_alias.get(ch) or [])
+                ch_settings = list(settings.get(ch) or [])
+                for fam, prov_map in pooled_families.items():
+                    if ch not in prov_map:
+                        continue
+                    upstream_name = prov_map[ch]
+                    pool_alias = f"gemini-{fam}{pool_suffix}"
+                    _merge_named_alias_entry(
+                        ch_aliases,
+                        {
+                            "name": upstream_name,
+                            "alias": pool_alias,
+                            "display-name": format_family_display(fam),
+                            "fork": True,
+                            "force-mapping": True,
+                        },
+                        fill_defaults=True,
+                    )
+                    _merge_named_alias_entry(
+                        ch_settings,
+                        {
+                            "name": upstream_name,
+                            "alias": pool_alias,
+                            "max-context-length": max_ctx,
+                        },
+                        fill_defaults=True,
+                    )
+                if ch_aliases:
+                    model_alias[ch] = ch_aliases
+                if ch_settings:
+                    settings[ch] = ch_settings
+
+    # Reconcile compat provider models (e.g. gemini-app2api) cleanly in deterministic order.
+    api_keys = result.get("api-keys")
+    if isinstance(api_keys, dict):
+        compat_list = api_keys.get("openai-compatibility")
+        if isinstance(compat_list, list):
+            for entry in compat_list:
+                if not isinstance(entry, dict) or entry.get("name") != compat_provider:
+                    continue
+                existing_models = [
+                    copy.deepcopy(m) for m in (entry.get("models") or []) if isinstance(m, dict)
+                ]
+                existing_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+                ordered_raw_names: list[str] = []
+                extra_aliased: dict[str, list[dict[str, Any]]] = {}
+                for m in existing_models:
+                    name = str(m.get("name") or "")
+                    if not name:
+                        continue
+                    alias = str(m.get("alias") or "")
+                    existing_by_key[(name, alias)] = m
+                    if name not in ordered_raw_names:
+                        ordered_raw_names.append(name)
+                    if alias:
+                        extra_aliased.setdefault(name, []).append(m)
+
+                # Append any newly discovered raw model IDs from compat provider state.
+                discovered_compat = providers_state.get(compat_provider)
+                if isinstance(discovered_compat, list):
+                    for raw_id in discovered_compat:
+                        if isinstance(raw_id, str) and raw_id and raw_id not in ordered_raw_names:
+                            ordered_raw_names.append(raw_id)
+
+                compat_family_map = by_provider.get(compat_provider) or {}
+                new_models: list[dict[str, Any]] = []
+                for raw_name in ordered_raw_names:
+                    parsed = extract_gemini_family(
+                        raw_name,
+                        excluded_families=excluded_families,
+                        strip_thinking_suffix=False,
+                    )
+                    fam = parsed[0] if parsed else None
+                    is_pooled_here = (
+                        fam is not None
+                        and fam in pooled_families
+                        and compat_family_map.get(fam) == raw_name
+                    )
+                    if is_pooled_here and fam is not None:
+                        display = format_family_display(fam)
+                        pool_alias = f"gemini-{fam}{pool_suffix}"
+                        pool_entry = copy.deepcopy(existing_by_key.get((raw_name, pool_alias)) or {})
+                        pool_entry.setdefault("name", raw_name)
+                        pool_entry.setdefault("alias", pool_alias)
+                        pool_entry.setdefault("display-name", display)
+                        pool_entry.setdefault("force-mapping", True)
+                        pool_entry.setdefault("max-context-length", max_ctx)
+                        _merge_named_alias_entry(new_models, pool_entry, fill_defaults=True)
+
+                        dedicated_alias = family_app_aliases.get(
+                            fam, f"gemini-{fam}{compat_alias_suffix}"
+                        )
+                        dedicated_existing = existing_by_key.get((raw_name, dedicated_alias))
+                        if dedicated_existing is not None:
+                            dedicated_entry = copy.deepcopy(dedicated_existing)
+                            dedicated_entry.setdefault("display-name", f"{display} (app2api)")
+                            dedicated_entry.setdefault("max-context-length", max_ctx)
+                        else:
+                            dedicated_entry = {
+                                "name": raw_name,
+                                "alias": dedicated_alias,
+                                "display-name": f"{display} (app2api)",
+                                "force-mapping": True,
+                                "max-context-length": max_ctx,
+                            }
+                        _merge_named_alias_entry(new_models, dedicated_entry, fill_defaults=True)
+
+                        # Preserve any extra custom declarative aliases on this raw model.
+                        for m in extra_aliased.get(raw_name, []):
+                            _merge_named_alias_entry(new_models, m, fill_defaults=False)
+
+                        raw_entry = copy.deepcopy(existing_by_key.get((raw_name, "")) or {"name": raw_name})
+                        raw_entry.setdefault("max-context-length", max_ctx)
+                        _merge_named_alias_entry(new_models, raw_entry, fill_defaults=True)
+                    else:
+                        for m in extra_aliased.get(raw_name, []):
+                            _merge_named_alias_entry(new_models, m, fill_defaults=False)
+                        raw_entry = copy.deepcopy(existing_by_key.get((raw_name, "")) or {"name": raw_name})
+                        if fam is not None:
+                            raw_entry.setdefault("max-context-length", max_ctx)
+                        _merge_named_alias_entry(new_models, raw_entry, fill_defaults=True)
+                entry["models"] = new_models
+    return result
 
 
 def reconcile_toml_data(
@@ -209,6 +519,8 @@ def reconcile_yaml_data(
     declarative: dict[str, Any],
     plugin_specs: list[dict[str, Any]],
     provider_overrides: dict[str, dict[str, Any]],
+    auto_pool_config: dict[str, Any] | None = None,
+    auto_pool_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge declarative YAML settings while preserving secrets, provider keys, and server-id."""
     result = deep_merge(existing, declarative)
@@ -244,6 +556,9 @@ def reconcile_yaml_data(
     )
     if merged_api_keys is not None:
         result["api-keys"] = merged_api_keys
+
+    # Merge auto-discovered cross-provider Gemini family pools on top of declarative baseline.
+    merge_auto_pool_into_yaml(result, auto_pool_config, auto_pool_state)
 
     return result
 
@@ -282,46 +597,73 @@ def reconcile_files(
     provider_overrides: dict[str, dict[str, Any]],
     cli_proxy_api: Path | None = None,
     dry_run: bool = False,
+    auto_pool_config: dict[str, Any] | None = None,
+    yaml_only: bool = False,
 ) -> dict[str, bool]:
-    toml_path = data_dir / "config.toml"
-    yaml_path = data_dir / "cpa-core" / "config.yaml"
-
-    existing_toml: dict[str, Any] = {}
-    if toml_path.is_file():
-        existing_toml = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    decl_toml = tomllib.loads(declarative_toml_path.read_text(encoding="utf-8"))
-    merged_toml = reconcile_toml_data(existing_toml, decl_toml)
-    toml_text = tomli_w.dumps(merged_toml)
-
-    existing_yaml: dict[str, Any] = {}
-    if yaml_path.is_file():
-        loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        if isinstance(loaded, dict):
-            existing_yaml = loaded
-    decl_yaml = yaml.safe_load(declarative_yaml_path.read_text(encoding="utf-8")) or {}
-    merged_yaml = reconcile_yaml_data(existing_yaml, decl_yaml, plugin_specs, provider_overrides)
-    yaml_text = render_yaml(merged_yaml)
-
-    # Validate candidate config.yaml before touching disk.
-    if cli_proxy_api is not None and cli_proxy_api.is_file():
-        yaml_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".config.yaml.check.", suffix=".yaml", dir=str(yaml_path.parent))
-        tmp_path = Path(tmp_name)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / ".reconcile.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(yaml_text)
-            validate_core_config(cli_proxy_api, tmp_path)
+            toml_path = data_dir / "config.toml"
+            yaml_path = data_dir / "cpa-core" / "config.yaml"
+
+            toml_text: str | None = None
+            toml_changed = False
+            if not yaml_only:
+                existing_toml_text = toml_path.read_text(encoding="utf-8") if toml_path.is_file() else None
+                existing_toml: dict[str, Any] = tomllib.loads(existing_toml_text) if existing_toml_text is not None else {}
+                decl_toml = tomllib.loads(declarative_toml_path.read_text(encoding="utf-8"))
+                merged_toml = reconcile_toml_data(existing_toml, decl_toml)
+                toml_text = tomli_w.dumps(merged_toml)
+                toml_changed = (existing_toml_text is None) or (existing_toml_text != toml_text)
+
+            existing_yaml_text = yaml_path.read_text(encoding="utf-8") if yaml_path.is_file() else None
+            existing_yaml: dict[str, Any] = {}
+            if existing_yaml_text is not None:
+                loaded = yaml.safe_load(existing_yaml_text)
+                if isinstance(loaded, dict):
+                    existing_yaml = loaded
+            decl_yaml = yaml.safe_load(declarative_yaml_path.read_text(encoding="utf-8")) or {}
+            auto_pool_state = load_auto_pool_state(data_dir) if auto_pool_config else None
+            merged_yaml = reconcile_yaml_data(
+                existing_yaml,
+                decl_yaml,
+                plugin_specs,
+                provider_overrides,
+                auto_pool_config=auto_pool_config,
+                auto_pool_state=auto_pool_state,
+            )
+            yaml_text = render_yaml(merged_yaml)
+
+            yaml_changed = (existing_yaml_text is None) or (existing_yaml_text != yaml_text)
+
+            # Validate candidate config.yaml before touching disk whenever YAML changes.
+            if yaml_changed and cli_proxy_api is not None and cli_proxy_api.is_file():
+                yaml_path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".config.yaml.check.", suffix=".yaml", dir=str(yaml_path.parent)
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(yaml_text)
+                    validate_core_config(cli_proxy_api, tmp_path)
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
+            if dry_run:
+                return {"toml_changed": toml_changed, "yaml_changed": yaml_changed}
+
+            toml_written = (
+                atomic_write_if_changed(toml_path, toml_text, mode=0o600)
+                if toml_text is not None
+                else False
+            )
+            yaml_written = atomic_write_if_changed(yaml_path, yaml_text, mode=0o600)
+            return {"toml_changed": toml_written, "yaml_changed": yaml_written}
         finally:
-            tmp_path.unlink(missing_ok=True)
-
-    if dry_run:
-        toml_changed = (not toml_path.is_file()) or toml_path.read_text(encoding="utf-8") != toml_text
-        yaml_changed = (not yaml_path.is_file()) or yaml_path.read_text(encoding="utf-8") != yaml_text
-        return {"toml_changed": toml_changed, "yaml_changed": yaml_changed}
-
-    toml_changed = atomic_write_if_changed(toml_path, toml_text, mode=0o600)
-    yaml_changed = atomic_write_if_changed(yaml_path, yaml_text, mode=0o600)
-    return {"toml_changed": toml_changed, "yaml_changed": yaml_changed}
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def main() -> int:
@@ -331,12 +673,19 @@ def main() -> int:
     parser.add_argument("--declarative-yaml", required=True, type=Path)
     parser.add_argument("--plugins-json", required=True, type=Path)
     parser.add_argument("--provider-overrides-json", required=True, type=Path)
+    parser.add_argument("--auto-pool-config", type=Path, default=None)
     parser.add_argument("--cli-proxy-api", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--yaml-only", action="store_true")
     args = parser.parse_args()
 
     plugin_specs = json.loads(args.plugins_json.read_text(encoding="utf-8"))
     provider_overrides = json.loads(args.provider_overrides_json.read_text(encoding="utf-8"))
+    auto_pool_config = (
+        json.loads(args.auto_pool_config.read_text(encoding="utf-8"))
+        if args.auto_pool_config is not None and args.auto_pool_config.is_file()
+        else None
+    )
 
     res = reconcile_files(
         data_dir=args.data_dir,
@@ -346,6 +695,8 @@ def main() -> int:
         provider_overrides=provider_overrides,
         cli_proxy_api=args.cli_proxy_api,
         dry_run=args.dry_run,
+        auto_pool_config=auto_pool_config,
+        yaml_only=args.yaml_only,
     )
     print(json.dumps(res))
     return 0

@@ -16,6 +16,7 @@ let
   supervisorScript = ../scripts/zero-downtime-proxy-supervisor.mjs;
   rolloverScript = ../scripts/easycliproxyapi-rollover.py;
   reconcileScript = ../scripts/easycliproxyapi-reconcile-config.py;
+  autoPoolScript = ../scripts/easycliproxyapi-auto-pool.py;
 
   pluginSpecs = map (p:
     let
@@ -245,6 +246,10 @@ let
   declarativeYamlFile = yamlFormat.generate "cpa-core-config.yaml" effectiveCoreSettings;
   pluginsJsonFile = pkgs.writeText "easycliproxyapi-plugins.json" (builtins.toJSON pluginSpecs);
   providerOverridesJsonFile = pkgs.writeText "easycliproxyapi-provider-overrides.json" (builtins.toJSON ecfg.openaiProviderOverrides);
+  autoPoolConfigJsonFile = pkgs.writeText "easycliproxyapi-auto-pool.json" (builtins.toJSON ecfg.autoPool);
+  piStackPort = if options.services ? pi-stack then config.services.pi-stack.port else 30141;
+  piStackHost = if options.services ? pi-stack then config.services.pi-stack.hostname else "127.0.0.1";
+  piStackRefreshCacheFiles = if options.services ? pi-stack then config.services.pi-stack.refreshCacheFiles else [ "cliproxyapi-models.json" ];
 
   proxySpecJson = builtins.toJSON {
     nodeBin = "${pkgs.nodejs_22}/bin/node";
@@ -366,6 +371,7 @@ let
       --declarative-yaml "${declarativeYamlFile}" \
       --plugins-json "${pluginsJsonFile}" \
       --provider-overrides-json "${providerOverridesJsonFile}" \
+      --auto-pool-config "${autoPoolConfigJsonFile}" \
       --cli-proxy-api "$data_dir/cpa-core/cli-proxy-api"
 
     # Ensure WebUI password exists and apply --password only when needed so active sessions survive restarts.
@@ -560,6 +566,66 @@ in
       };
       description = "Declarative non-secret overrides applied by provider name under api-keys.openai-compatibility (keys are preserved).";
     };
+    autoPool = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Automatically discover Gemini codename families shared across providers and pool them under gemini-<family>-pool.";
+      };
+      oauthChannels = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ "aistudio2api" "antigravity" ];
+        description = "OAuth/plugin channels queried via /v0/management/model-definitions/<channel>.";
+      };
+      compatProvider = lib.mkOption {
+        type = lib.types.str;
+        default = "gemini-app2api";
+        description = "OpenAI-compatible provider name queried via <base-url>/models and pooled alongside OAuth channels.";
+      };
+      poolSuffix = lib.mkOption {
+        type = lib.types.str;
+        default = "-pool";
+        description = "Suffix appended to gemini-<family> for shared cross-provider pool aliases.";
+      };
+      compatAliasSuffix = lib.mkOption {
+        type = lib.types.str;
+        default = "-app2api";
+        description = "Suffix appended to gemini-<family> for dedicated compat-provider selector aliases.";
+      };
+      familyAppAliases = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {
+          helium = "app";
+        };
+        description = "Explicit dedicated compat-provider selector alias overrides by Gemini family name.";
+      };
+      maxContextLength = lib.mkOption {
+        type = lib.types.int;
+        default = 1048576;
+        description = "Context window advertised for auto-pooled Gemini family aliases.";
+      };
+      minProviders = lib.mkOption {
+        type = lib.types.int;
+        default = 2;
+        description = "Minimum distinct providers exposing a Gemini family before creating a shared pool.";
+      };
+      excludedFamilies = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [
+          "auto" "live" "flash" "pro" "ultra" "nano" "mini" "plus" "fast"
+          "omni" "image" "tts" "transcribe" "robotics" "decision" "embedding"
+          "computer" "research" "banana" "audio" "preview" "latest" "lite"
+          "customtools" "thinking" "tiered" "search" "sonar" "code" "codex"
+          "chat" "instruct" "exp" "experimental"
+        ];
+        description = "Non-codename Gemini tokens excluded from automatic cross-provider pooling.";
+      };
+      interval = lib.mkOption {
+        type = lib.types.str;
+        default = "2min";
+        description = "Systemd timer interval between live auto-pool discovery runs.";
+      };
+    };
     webuiSettings = lib.mkOption {
       type = tomlFormat.type;
       default = {};
@@ -693,6 +759,63 @@ in
         Type = "oneshot";
         OOMPolicy = "continue";
         ExecStart = "${pkgs.python3}/bin/python3 ${rolloverScript} --unit easycliproxyapi.service --desired-id-file /etc/easycliproxyapi/desired-unit-id --running-id-file ${lib.escapeShellArg ecfg.dataDir}/.running-unit-id --data-dir ${lib.escapeShellArg ecfg.dataDir} --control-port ${toString ecfg.controlPort} --core-port ${toString ecfg.backendCorePort} --web-port ${toString ecfg.backendWebPort}";
+      };
+    };
+
+    systemd.services.easycliproxyapi-auto-pool = lib.mkIf ecfg.autoPool.enable {
+      description = "Sync live cross-provider Gemini family pools into EasyCLIProxyAPI";
+      after = [ "easycliproxyapi.service" "easycliproxyapi-proxy.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = cfg.user;
+        Group = "users";
+        OOMPolicy = "continue";
+        ExecStart = lib.concatStringsSep " " (
+          [
+            "${ecpaPython}/bin/python3"
+            "${autoPoolScript}"
+            "--data-dir"
+            (lib.escapeShellArg ecfg.dataDir)
+            "--reconcile-script"
+            "${reconcileScript}"
+            "--declarative-toml"
+            "${declarativeTomlFile}"
+            "--declarative-yaml"
+            "${declarativeYamlFile}"
+            "--plugins-json"
+            "${pluginsJsonFile}"
+            "--provider-overrides-json"
+            "${providerOverridesJsonFile}"
+            "--auto-pool-config"
+            "${autoPoolConfigJsonFile}"
+            "--cli-proxy-api"
+            (lib.escapeShellArg "${ecfg.dataDir}/cpa-core/cli-proxy-api")
+            "--core-port"
+            (toString ecfg.corePort)
+            "--backend-core-port"
+            (toString ecfg.backendCorePort)
+          ]
+          ++ lib.optionals (options.services ? pi-stack) (
+            [
+              "--pi-agent-dir"
+              (lib.escapeShellArg "/home/${cfg.user}/.pi/agent")
+              "--pi-refresh-url"
+              (lib.escapeShellArg "http://${piStackHost}:${toString piStackPort}/api/models/refresh")
+            ]
+            ++ lib.concatMap (f: [ "--pi-cache-file" (lib.escapeShellArg f) ]) piStackRefreshCacheFiles
+          )
+        );
+      };
+    };
+
+    systemd.timers.easycliproxyapi-auto-pool = lib.mkIf ecfg.autoPool.enable {
+      description = "Periodic live Gemini family pool sync for EasyCLIProxyAPI";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "1min";
+        OnUnitInactiveSec = ecfg.autoPool.interval;
+        AccuracySec = "15s";
+        Unit = "easycliproxyapi-auto-pool.service";
       };
     };
 

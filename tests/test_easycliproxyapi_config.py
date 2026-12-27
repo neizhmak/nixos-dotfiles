@@ -224,5 +224,240 @@ class TestEasyCLIProxyAPIConfigReconciler(unittest.TestCase):
             self.assertIn("port: 18317", live_yaml.read_text(encoding="utf-8"))
 
 
+
+
+AUTO_POOL_PATH = ROOT / "scripts" / "easycliproxyapi-auto-pool.py"
+
+
+def load_auto_pool():
+    spec = importlib.util.spec_from_file_location("ecpa_auto_pool", AUTO_POOL_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@unittest.skipUnless(HAS_DEPS, "requires pyyaml and tomli_w")
+class TestEasyCLIProxyAPIAutoPool(unittest.TestCase):
+    def setUp(self):
+        self.rec = load_reconciler()
+        self.ap = load_auto_pool()
+
+    def test_extract_and_pick_best_family_models(self):
+        models = [
+            "gemini-4-neon-xhigh",
+            "gemini-4-carbon-high",
+            "gemini-4-hydrogen",
+            "gemini-5-hydrogen",
+            "gemini-helium",
+            "gemini-auto",
+            "gemini-3.8-flash-high",
+            "gemini-3.1-pro-preview",
+            "gemini-4-live",
+            "gemini-4-live-translate",
+            "gemini-nano-banana-3",
+            "gemini-decision-2",
+            "gemini-5-xenon",
+            "gemini-xenon",
+            "gpt-6-luna",
+        ]
+        picked = self.rec.pick_best_family_models(
+            models,
+            excluded_families=self.rec.DEFAULT_EXCLUDED_FAMILIES,
+            strip_thinking_suffix=True,
+        )
+        self.assertEqual(
+            picked,
+            {
+                "carbon": "gemini-4-carbon",
+                "helium": "gemini-helium",
+                "hydrogen": "gemini-5-hydrogen",
+                "neon": "gemini-4-neon",
+                "xenon": "gemini-5-xenon",
+            },
+        )
+
+    def test_merge_auto_pool_future_family_and_idempotency(self):
+        existing = {
+            "config-version": 8,
+            "server": {"host": "127.0.0.1", "port": 18317},
+            "api-keys": {
+                "openai-compatibility": [
+                    {
+                        "name": "gemini-app2api",
+                        "base-url": "http://127.0.0.1:18989/v1",
+                        "disabled": False,
+                        "keys": [{"api-key": "sk-keep"}],
+                        "models": [],
+                    }
+                ]
+            },
+        }
+        declarative = {
+            "config-version": 8,
+            "server": {"host": "127.0.0.1", "port": 18317},
+            "oauth": {
+                "auth-dir": "../oauth",
+                "model-alias": {
+                    "aistudio2api": [
+                        {"name": "gemini-helium", "alias": "gemini-helium-pool", "fork": True, "force-mapping": True},
+                    ],
+                    "antigravity": [],
+                },
+                "settings": {
+                    "aistudio2api": [
+                        {"name": "gemini-helium", "alias": "gemini-helium-pool", "max-context-length": 1048576},
+                    ],
+                    "antigravity": [],
+                },
+            },
+        }
+        provider_overrides = {
+            "gemini-app2api": {
+                "base-url": "http://127.0.0.1:18989/v1",
+                "disabled": False,
+                "models": [
+                    {
+                        "name": "gemini-helium",
+                        "alias": "gemini-helium-pool",
+                        "display-name": "Gemini Helium",
+                        "force-mapping": True,
+                        "max-context-length": 1048576,
+                    },
+                    {
+                        "name": "gemini-helium",
+                        "alias": "app",
+                        "display-name": "Gemini Helium (app2api)",
+                        "max-context-length": 1048576,
+                    },
+                    {"name": "gemini-helium", "max-context-length": 1048576},
+                    {"name": "gemini-auto"},
+                ],
+            }
+        }
+        auto_pool_config = {
+            "enable": True,
+            "oauthChannels": ["aistudio2api", "antigravity"],
+            "compatProvider": "gemini-app2api",
+            "poolSuffix": "-pool",
+            "compatAliasSuffix": "-app2api",
+            "familyAppAliases": {"helium": "app"},
+            "maxContextLength": 1048576,
+            "minProviders": 2,
+        }
+        auto_pool_state = {
+            "providers": {
+                "aistudio2api": ["gemini-helium", "gemini-5-xenon", "gemini-4-argon"],
+                "antigravity": ["gemini-5-xenon-xhigh"],
+                "gemini-app2api": ["gemini-helium", "gemini-xenon", "gemini-auto"],
+            }
+        }
+        # Note: make argon single-provider only to verify it is NOT pooled.
+        auto_pool_state["providers"]["aistudio2api"] = ["gemini-helium", "gemini-5-xenon", "gemini-4-argon"]
+        merged = self.rec.reconcile_yaml_data(
+            existing,
+            declarative,
+            plugin_specs=[],
+            provider_overrides=provider_overrides,
+            auto_pool_config=auto_pool_config,
+            auto_pool_state=auto_pool_state,
+        )
+        # Re-running is idempotent.
+        merged2 = self.rec.reconcile_yaml_data(
+            merged,
+            declarative,
+            plugin_specs=[],
+            provider_overrides=provider_overrides,
+            auto_pool_config=auto_pool_config,
+            auto_pool_state=auto_pool_state,
+        )
+        self.assertEqual(merged, merged2)
+
+        ai_aliases = {(e["name"], e["alias"]): e for e in merged["oauth"]["model-alias"]["aistudio2api"]}
+        self.assertIn(("gemini-helium", "gemini-helium-pool"), ai_aliases)
+        self.assertIn(("gemini-5-xenon", "gemini-xenon-pool"), ai_aliases)
+        self.assertNotIn(("gemini-4-argon", "gemini-argon-pool"), ai_aliases)
+
+        ag_aliases = {(e["name"], e["alias"]): e for e in merged["oauth"]["model-alias"]["antigravity"]}
+        self.assertIn(("gemini-5-xenon", "gemini-xenon-pool"), ag_aliases)
+        self.assertEqual(ag_aliases[("gemini-5-xenon", "gemini-xenon-pool")]["display-name"], "Gemini Xenon")
+
+        compat = merged["api-keys"]["openai-compatibility"][0]
+        self.assertEqual(compat["keys"], [{"api-key": "sk-keep"}])
+        entries = [(m["name"], m.get("alias", "")) for m in compat["models"]]
+        self.assertEqual(
+            entries,
+            [
+                ("gemini-helium", "gemini-helium-pool"),
+                ("gemini-helium", "app"),
+                ("gemini-helium", ""),
+                ("gemini-auto", ""),
+                ("gemini-xenon", "gemini-xenon-pool"),
+                ("gemini-xenon", "gemini-xenon-app2api"),
+                ("gemini-xenon", ""),
+            ],
+        )
+        by_key = {(m["name"], m.get("alias", "")): m for m in compat["models"]}
+        self.assertEqual(by_key[("gemini-helium", "app")]["display-name"], "Gemini Helium (app2api)")
+        self.assertEqual(by_key[("gemini-xenon", "gemini-xenon-app2api")]["display-name"], "Gemini Xenon (app2api)")
+        self.assertTrue(by_key[("gemini-xenon", "gemini-xenon-pool")]["force-mapping"])
+        self.assertEqual(by_key[("gemini-xenon", "gemini-xenon-pool")]["max-context-length"], 1048576)
+
+    def test_snapshot_merge_preserves_prior_on_error(self):
+        prev = {"providers": {"aistudio2api": ["gemini-helium"], "gemini-app2api": ["gemini-helium"]}}
+        nxt, changed = self.ap.merge_provider_snapshots(
+            prev,
+            {"aistudio2api": None, "gemini-app2api": ["gemini-helium"]},
+        )
+        self.assertFalse(changed)
+        self.assertEqual(nxt, prev)
+
+        nxt2, changed2 = self.ap.merge_provider_snapshots(
+            prev,
+            {"aistudio2api": ["gemini-helium", "gemini-5-xenon"], "gemini-app2api": None},
+        )
+        self.assertTrue(changed2)
+        self.assertEqual(nxt2["providers"]["aistudio2api"], ["gemini-helium", "gemini-5-xenon"])
+        self.assertEqual(nxt2["providers"]["gemini-app2api"], ["gemini-helium"])
+
+    def test_extract_model_ids_filters_non_generate_content(self):
+        oauth_payload = {
+            "models": [
+                {"id": "gemini-4-neon", "supportedGenerationMethods": ["generateContent"]},
+                {"id": "gemini-4-live", "supportedGenerationMethods": ["bidiGenerateContent"]},
+                {"id": "models/gemini-4-carbon-high"},
+            ]
+        }
+        self.assertEqual(
+            self.ap.extract_oauth_model_ids(oauth_payload),
+            ["gemini-4-carbon-high", "gemini-4-neon"],
+        )
+        compat_payload = {"data": [{"id": "gemini-neon"}, {"id": "gemini-auto"}]}
+        self.assertEqual(self.ap.extract_compat_model_ids(compat_payload), ["gemini-neon", "gemini-auto"])
+
+    def test_reconcile_files_yaml_only_leaves_toml_untouched(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            (data_dir / "cpa-core").mkdir(parents=True)
+            toml_file = data_dir / "config.toml"
+            toml_file.write_text("port = 9999\n", encoding="utf-8")
+            decl_toml = root / "decl.toml"
+            decl_yaml = root / "decl.yaml"
+            decl_toml.write_text("port = 18317\n", encoding="utf-8")
+            decl_yaml.write_text("config-version: 8\nserver:\n  port: 18317\n", encoding="utf-8")
+
+            res = self.rec.reconcile_files(
+                data_dir=data_dir,
+                declarative_toml_path=decl_toml,
+                declarative_yaml_path=decl_yaml,
+                plugin_specs=[],
+                provider_overrides={},
+                yaml_only=True,
+            )
+            self.assertEqual(res, {"toml_changed": False, "yaml_changed": True})
+            self.assertEqual(toml_file.read_text(encoding="utf-8"), "port = 9999\n")
+
+
 if __name__ == "__main__":
     unittest.main()

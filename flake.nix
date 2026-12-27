@@ -22,6 +22,7 @@
       };
       pythonTestEnv = pkgs.python3.withPackages (p: [
         p.pyyaml
+        p.tomli-w
       ]);
 
       cliproxyProvider = pkgs.callPackage ./pkgs/pi-cliproxyapi-provider {};
