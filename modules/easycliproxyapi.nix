@@ -622,8 +622,8 @@ in
       };
       interval = lib.mkOption {
         type = lib.types.str;
-        default = "2min";
-        description = "Systemd timer interval between live auto-pool discovery runs.";
+        default = "3h";
+        description = "Fallback systemd timer interval between live auto-pool discovery runs (primary sync is triggered after service rollovers).";
       };
     };
     webuiSettings = lib.mkOption {
@@ -758,7 +758,30 @@ in
       serviceConfig = {
         Type = "oneshot";
         OOMPolicy = "continue";
-        ExecStart = "${pkgs.python3}/bin/python3 ${rolloverScript} --unit easycliproxyapi.service --desired-id-file /etc/easycliproxyapi/desired-unit-id --running-id-file ${lib.escapeShellArg ecfg.dataDir}/.running-unit-id --data-dir ${lib.escapeShellArg ecfg.dataDir} --control-port ${toString ecfg.controlPort} --core-port ${toString ecfg.backendCorePort} --web-port ${toString ecfg.backendWebPort}";
+        ExecStart = lib.concatStringsSep " " (
+          [
+            "${pkgs.python3}/bin/python3"
+            "${rolloverScript}"
+            "--unit"
+            "easycliproxyapi.service"
+            "--desired-id-file"
+            "/etc/easycliproxyapi/desired-unit-id"
+            "--running-id-file"
+            "${lib.escapeShellArg ecfg.dataDir}/.running-unit-id"
+            "--data-dir"
+            (lib.escapeShellArg ecfg.dataDir)
+            "--control-port"
+            (toString ecfg.controlPort)
+            "--core-port"
+            (toString ecfg.backendCorePort)
+            "--web-port"
+            (toString ecfg.backendWebPort)
+          ]
+          ++ lib.optionals ecfg.autoPool.enable [
+            "--on-complete-unit"
+            "easycliproxyapi-auto-pool.service"
+          ]
+        );
       };
     };
 
@@ -808,13 +831,24 @@ in
       };
     };
 
+    systemd.paths.easycliproxyapi-auto-pool-gemini-gateway = lib.mkIf (ecfg.autoPool.enable && (cfg ? geminiGateway) && cfg.geminiGateway.enable) {
+      description = "Trigger EasyCLIProxyAPI auto-pool sync after gemini-gateway rollover";
+      wantedBy = [ "paths.target" ];
+      pathConfig = {
+        PathChanged = "${cfg.geminiGateway.dataDir}/auto-pool-rollover-marker";
+        Unit = "easycliproxyapi-auto-pool.service";
+        TriggerLimitIntervalSec = "30s";
+        TriggerLimitBurst = 5;
+      };
+    };
+
     systemd.timers.easycliproxyapi-auto-pool = lib.mkIf ecfg.autoPool.enable {
-      description = "Periodic live Gemini family pool sync for EasyCLIProxyAPI";
+      description = "Fallback periodic live Gemini family pool sync for EasyCLIProxyAPI";
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnBootSec = "1min";
         OnUnitInactiveSec = ecfg.autoPool.interval;
-        AccuracySec = "15s";
+        AccuracySec = "1min";
         Unit = "easycliproxyapi-auto-pool.service";
       };
     };

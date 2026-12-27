@@ -161,6 +161,8 @@ def perform_rollover(
     user_mode: bool = False,
     health_urls: list[str] | None = None,
     data_dir: Path | None = None,
+    on_complete_unit: str | None = None,
+    on_complete_marker: Path | None = None,
 ) -> int:
     needed, reason = service_needs_rollover(unit, desired_id_file, running_id_file, user_mode=user_mode)
     if not needed:
@@ -214,6 +216,27 @@ def perform_rollover(
         if proxy_up:
             http_call(f"http://127.0.0.1:{control_port}/rollover/release?waitMs=15000", method="POST", timeout=20.0)
 
+    if on_complete_marker is not None:
+        try:
+            on_complete_marker.parent.mkdir(parents=True, exist_ok=True)
+            marker_val = f"{read_text(desired_id_file).splitlines()[0]}\n{time.time_ns()}\n"
+            tmp = on_complete_marker.with_suffix(on_complete_marker.suffix + ".tmp")
+            tmp.write_text(marker_val, encoding="utf-8")
+            tmp.chmod(0o644)
+            tmp.replace(on_complete_marker)
+        except Exception as exc:
+            print(f"[hold-rollover] Warning: failed to write marker {on_complete_marker}: {exc}", file=sys.stderr, flush=True)
+
+    if on_complete_unit:
+        try:
+            subprocess.check_call(
+                _systemctl_cmd(user_mode, "start", "--no-block", on_complete_unit),
+                timeout=10,
+            )
+            print(f"[hold-rollover] Triggered {on_complete_unit}", flush=True)
+        except Exception as exc:
+            print(f"[hold-rollover] Warning: failed to trigger {on_complete_unit}: {exc}", file=sys.stderr, flush=True)
+
     print(f"[hold-rollover] Seamlessly rolled over {unit} to {read_text(desired_id_file).splitlines()[0]}", flush=True)
     return 0
 
@@ -230,6 +253,8 @@ def main() -> int:
     p.add_argument("--arm-timeout-ms", type=int, default=25000)
     p.add_argument("--user", action="store_true", help="Operate on systemd --user units")
     p.add_argument("--health-url", action="append", default=None, help="Explicit health URL(s) to wait for after restart")
+    p.add_argument("--on-complete-unit", default=None, help="Optional systemd unit to start (--no-block) after a successful rollover")
+    p.add_argument("--on-complete-marker", default=None, help="Optional marker file atomically updated after a successful rollover")
     args = p.parse_args()
 
     try:
@@ -244,6 +269,8 @@ def main() -> int:
             user_mode=args.user,
             health_urls=args.health_url,
             data_dir=Path(args.data_dir) if args.data_dir else None,
+            on_complete_unit=args.on_complete_unit,
+            on_complete_marker=Path(args.on_complete_marker) if args.on_complete_marker else None,
         )
     except Exception as exc:
         print(f"[hold-rollover] Error: {exc}", file=sys.stderr)

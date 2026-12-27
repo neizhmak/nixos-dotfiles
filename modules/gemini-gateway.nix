@@ -191,7 +191,7 @@ in {
       serviceConfig = {
         Type = "oneshot";
         OOMPolicy = "continue";
-        ExecStart = "${pkgs.python3}/bin/python3 ${rolloverScript} --user --unit gemini-gateway.service --desired-id-file /etc/gemini-gateway/desired-unit-id --running-id-file ${lib.escapeShellArg gcfg.dataDir}/.running-unit-id --control-port ${toString gcfg.controlPort} --core-port ${toString gcfg.backendPort} --web-port ${toString gcfg.backendPort} --health-url http://127.0.0.1:${toString gcfg.backendPort}/health";
+        ExecStart = "${pkgs.python3}/bin/python3 ${rolloverScript} --user --unit gemini-gateway.service --desired-id-file /etc/gemini-gateway/desired-unit-id --running-id-file ${lib.escapeShellArg gcfg.dataDir}/.running-unit-id --control-port ${toString gcfg.controlPort} --core-port ${toString gcfg.backendPort} --web-port ${toString gcfg.backendPort} --health-url http://127.0.0.1:${toString gcfg.backendPort}/health --on-complete-marker ${lib.escapeShellArg gcfg.dataDir}/auto-pool-rollover-marker";
       };
     };
 

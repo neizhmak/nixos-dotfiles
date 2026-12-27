@@ -370,5 +370,90 @@ class EasyCLIProxyApiRolloverTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_rollover_triggers_on_complete_unit_and_marker_only_when_performed(self):
+        spec = importlib.util.spec_from_file_location("ecpa_rollover", ROOT / "scripts" / "easycliproxyapi-rollover.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            desired = base / "desired"
+            running = base / "running"
+            marker = base / "auto-pool-rollover-marker"
+            desired.write_text("/nix/store/new-pkg\n", encoding="utf-8")
+            running.write_text("/nix/store/old-pkg\n", encoding="utf-8")
+
+            arm_mode = {"code": 409, "body": {"held": False, "activeCoreRequests": 1}}
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                def do_POST(self):
+                    if self.path.startswith("/rollover/arm"):
+                        self.send_response(arm_mode["code"])
+                        self.end_headers()
+                        self.wfile.write(json.dumps(arm_mode["body"]).encode())
+                    else:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"released":true}')
+
+            srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+            orig_out = mod.subprocess.check_output
+            orig_call = mod.subprocess.check_call
+            cmds = []
+            mod.subprocess.check_output = lambda *a, **kw: "active\n"
+            def fake_call(cmd, **kw):
+                cmds.append(cmd)
+                if "restart" in cmd:
+                    running.write_text(desired.read_text(encoding="utf-8"), encoding="utf-8")
+                return 0
+            mod.subprocess.check_call = fake_call
+            try:
+                # Deferred (409) -> no marker and no follow-up trigger
+                rc1 = mod.perform_rollover(
+                    "easycliproxyapi.service", desired, running, port, port, port, 100,
+                    on_complete_unit="easycliproxyapi-auto-pool.service",
+                    on_complete_marker=marker,
+                )
+                self.assertEqual(rc1, 0)
+                self.assertFalse(marker.exists())
+                self.assertEqual(cmds, [])
+
+                # Successful rollover -> writes marker and triggers follow-up unit (--no-block)
+                arm_mode["code"] = 200
+                arm_mode["body"] = {"held": True}
+                rc2 = mod.perform_rollover(
+                    "easycliproxyapi.service", desired, running, port, port, port, 100,
+                    on_complete_unit="easycliproxyapi-auto-pool.service",
+                    on_complete_marker=marker,
+                )
+                self.assertEqual(rc2, 0)
+                self.assertTrue(marker.exists())
+                self.assertIn("/nix/store/new-pkg", marker.read_text(encoding="utf-8"))
+                self.assertIn(["systemctl", "start", "--no-block", "easycliproxyapi-auto-pool.service"], cmds)
+
+                # Up to date -> no extra trigger
+                cmds.clear()
+                rc3 = mod.perform_rollover(
+                    "easycliproxyapi.service", desired, running, port, port, port, 100,
+                    on_complete_unit="easycliproxyapi-auto-pool.service",
+                    on_complete_marker=marker,
+                )
+                self.assertEqual(rc3, 0)
+                self.assertEqual(cmds, [])
+            finally:
+                mod.subprocess.check_output = orig_out
+                mod.subprocess.check_call = orig_call
+                srv.shutdown()
+                srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()
