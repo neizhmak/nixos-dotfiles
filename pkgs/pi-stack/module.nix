@@ -125,9 +125,29 @@ PYEOF
     fi
     exec "${cfg.wrappedPackage}/bin/pi-stack"
   '';
+  piStackPath = [
+    pkgs.nodejs
+    pkgs.xonsh
+    pkgs.bash
+    pkgs.coreutils
+    pkgs.gnugrep
+    pkgs.jq
+    pkgs.curl
+    pkgs.python3
+    pkgs.ripgrep
+    pkgs.fd
+    pkgs.git
+    pkgs.agent-browser
+    exaCli
+    imgRead
+    ancuBuild
+    reaPkg
+    "/run/wrappers"
+    "/run/current-system/sw"
+  ];
   desiredUnitId = "${cfg.wrappedPackage}
 ${piStackStart}
-";
+${lib.concatLines (map toString piStackPath)}";
 in {
   options.services.pi-stack = {
     enable = mkOption {
@@ -235,24 +255,7 @@ in {
       wants = [ "tailscaled.service" ];
       reloadIfChanged = true;
       restartTriggers = [ cfg.wrappedPackage piStackStart ];
-      path = [
-        pkgs.nodejs
-        pkgs.xonsh
-        pkgs.bash
-        pkgs.coreutils
-        pkgs.gnugrep
-        pkgs.jq
-        pkgs.curl
-        pkgs.python3
-        pkgs.ripgrep
-        pkgs.fd
-        pkgs.git
-        pkgs.agent-browser
-        exaCli
-        imgRead
-        ancuBuild
-        reaPkg
-      ];
+      path = piStackPath;
       environment = {
         HOME = "/home/${cfg.user}";
         USER = cfg.user;
