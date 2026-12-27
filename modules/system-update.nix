@@ -276,6 +276,8 @@ in
     description = "Canonical NixOS Flake & Package Update (Zero-Downtime)";
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
+    restartIfChanged = false;
+    stopIfChanged = false;
     environment = {
       HOME = "/root";
     };

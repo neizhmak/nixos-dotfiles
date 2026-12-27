@@ -1,22 +1,22 @@
 {
   lib,
-  python312Packages,
+  python3Packages,
 }:
 
-python312Packages.buildPythonApplication rec {
+python3Packages.buildPythonApplication rec {
   pname = "freehand-ai";
   version = "0.2.0";
   pyproject = true;
 
-  src = python312Packages.fetchPypi {
+  src = python3Packages.fetchPypi {
     pname = "freehand_ai";
     inherit version;
     hash = "sha256-dHGU3qes+EQbWw8jOSSyCCkSlQITJcpYE7XlHjDnxAk=";
   };
 
   nativeBuildInputs = [
-    python312Packages.setuptools
-    python312Packages.pythonRelaxDepsHook
+    python3Packages.setuptools
+    python3Packages.pythonRelaxDepsHook
   ];
 
   # Relax the optional Anthropic 1.x pin without editing upstream sources
@@ -35,19 +35,19 @@ python312Packages.buildPythonApplication rec {
         'if found and Path(found).resolve().parent == Path(sys.executable).parent:' \
         'if found and (Path(found).resolve().parent == Path(sys.executable).parent or str(Path(__file__).resolve()).startswith("/nix/store/")):'
 
-    ${python312Packages.python.interpreter} ${./freehand-content-policy-continue.py} src/freehand/runtime/agent.py
-    ${python312Packages.python.interpreter} ${./freehand-web-history-trim.py} src/freehand --version "${version}"
+    ${python3Packages.python.interpreter} ${./freehand-content-policy-continue.py} src/freehand/runtime/agent.py
+    ${python3Packages.python.interpreter} ${./freehand-web-history-trim.py} src/freehand --version "${version}"
   '';
 
   # Ensure PYTHONPATH contains Freehand's site-packages so child processes find it
   makeWrapperArgs = [
-    "--prefix" "PYTHONPATH" ":" (placeholder "out" + "/lib/python3.12/site-packages")
+    "--prefix" "PYTHONPATH" ":" (placeholder "out" + "/${python3Packages.python.sitePackages}")
   ];
 
   dependencies = [
-    python312Packages.prompt-toolkit
-    python312Packages.rich
-    python312Packages.pillow
+    python3Packages.prompt-toolkit
+    python3Packages.rich
+    python3Packages.pillow
   ];
 
   pythonImportsCheck = [ "freehand" ];
