@@ -58,44 +58,51 @@ export function isRetryTriggerMessage(msg: any): boolean {
   return RETRY_TRIGGER_BODY_RE.test(text);
 }
 
+const HARD_PERMANENT_FAILURE_PATTERNS = [
+  // Auth & credentials
+  "\\binvalid (?:api )?key\\b",
+  "\\bmissing (?:api )?key\\b",
+  "\\bunauthori[sz]ed\\b",
+  "\\bforbidden\\b",
+  "\\bauthentication failed\\b",
+  "(?:\\bHTTP\\s+|^\\s*|\\bstatus(?:\\s+code)?[\\s:=]+|\"(?:status|code)\"\\s*:\\s*\"?)(?:401|403)\\b",
+  // Context & payload limits
+  "\\bcontext (?:length|window|overflow)\\b",
+  "\\btoo many tokens\\b",
+  "\\bprompt too long\\b",
+  "\\brequest too large\\b",
+  "\\btoken limit\\b",
+  "\\bPROMPT_SIZE_LIMIT\\b",
+  // Hard billing / account exhaustion (aligned with pi-coding-agent 1.11.0)
+  "\\bGoUsageLimitError\\b",
+  "\\bFreeUsageLimitError\\b",
+  "\\bMonthly usage limit reached\\b",
+  "\\bavailable balance\\b",
+  "\\binsufficient_quota\\b",
+  "\\bout of budget\\b",
+  "\\bsubscription_sharing_usage_limit_exceeded\\b",
+  "\\bsubscription_sharing_workplace_individual_usage_limit_exceeded\\b",
+  '"code"\\s*:\\s*"?1308(?![0-9])',
+  "\\bMonthly Google AI Ultra allowance reached\\b",
+  // Balancer already waited its full cooldown budget; surface error instead of multiplying waits
+  "\\bcooldown wait budget exhausted\\b",
+  "\\bis not available on the Google AI Ultra plan\\b",
+  // Explicit cancellation
+  "\\baborted\\b",
+  "\\bcancell?ed\\b",
+];
+
 const PERMANENT_FAILURE = new RegExp(
-  [
-    // Auth & credentials
-    "\\binvalid (?:api )?key\\b",
-    "\\bmissing (?:api )?key\\b",
-    "\\bunauthori[sz]ed\\b",
-    "\\bforbidden\\b",
-    "\\bauthentication failed\\b",
-    "(?:\\bHTTP\\s+|^\\s*|\\bstatus(?:\\s+code)?[\\s:=]+|\"(?:status|code)\"\\s*:\\s*\"?)(?:401|403)\\b",
-    // Context & payload limits
-    "\\bcontext (?:length|window|overflow)\\b",
-    "\\btoo many tokens\\b",
-    "\\bprompt too long\\b",
-    "\\brequest too large\\b",
-    "\\btoken limit\\b",
-    "\\bPROMPT_SIZE_LIMIT\\b",
-    // Hard billing / account exhaustion (aligned with pi-coding-agent 1.11.0)
-    "\\bGoUsageLimitError\\b",
-    "\\bFreeUsageLimitError\\b",
-    "\\bMonthly usage limit reached\\b",
-    "\\bavailable balance\\b",
-    "\\binsufficient_quota\\b",
-    "\\bout of budget\\b",
-    "\\bquota exceeded\\b",
-    "\\bbilling\\b",
-    "\\bsubscription_sharing_usage_limit_exceeded\\b",
-    "\\bsubscription_sharing_workplace_individual_usage_limit_exceeded\\b",
-    '"code"\\s*:\\s*"?1308(?![0-9])',
-    "\\bMonthly Google AI Ultra allowance reached\\b",
-    // Balancer already waited its full cooldown budget; surface error instead of multiplying waits
-    "\\bcooldown wait budget exhausted\\b",
-    "\\bis not available on the Google AI Ultra plan\\b",
-    // Explicit cancellation
-    "\\baborted\\b",
-    "\\bcancell?ed\\b",
-  ].join("|"),
+  [...HARD_PERMANENT_FAILURE_PATTERNS, "\\bquota exceeded\\b", "\\bbilling\\b"].join("|"),
   "i",
 );
+
+const HARD_PERMANENT_FAILURE = new RegExp(HARD_PERMANENT_FAILURE_PATTERNS.join("|"), "i");
+
+// Pooled cooldown messages can embed upstream quota/billing boilerplate
+// (e.g. "Daily limit: You exceeded your current quota, please check your plan and billing details")
+// while other accounts or providers may recover after a short retry.
+const POOL_COOLDOWN_FAILURE = /\b(?:are cooling down|earliest available at\s+\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})/i;
 
 const TRANSIENT_FAILURE = new RegExp(
   [
@@ -159,7 +166,10 @@ export function parseMaxRetries(raw: string | undefined = process.env.PI_AUTO_CO
 
 export function isRetryableTransientError(error: unknown): boolean {
   const text = String(error ?? "").trim();
-  if (!text || PERMANENT_FAILURE.test(text)) return false;
+  if (!text) return false;
+  if (HARD_PERMANENT_FAILURE.test(text)) return false;
+  if (POOL_COOLDOWN_FAILURE.test(text)) return true;
+  if (PERMANENT_FAILURE.test(text)) return false;
   return TRANSIENT_FAILURE.test(text);
 }
 

@@ -21,6 +21,7 @@ const COOLDOWN_WAIT_MIN_SLEEP_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT
 const COOLDOWN_WAIT_MAX_SLEEP_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MAX_SLEEP_MS || '300000', 10); // 5m max single sleep
 const COOLDOWN_WAIT_KEEPALIVE_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_KEEPALIVE_MS || '15000', 10);
 const COOLDOWN_WAIT_MAX_BODY_BYTES = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MAX_BODY_BYTES || String(64 * 1024 * 1024), 10);
+const COOLDOWN_WAIT_SSE_BOOTSTRAP_MAX_BYTES = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_SSE_BOOTSTRAP_MAX_BYTES || String(1024 * 1024), 10); // 1 MiB
 
 function probeHttp(host, port, path, timeoutMs = 800) {
   return new Promise((resolve) => {
@@ -199,6 +200,103 @@ function isWaitablePool429(statusCode, rawHeaders, bodyText) {
   return true;
 }
 
+const SSE_BOOTSTRAP_EVENT_TYPES = new Set([
+  'response.created',
+  'response.in_progress',
+  'response.queued',
+  'ping',
+  'keepalive',
+]);
+const WAITABLE_SSE_ERR_CODES = new Set([
+  'rate_limit_exceeded',
+  'rate_limit_error',
+  'model_cooldown',
+  'insufficient_quota',
+]);
+const ALL_COOLING_RE = /\b(?:are cooling down|earliest available at)\b/i;
+const WAITABLE_SSE_TEXT_RE = /\b(?:are cooling down|earliest available at|rate[ -]?limit(?:ed| exceeded)?|too many requests)\b/i;
+
+/**
+ * Classify a single completed SSE event block received during the 2xx pre-output bootstrap phase.
+ * Returns:
+ *   - { action: 'buffer' } for keepalive comments / pre-token lifecycle events
+ *   - { action: 'retry', code, text, rawText, isAllCooling } for waitable rate-limit / cooling-down errors
+ *   - { action: 'flush' } for real output, terminal non-waitable events, or unrecognized payloads
+ */
+function classifyBootstrapSseEvent(rawLines) {
+  let eventName = '';
+  const dataLines = [];
+  for (const rawLine of rawLines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!line || line.startsWith(':')) continue;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') eventName = value.trim().toLowerCase();
+    else if (field === 'data') dataLines.push(value);
+  }
+  if (!eventName && dataLines.length === 0) return { action: 'buffer' };
+  if (eventName === 'ping' || eventName === 'keepalive') return { action: 'buffer' };
+  const dataStr = dataLines.join('\n').trim();
+  if (!dataStr) {
+    if (SSE_BOOTSTRAP_EVENT_TYPES.has(eventName)) return { action: 'buffer' };
+    return { action: 'flush' };
+  }
+  if (dataStr === '[DONE]') return { action: 'flush' };
+  let parsed;
+  try {
+    parsed = JSON.parse(dataStr);
+  } catch {
+    return { action: 'flush' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { action: 'flush' };
+  }
+  const evtType = String(parsed.type || eventName || '').toLowerCase();
+  const hasOutputFields = Boolean(
+    parsed.delta !== undefined
+    || parsed.output !== undefined
+    || parsed.choices !== undefined
+    || parsed.candidates !== undefined
+  );
+  const isErrorEvent = (
+    eventName === 'error'
+    || evtType === 'error'
+    || eventName === 'response.failed'
+    || evtType === 'response.failed'
+    || (!hasOutputFields && parsed.error && typeof parsed.error === 'object')
+  );
+  if (isErrorEvent) {
+    const errObj = (parsed.error && typeof parsed.error === 'object')
+      ? parsed.error
+      : ((parsed.response?.error && typeof parsed.response.error === 'object') ? parsed.response.error : null);
+    const errCode = String(errObj?.code || parsed.code || '').toLowerCase();
+    const errType = String(errObj?.type || parsed.type || '').toLowerCase();
+    const errMsg = String(errObj?.message || parsed.message || '').trim();
+    const combinedText = [errCode, errType, errMsg, dataStr].filter(Boolean).join('\n');
+    if (PERMANENT_429_RE.test(combinedText)) return { action: 'flush' };
+    if (
+      WAITABLE_SSE_ERR_CODES.has(errCode)
+      || WAITABLE_SSE_ERR_CODES.has(errType)
+      || WAITABLE_SSE_TEXT_RE.test(combinedText)
+    ) {
+      return {
+        action: 'retry',
+        code: errCode || errType || 'rate_limit_exceeded',
+        text: errMsg || dataStr,
+        rawText: dataStr,
+        isAllCooling: ALL_COOLING_RE.test(combinedText),
+      };
+    }
+    return { action: 'flush' };
+  }
+  if (SSE_BOOTSTRAP_EVENT_TYPES.has(evtType)) {
+    return { action: 'buffer' };
+  }
+  return { action: 'flush' };
+}
+
 function buildSseErrorPayload(reqUrl, statusCode, bodyText) {
   let msg = '';
   try {
@@ -272,7 +370,7 @@ function sleepAbortable(ms, isCancelled, onCancelRegister) {
   });
 }
 
-export { parseDurationPartsSec, parseCooldownWaitMs, isWaitablePool429 };
+export { parseDurationPartsSec, parseCooldownWaitMs, isWaitablePool429, classifyBootstrapSseEvent };
 
 export function createEasyProxy({
   host = LISTEN_HOST,
@@ -290,6 +388,7 @@ export function createEasyProxy({
   cooldownWaitMaxSleepMs = COOLDOWN_WAIT_MAX_SLEEP_MS,
   cooldownWaitKeepaliveMs = COOLDOWN_WAIT_KEEPALIVE_MS,
   cooldownWaitMaxBodyBytes = COOLDOWN_WAIT_MAX_BODY_BYTES,
+  cooldownWaitSseBootstrapMaxBytes = COOLDOWN_WAIT_SSE_BOOTSTRAP_MAX_BYTES,
 } = {}) {
   const coreAgent = new http.Agent({ keepAlive: true, maxSockets: 256, keepAliveMsecs: 15000 });
   const webAgent = new http.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
@@ -364,11 +463,22 @@ export function createEasyProxy({
     let isWaitingCooldown = false;
     let cancelWait = null;
     let keepaliveTimer = null;
+    let bootstrapKeepaliveTimer = null;
     let sseKeepaliveStarted = false;
     let cooldownAttempts = 0;
+    let singleAcctInStreamAttempts = 0;
+    let allCoolingInStreamAttempts = 0;
     const canWaitForCooldown = trackKind === 'core' && cooldownWaitEnabled && cooldownWaitMaxMs > 0 && isInferenceRequest(req.method, req.url);
 
+    const stopBootstrapKeepalive = () => {
+      if (bootstrapKeepaliveTimer) {
+        clearTimeout(bootstrapKeepaliveTimer);
+        bootstrapKeepaliveTimer = null;
+      }
+    };
+
     const stopKeepalive = () => {
+      stopBootstrapKeepalive();
       if (keepaliveTimer) {
         clearInterval(keepaliveTimer);
         keepaliveTimer = null;
@@ -389,6 +499,7 @@ export function createEasyProxy({
     };
 
     const startSseKeepalive = () => {
+      stopBootstrapKeepalive();
       if (sseKeepaliveStarted || res.headersSent || res.destroyed || reqAborted) return;
       sseKeepaliveStarted = true;
       res.writeHead(200, {
@@ -523,6 +634,7 @@ export function createEasyProxy({
         delete headers['expect'];
       }
       attemptCount++;
+      let attemptRetried = false;
 
       upstreamWritable = false;
       const proxyReq = http.request(
@@ -648,6 +760,234 @@ export function createEasyProxy({
             return;
           }
 
+          const outContentType = String(getHeaderCaseInsensitive(proxyRes.headers, 'content-type') || '').toLowerCase();
+          const outContentEnc = String(getHeaderCaseInsensitive(proxyRes.headers, 'content-encoding') || '').toLowerCase().trim();
+          const isUncompressedSse2xx = (
+            outStatus >= 200
+            && outStatus < 300
+            && outContentType.includes('text/event-stream')
+            && (!outContentEnc || outContentEnc === 'identity')
+          );
+
+          // 2xx SSE bootstrap gate: hold keepalive/pre-token lifecycle frames (up to 1 MiB) so
+          // in-stream rate_limit_exceeded / cooling-down errors (e.g. from aistudio2api after
+          // response.in_progress) re-enter the proxy cooldown wait / failover loop cleanly.
+          if (
+            canWaitForCooldown
+            && isUncompressedSse2xx
+            && reqEnded
+            && !bodyOverflow
+            && cooldownWaitSseBootstrapMaxBytes > 0
+            && !reqAborted
+            && !res.destroyed
+          ) {
+            const heldChunks = [];
+            let heldBytes = 0;
+            let sseGateFlushed = false;
+            let lineCarry = Buffer.alloc(0);
+            let eventLines = [];
+            const outHeaders = trackKind === 'core'
+              ? capRetryAfterHeaders(outStatus, proxyRes.headers, maxRetryAfterSec)
+              : proxyRes.headers;
+
+            if (!sseKeepaliveStarted && cooldownWaitKeepaliveMs > 0) {
+              bootstrapKeepaliveTimer = setTimeout(() => {
+                bootstrapKeepaliveTimer = null;
+                if (!sseGateFlushed && !attemptRetried && !settled && !reqAborted && !res.destroyed) {
+                  startSseKeepalive();
+                }
+              }, cooldownWaitKeepaliveMs);
+              bootstrapKeepaliveTimer.unref?.();
+            }
+
+            const flushSseGate = () => {
+              if (sseGateFlushed || attemptRetried || settled || reqAborted || res.destroyed) return;
+              sseGateFlushed = true;
+              stopKeepalive();
+              if (!sseKeepaliveStarted) {
+                res.writeHead(outStatus, outHeaders);
+              }
+              for (const c of heldChunks) {
+                res.write(c);
+              }
+              heldChunks.length = 0;
+              heldBytes = 0;
+            };
+
+            const handleWaitableSseError = async (errInfo) => {
+              attemptRetried = true;
+              stopBootstrapKeepalive();
+              proxyRes.removeAllListeners('data');
+              proxyRes.removeAllListeners('end');
+              proxyRes.on('error', () => {});
+              if (activeUpstreamReq === proxyReq) activeUpstreamReq = null;
+              try { proxyRes.destroy(); } catch {}
+              try { proxyReq.destroy(); } catch {}
+              heldChunks.length = 0;
+              heldBytes = 0;
+
+              if (reqAborted || res.destroyed || settled) {
+                doneTracking();
+                return;
+              }
+              const elapsedMs = Date.now() - startTime;
+              const remainingBudgetMs = cooldownWaitMaxMs - elapsedMs;
+              let budgetExhausted = false;
+              if (remainingBudgetMs >= Math.min(cooldownWaitMinSleepMs, cooldownWaitMaxMs)) {
+                cooldownAttempts++;
+                let computedSleepMs;
+                if (!errInfo.isAllCooling) {
+                  // Single-account error inside HTTP 200 SSE: another account/provider may be
+                  // free right now, so retry quickly with bounded backoff instead of honoring
+                  // a 16h single-account reset window.
+                  singleAcctInStreamAttempts++;
+                  computedSleepMs = Math.min(
+                    cooldownWaitMinSleepMs * (2 ** Math.min(singleAcctInStreamAttempts - 1, 4)),
+                    cooldownWaitMaxSleepMs,
+                  );
+                } else {
+                  allCoolingInStreamAttempts++;
+                  if (allCoolingInStreamAttempts === 1) {
+                    // First in-stream 200 all-cooling error may have short-circuited CPA failover
+                    // before fallback providers were tried; probe once after minSleepMs first.
+                    computedSleepMs = cooldownWaitMinSleepMs;
+                  } else {
+                    computedSleepMs = parseCooldownWaitMs(
+                      proxyRes.headers,
+                      errInfo.rawText || errInfo.text,
+                      cooldownAttempts,
+                      { minSleepMs: cooldownWaitMinSleepMs, maxSleepMs: cooldownWaitMaxSleepMs },
+                    );
+                  }
+                }
+                const sleepMs = Math.max(cooldownWaitMinSleepMs, Math.min(computedSleepMs, remainingBudgetMs));
+                if (sleepMs > 0) {
+                  startSseKeepalive();
+                  setWaitingCooldown(true);
+                  const entry = activeCoreMap.get(reqId);
+                  if (entry) {
+                    entry.cooldownAttempts = cooldownAttempts;
+                    entry.nextRetryAt = Date.now() + sleepMs;
+                  }
+                  console.log(
+                    `[ecpa-proxy] pool 200-SSE ${errInfo.isAllCooling ? 'cooling' : 'single-acct'} error on ${req.url} ` +
+                    `(attempt=${cooldownAttempts}, wait=${Math.round(sleepMs / 1000)}s, ` +
+                    `elapsed=${Math.round(elapsedMs / 1000)}s/${Math.round(cooldownWaitMaxMs / 1000)}s, code=${errInfo.code})`,
+                  );
+                  const ok = await sleepAbortable(sleepMs, () => reqAborted || res.destroyed || settled, (fn) => { cancelWait = fn; });
+                  setWaitingCooldown(false);
+                  if (!ok || reqAborted || res.destroyed || settled) {
+                    doneTracking();
+                    return;
+                  }
+                  attemptForward();
+                  return;
+                }
+              }
+              budgetExhausted = cooldownAttempts > 0;
+              stopKeepalive();
+              const finalText = budgetExhausted
+                ? `Cooldown wait budget exhausted after ${Math.round(elapsedMs / 1000)}s: ${errInfo.text}`
+                : errInfo.text;
+              if (!sseKeepaliveStarted && !res.headersSent) {
+                res.writeHead(200, {
+                  'Content-Type': 'text/event-stream; charset=utf-8',
+                  'Cache-Control': 'no-cache, no-transform',
+                  'Connection': 'keep-alive',
+                  'X-Accel-Buffering': 'no',
+                });
+              }
+              try {
+                res.end(buildSseErrorPayload(req.url, 429, finalText));
+              } catch {}
+              doneTracking();
+            };
+
+            const processBootstrapLines = (chunk) => {
+              const combined = lineCarry.length > 0 ? Buffer.concat([lineCarry, chunk]) : chunk;
+              let start = 0;
+              while (true) {
+                const nl = combined.indexOf(0x0a, start);
+                if (nl === -1) break;
+                const lineStr = combined.slice(start, nl).toString('utf8');
+                start = nl + 1;
+                const trimmed = lineStr.endsWith('\r') ? lineStr.slice(0, -1) : lineStr;
+                if (trimmed === '') {
+                  if (eventLines.length > 0) {
+                    const cls = classifyBootstrapSseEvent(eventLines);
+                    eventLines = [];
+                    if (cls.action === 'retry') {
+                      handleWaitableSseError(cls);
+                      return true;
+                    }
+                    if (cls.action === 'flush') {
+                      flushSseGate();
+                      return true;
+                    }
+                  }
+                } else {
+                  eventLines.push(trimmed);
+                }
+              }
+              lineCarry = combined.slice(start);
+              return false;
+            };
+
+            proxyRes.on('data', (chunk) => {
+              if (attemptRetried || settled || reqAborted || res.destroyed) return;
+              if (sseGateFlushed) {
+                if (!res.write(chunk)) {
+                  proxyRes.pause();
+                  res.once('drain', () => {
+                    if (!proxyRes.destroyed) proxyRes.resume();
+                  });
+                }
+                return;
+              }
+              heldChunks.push(chunk);
+              heldBytes += chunk.length;
+              if (processBootstrapLines(chunk)) return;
+              if (heldBytes > cooldownWaitSseBootstrapMaxBytes) {
+                flushSseGate();
+              }
+            });
+            proxyRes.on('end', () => {
+              if (attemptRetried || settled) return;
+              if (!sseGateFlushed) {
+                if (lineCarry.length > 0) {
+                  const tail = lineCarry.toString('utf8');
+                  const trimmed = tail.endsWith('\r') ? tail.slice(0, -1) : tail;
+                  if (trimmed !== '') eventLines.push(trimmed);
+                  lineCarry = Buffer.alloc(0);
+                }
+                if (eventLines.length > 0) {
+                  const cls = classifyBootstrapSseEvent(eventLines);
+                  eventLines = [];
+                  if (cls.action === 'retry') {
+                    handleWaitableSseError(cls);
+                    return;
+                  }
+                }
+                flushSseGate();
+              }
+              if (!res.destroyed && !res.writableEnded) {
+                try { res.end(); } catch {}
+              }
+              doneTracking();
+            });
+            proxyRes.on('error', () => {
+              if (attemptRetried || settled) return;
+              if (!sseGateFlushed) {
+                flushSseGate();
+              }
+              if (!res.destroyed && !res.writableEnded) {
+                try { res.end(buildSseErrorPayload(req.url, 502, 'Upstream stream interrupted')); } catch {}
+              }
+              doneTracking();
+            });
+            return;
+          }
+
           // Non-429 response (or non-waitable request)
           if (sseKeepaliveStarted) {
             stopKeepalive();
@@ -704,6 +1044,7 @@ export function createEasyProxy({
       });
 
       proxyReq.on('error', (err) => {
+        if (attemptRetried) return;
         upstreamWritable = false;
         if (activeUpstreamReq === proxyReq) activeUpstreamReq = null;
         if (!released && !reqAborted && !res.headersSent && (err.code === 'ECONNREFUSED' || err.code === 'ECONNRESET')) {

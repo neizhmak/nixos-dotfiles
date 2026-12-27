@@ -30,6 +30,8 @@ test("classifies real transient errors and rejects permanent/false-positive erro
     "no provider is available",
     "server_busy",
     "model is at capacity",
+    "All available accounts for model gemini-helium are cooling down, earliest available at 2026-12-27T15:58:26Z; Plan limit: You've reached your usage limit for this model (resets in 16 hours, 3 minutes). Retry with an alternative Gemini model or upgrade your Google AI plan for higher limits. To view plans head to https://one.google.com/ai. Please try again in 192s.",
+    "All available accounts for model gemini-helium are cooling down, earliest available at 2026-12-27T15:33:31Z; Daily limit: You exceeded your current quota, please check your plan and billing details. Quota exceeded for metric: generativelanguage.googleapis.com/generate_requests_per_model_per_user",
   ]) {
     assert.equal(isRetryableTransientError(error), true, `expected retryable: ${error}`);
   }
@@ -48,6 +50,8 @@ test("classifies real transient errors and rejects permanent/false-positive erro
     "GoUsageLimitError",
     "FreeUsageLimitError",
     "Cooldown wait budget exhausted after 1800s: All credentials cooling down",
+    "Cooldown wait budget exhausted after 1800s: All available accounts for model gemini-helium are cooling down, earliest available at 2026-12-27T15:58:26Z",
+    "HTTP 403 forbidden: All available accounts for model gemini-helium are cooling down",
     "request aborted",
     "cancelled by user",
     "unrecognized provider error",

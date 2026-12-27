@@ -436,6 +436,170 @@ class EasyCLIProxyApiProxyTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
 
 
+    def test_cooldown_wait_catches_200_sse_bootstrap_errors_and_preserves_normal_stream(self):
+        js = f"""
+        import assert from 'node:assert/strict';
+        import http from 'node:http';
+        import {{ createEasyProxy, classifyBootstrapSseEvent }} from {json.dumps(PROXY_SCRIPT.as_uri())};
+
+        // Direct unit checks on classifyBootstrapSseEvent
+        assert.equal(classifyBootstrapSseEvent([': keepalive']).action, 'buffer');
+        assert.equal(classifyBootstrapSseEvent(['event: ping', 'data: {{}}']).action, 'buffer');
+        assert.equal(classifyBootstrapSseEvent(['event: response.in_progress', 'data: {{"type":"response.in_progress","sequence_number":1}}']).action, 'buffer');
+        assert.equal(classifyBootstrapSseEvent(['event: response.created', 'data: {{"type":"response.created","sequence_number":0}}']).action, 'buffer');
+        const single = classifyBootstrapSseEvent([
+          'data: {{"error":{{"code":"rate_limit_exceeded","message":"You\\'ve reached your usage limit for this model (resets in 15 hours, 57 minutes). Please try again in 57389s."}},"sequence_number":2}}',
+        ]);
+        assert.equal(single.action, 'retry');
+        assert.equal(single.isAllCooling, false);
+        const cooling = classifyBootstrapSseEvent([
+          'event: response.failed',
+          'data: {{"type":"response.failed","response":{{"error":{{"code":"rate_limit_exceeded","message":"All available accounts for model gemini-helium are cooling down, earliest available at 2026-12-27T15:58:26Z; Daily limit: You exceeded your current quota, please check your plan and billing details."}}}}}}',
+        ]);
+        assert.equal(cooling.action, 'retry');
+        assert.equal(cooling.isAllCooling, true);
+        assert.equal(classifyBootstrapSseEvent(['event: error', 'data: {{"error":{{"code":"rate_limit_exceeded","message":"invalid api key"}}}}']).action, 'flush');
+        assert.equal(classifyBootstrapSseEvent(['data: {{"type":"response.output_text.delta","delta":"hi"}}']).action, 'flush');
+        assert.equal(classifyBootstrapSseEvent(['data: [DONE]']).action, 'flush');
+
+        const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+        const closeSrv = (srv) => new Promise((r) => {{ srv.closeAllConnections?.(); srv.close(() => r()); }});
+
+        let mode = 'single_then_ok';
+        let calls = 0;
+        const core = http.createServer((req, res) => {{
+          req.resume();
+          req.on('end', () => {{
+            calls++;
+            if (mode === 'single_then_ok' && calls === 1) {{
+              res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+              res.write(': keepalive\\n\\n');
+              res.write('event: response.in_progress\\ndata: {{"type":"response.in_progress","sequence_number":1}}\\n\\n');
+              setTimeout(() => {{
+                res.end('data: {{"error":{{"code":"rate_limit_exceeded","message":"You\\'ve reached your usage limit for this model (resets in 15 hours, 57 minutes). Please try again in 57389s."}},"sequence_number":2}}\\n\\n');
+              }}, 20);
+              return;
+            }}
+            if (mode === '429_then_200err_then_ok') {{
+              if (calls === 1) {{
+                res.writeHead(429, {{ 'Content-Type': 'application/json', 'Retry-After': '1' }});
+                res.end(JSON.stringify({{ error: {{ code: 'model_cooldown', message: 'All cooling' }} }}));
+                return;
+              }}
+              if (calls === 2) {{
+                res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+                res.write('event: response.in_progress\\ndata: {{"type":"response.in_progress","sequence_number":1}}\\n\\n');
+                setTimeout(() => {{
+                  res.end('data: {{"error":{{"code":"rate_limit_exceeded","message":"All available accounts for model gemini-helium are cooling down, earliest available at 2099-01-01T00:00:00Z; Please try again in 192s."}},"sequence_number":2}}\\n\\n');
+                }}, 20);
+                return;
+              }}
+            }}
+            if (mode === 'perm_200err') {{
+              res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+              res.write('event: response.in_progress\\ndata: {{"type":"response.in_progress","sequence_number":1}}\\n\\n');
+              res.end('data: {{"error":{{"code":"rate_limit_exceeded","message":"invalid api key"}},"sequence_number":2}}\\n\\n');
+              return;
+            }}
+            if (mode === 'always_200err') {{
+              res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+              res.write('event: response.in_progress\\ndata: {{"type":"response.in_progress","sequence_number":1}}\\n\\n');
+              res.end('data: {{"error":{{"code":"rate_limit_exceeded","message":"All available accounts are cooling down"}},"sequence_number":2}}\\n\\n');
+              return;
+            }}
+            res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+            res.write('event: response.created\\ndata: {{"type":"response.created","sequence_number":0}}\\n\\n');
+            res.write('data: {{"type":"response.output_text.delta","delta":"hello"}}\\n\\n');
+            res.end('data: {{"type":"response.completed","ok":true}}\\n\\n');
+          }});
+        }});
+        const web = http.createServer((req, res) => {{ res.writeHead(200); res.end('ok'); }});
+        const coreTargetPort = await listen(core);
+        const webTargetPort = await listen(web);
+        const proxy = createEasyProxy({{
+          coreListenPort: 0, webListenPort: 0, controlListenPort: 0,
+          coreTargetPort, webTargetPort,
+          cooldownWaitEnabled: true,
+          cooldownWaitMaxMs: 900,
+          cooldownWaitMinSleepMs: 80,
+          cooldownWaitMaxSleepMs: 300,
+          cooldownWaitKeepaliveMs: 40,
+        }});
+        const addrs = await proxy.listen({{ reusePort: false }});
+
+        const post = (path, payload) => new Promise((resolve, reject) => {{
+          const body = JSON.stringify(payload);
+          const req = http.request({{
+            host: '127.0.0.1', port: addrs.corePort, path, method: 'POST',
+            headers: {{ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }},
+          }}, (res) => {{
+            const out = [];
+            res.on('data', (c) => out.push(c));
+            res.on('end', () => resolve({{ status: res.statusCode, headers: res.headers, body: Buffer.concat(out).toString('utf8') }}));
+          }});
+          req.on('error', reject);
+          req.end(body);
+        }});
+
+        try {{
+          // 1. Primary 200 SSE single-account error retries quickly (<< 57389s) and completes cleanly
+          mode = 'single_then_ok';
+          calls = 0;
+          const t0 = Date.now();
+          const r1 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          const dt1 = Date.now() - t0;
+          assert.equal(r1.status, 200);
+          assert.equal(calls, 2);
+          assert.ok(dt1 < 800, `single-account 200 SSE error slept too long: ${{dt1}}ms`);
+          assert.ok(r1.body.includes(': waiting-for-quota'), r1.body);
+          assert.ok(r1.body.includes('response.completed'), r1.body);
+          assert.equal((r1.body.match(/event: response\\.created/g) || []).length, 1, r1.body);
+          assert.ok(!r1.body.includes('rate_limit_exceeded'), r1.body);
+
+          // 2. 429 -> sseKeepaliveStarted -> 200 SSE cooling error -> retry -> ok
+          mode = '429_then_200err_then_ok';
+          calls = 0;
+          const r2 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r2.status, 200);
+          assert.equal(calls, 3);
+          assert.ok(r2.body.includes('response.completed'), r2.body);
+          assert.ok(!r2.body.includes('rate_limit_exceeded'), r2.body);
+
+          // 3. Normal 200 SSE stream passes through with exact single frames
+          mode = 'normal';
+          calls = 0;
+          const r3 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r3.status, 200);
+          assert.equal(calls, 1);
+          assert.equal((r3.body.match(/event: response\\.created/g) || []).length, 1, r3.body);
+          assert.ok(r3.body.includes('response.output_text.delta'), r3.body);
+          assert.ok(r3.body.includes('response.completed'), r3.body);
+
+          // 4. Permanent error inside 200 SSE flushes verbatim without retrying
+          mode = 'perm_200err';
+          calls = 0;
+          const r4 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r4.status, 200);
+          assert.equal(calls, 1);
+          assert.ok(r4.body.includes('invalid api key'), r4.body);
+
+          // 5. Repeated 200 SSE error exhausts budget cleanly with non-retryable marker
+          mode = 'always_200err';
+          calls = 0;
+          const r5 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r5.status, 200);
+          assert.ok(calls >= 2, `expected retries before exhaustion, got ${{calls}}`);
+          assert.ok(r5.body.includes('event: response.failed'), r5.body);
+          assert.ok(r5.body.includes('Cooldown wait budget exhausted'), r5.body);
+        }} finally {{
+          proxy.close();
+          await Promise.all([closeSrv(core), closeSrv(web)]);
+        }}
+        """
+        res = subprocess.run([NODE_BIN, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
+
 import importlib.util
 import tempfile
 import http.server
