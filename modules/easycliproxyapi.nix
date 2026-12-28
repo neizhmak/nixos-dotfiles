@@ -4,6 +4,7 @@ let
   ecfg = cfg.easycliproxyapi;
   relayDomainsCsv = lib.concatStringsSep "," (cfg.antigravityRelay.domains or []);
   geminiGatewayPort = if cfg ? geminiGateway then cfg.geminiGateway.port else 18989;
+  antigravityCli = pkgs.callPackage ../pkgs/antigravity-cli.nix {};
   ecpaPkg = pkgs.callPackage ../pkgs/easycliproxyapi-web {};
   piCliproxyProvider = pkgs.callPackage ../pkgs/pi-cliproxyapi-provider {};
   corePkg = ecpaPkg.passthru.core;
@@ -415,6 +416,7 @@ let
   '';
 
   desiredUnitId = "${ecpaPkg}
+${antigravityCli}
 ${ecpaStart}
 ";
 in
@@ -756,6 +758,7 @@ in
     };
 
     environment.systemPackages = [
+      antigravityCli
       ecpaPkg
       ecpaPassword
     ];
@@ -819,6 +822,7 @@ in
       reloadIfChanged = true;
       restartTriggers = [ ecpaPkg ecpaStart ];
       path = [
+        antigravityCli
         pkgs.coreutils
         pkgs.gnugrep
         pkgs.gawk

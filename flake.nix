@@ -25,6 +25,7 @@
         p.tomli-w
       ]);
 
+      antigravityCli = pkgs.callPackage ./pkgs/antigravity-cli.nix {};
       cliproxyProvider = pkgs.callPackage ./pkgs/pi-cliproxyapi-provider {};
       geminiApp = pkgs.callPackage ./pkgs/gemini-app2api.nix {};
       freehand = pkgs.callPackage ./pkgs/freehand.nix {};
@@ -113,6 +114,7 @@ PYEOF
       };
 
       packages.${system} = {
+        antigravity-cli = antigravityCli;
         pi-cliproxyapi-provider = cliproxyProvider;
         gemini-app2api = geminiApp;
         freehand = freehand;

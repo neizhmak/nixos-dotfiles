@@ -225,6 +225,67 @@ PYEOF
       rm -rf "$backup_dir" "$workdir"
     }
 
+
+    update_antigravity_cli() {
+      local nix_file="$FLAKE_DIR/pkgs/antigravity-cli.nix"
+      local manifest_url="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
+      local current meta latest dl_url sha512 sri_hash backup_dir
+
+      current=$(sed -nE 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$nix_file" | head -n 1)
+      if [ -z "$current" ]; then
+        echo "[system-update] Warning: could not parse current version in $nix_file" >&2
+        return 0
+      fi
+
+      echo "[system-update] Checking Antigravity CLI manifest (current=$current)"
+      if ! meta=$(curl -fsSL -m 20 "$manifest_url"); then
+        echo "[system-update] Warning: failed to query Antigravity CLI manifest, keeping $current" >&2
+        return 0
+      fi
+
+      latest=$(printf '%s' "$meta" | jq -r '.version // empty')
+      dl_url=$(printf '%s' "$meta" | jq -r '.url // empty')
+      sha512=$(printf '%s' "$meta" | jq -r '.sha512 // empty')
+      if [ -z "$latest" ] || [ -z "$dl_url" ] || [ -z "$sha512" ]; then
+        echo "[system-update] Warning: incomplete Antigravity CLI manifest, keeping $current" >&2
+        return 0
+      fi
+      if [ "$latest" = "$current" ]; then
+        echo "[system-update] antigravity-cli is already up to date ($current)."
+        return 0
+      fi
+      if ! sri_hash=$(nix hash convert --hash-algo sha512 --to sri "$sha512" 2>/dev/null); then
+        echo "[system-update] Warning: failed to convert sha512 for antigravity-cli@$latest, keeping $current" >&2
+        return 0
+      fi
+
+      backup_dir=$(mktemp -d)
+      cp -a "$nix_file" "$backup_dir/antigravity-cli.nix"
+      ${pkgs.python3}/bin/python3 - "$nix_file" "$latest" "$dl_url" "$sri_hash" << 'PYEOF'
+import re, sys
+path, version, dl_url, sri_hash = sys.argv[1:5]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+text, n1 = re.subn(r'^([ 	]*version[ 	]*=[ 	]*")[^"]+(".*)', lambda m: m.group(1) + version + m.group(2), text, count=1, flags=re.M)
+text, n2 = re.subn(r'^([ 	]*url[ 	]*=[ 	]*")[^"]+(".*)', lambda m: m.group(1) + dl_url + m.group(2), text, count=1, flags=re.M)
+text, n3 = re.subn(r'^([ 	]*hash[ 	]*=[ 	]*")[^"]+(".*)', lambda m: m.group(1) + sri_hash + m.group(2), text, count=1, flags=re.M)
+if (n1, n2, n3) != (1, 1, 1):
+    sys.exit(f"Unexpected substitution counts for {path}: {(n1, n2, n3)}")
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
+
+      if ! nix build --no-link "$FLAKE_DIR#antigravity-cli"; then
+        echo "[system-update] Warning: build failed for antigravity-cli@$latest, restoring $current" >&2
+        cp -a "$backup_dir/antigravity-cli.nix" "$nix_file"
+        rm -rf "$backup_dir"
+        return 0
+      fi
+
+      echo "[system-update] Successfully updated antigravity-cli to $latest"
+      rm -rf "$backup_dir"
+    }
+
     if [ "$DO_UPDATE" -eq 1 ]; then
       for input in nixpkgs nixpkgs-stable nixos-wsl flake-compat; do
         update_flake_input "$input"
@@ -250,6 +311,7 @@ PYEOF
       fi
       update_pkg "cpa-plugin-aistudio2api" "pkgs/easycliproxyapi-web/plugins/aistudio2api.nix"
       update_pkg "easycliproxyapi-web" "pkgs/easycliproxyapi-web/default.nix"
+      update_antigravity_cli
     fi
 
     echo "[system-update] Building system candidate and running Nix checks..."
