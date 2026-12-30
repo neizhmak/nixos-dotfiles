@@ -591,6 +591,46 @@ in
         default = "gemini-app2api";
         description = "OpenAI-compatible provider name queried via <base-url>/models and pooled alongside OAuth channels.";
       };
+      extraCompatProviders = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            name = lib.mkOption {
+              type = lib.types.str;
+              description = "OpenAI-compatible provider name in cpa-core/config.yaml.";
+            };
+            modelPrefix = lib.mkOption {
+              type = lib.types.str;
+              default = "";
+              description = "Optional upstream model ID prefix (e.g. \"acp/\") stripped when matching Gemini families.";
+            };
+            stripThinkingSuffix = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Strip trailing thinking suffix when selecting the upstream model ID (false keeps exact model IDs required by upstream).";
+            };
+            thinkingLevels = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [];
+              description = "Explicit thinking levels declared on pooled aliases for this provider.";
+            };
+            dedicatedAliasSuffix = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Optional suffix for dedicated single-provider selector aliases; null skips creating extra aliases.";
+            };
+          };
+        });
+        default = [
+          {
+            name = "ecpa-antigravity-acp";
+            modelPrefix = "acp/";
+            stripThinkingSuffix = false;
+            thinkingLevels = [ "low" "medium" "high" ];
+            dedicatedAliasSuffix = null;
+          }
+        ];
+        description = "Additional OpenAI-compatible providers pooled alongside oauthChannels and compatProvider.";
+      };
       poolSuffix = lib.mkOption {
         type = lib.types.str;
         default = "-pool";

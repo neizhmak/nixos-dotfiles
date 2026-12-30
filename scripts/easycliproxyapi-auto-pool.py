@@ -111,6 +111,7 @@ def discover_providers(
     backend_core_port: int,
     oauth_channels: list[str],
     compat_provider: str,
+    extra_compat_providers: list[str] | None = None,
     gemini_api_config: dict[str, Any] | None = None,
     fetcher: Callable[[str, dict[str, str], float], Any] = fetch_json,
 ) -> tuple[dict[str, list[str] | None], dict[str, str]]:
@@ -141,30 +142,43 @@ def discover_providers(
     else:
         errors["oauth"] = "missing management secret"
 
-    compat_base_url = ""
-    compat_key = ""
+    compat_targets = list(
+        dict.fromkeys(
+            [p for p in [compat_provider, *(extra_compat_providers or [])] if isinstance(p, str) and p]
+        )
+    )
+    compat_entries: dict[str, dict[str, Any]] = {}
     if yaml_path.is_file():
         yaml_cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
         compat_list = ((yaml_cfg.get("api-keys") or {}).get("openai-compatibility") or [])
         for entry in compat_list:
-            if isinstance(entry, dict) and entry.get("name") == compat_provider:
-                compat_base_url = str(entry.get("base-url") or "").rstrip("/")
-                compat_key = _extract_first_key(entry.get("keys") or entry.get("api-key-entries"))
-                break
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                compat_entries[entry["name"]] = entry
 
-    if compat_base_url and compat_key:
-        url = f"{compat_base_url}/models"
-        try:
-            payload = fetcher(url, {"Authorization": f"Bearer {compat_key}"}, 5.0)
-            ids = extract_compat_model_ids(payload)
-            fetched[compat_provider] = ids or None
-            if not ids:
-                errors[compat_provider] = "empty model list"
-        except Exception as exc:
-            fetched[compat_provider] = None
-            errors[compat_provider] = type(exc).__name__
-    else:
-        errors[compat_provider] = "missing endpoint or key"
+    for target_name in compat_targets:
+        entry = compat_entries.get(target_name)
+        is_extra = target_name != compat_provider
+        if entry is None:
+            if not is_extra:
+                errors[target_name] = "missing endpoint or key"
+            continue
+        if is_extra and entry.get("disabled") is True:
+            continue
+        c_base_url = str(entry.get("base-url") or "").rstrip("/")
+        c_key = _extract_first_key(entry.get("keys") or entry.get("api-key-entries"))
+        if c_base_url and c_key:
+            url = f"{c_base_url}/models"
+            try:
+                payload = fetcher(url, {"Authorization": f"Bearer {c_key}"}, 5.0)
+                ids = extract_compat_model_ids(payload)
+                fetched[target_name] = ids or None
+                if not ids:
+                    errors[target_name] = "empty model list"
+            except Exception as exc:
+                fetched[target_name] = None
+                errors[target_name] = type(exc).__name__
+        else:
+            errors[target_name] = "missing endpoint or key"
 
     # Optionally discover generateContent-capable models directly from the configured official Gemini API group.
     if isinstance(gemini_api_config, dict) and gemini_api_config.get("enable") and yaml_path.is_file():
@@ -302,12 +316,18 @@ def main() -> int:
     mod = load_reconciler(args.reconcile_script)
     oauth_channels = [str(c) for c in (auto_pool_config.get("oauthChannels") or []) if c]
     compat_provider = str(auto_pool_config.get("compatProvider") or "gemini-app2api")
+    extra_compat_providers = [
+        str(item["name"]).strip()
+        for item in (auto_pool_config.get("extraCompatProviders") or [])
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
 
     fetched, errors = discover_providers(
         data_dir=args.data_dir,
         backend_core_port=args.backend_core_port,
         oauth_channels=oauth_channels,
         compat_provider=compat_provider,
+        extra_compat_providers=extra_compat_providers,
         gemini_api_config=gemini_api_config,
     )
     prev_state = mod.load_auto_pool_state(args.data_dir)

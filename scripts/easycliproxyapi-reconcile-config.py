@@ -86,6 +86,17 @@ DEFAULT_EXCLUDED_FAMILIES = frozenset({
 })
 
 THINKING_SUFFIX_RE = re.compile(r"-(?:minimal|low|medium|high|xhigh|max|tiered|thinking)$")
+THINKING_SUFFIX_PRIORITY: dict[str, int] = {
+    "": 100,
+    "-high": 90,
+    "-medium": 80,
+    "-low": 70,
+    "-xhigh": 60,
+    "-max": 50,
+    "-minimal": 40,
+    "-tiered": 30,
+    "-thinking": 20,
+}
 GEMINI_FAMILY_RE = re.compile(
     r"^gemini-(?:(\d+(?:\.\d+)?)-)?([a-z][a-z0-9]*?)(?:-(?:minimal|low|medium|high|xhigh|max|tiered|thinking))?$"
 )
@@ -151,12 +162,20 @@ def extract_gemini_family(
     model_id: str,
     excluded_families: set[str] | frozenset[str] = DEFAULT_EXCLUDED_FAMILIES,
     strip_thinking_suffix: bool = True,
+    model_prefix: str = "",
 ) -> tuple[str, str, tuple[int, ...]] | None:
     """Return (family, upstream_name, version_tuple) for a Gemini codename model, else None."""
     if not isinstance(model_id, str):
         return None
     mid = model_id.strip().lower()
-    match = GEMINI_FAMILY_RE.match(mid)
+    prefix = model_prefix.strip().lower()
+    if prefix:
+        if not mid.startswith(prefix):
+            return None
+        bare = mid[len(prefix):]
+    else:
+        bare = mid
+    match = GEMINI_FAMILY_RE.match(bare)
     if not match:
         return None
     ver_str, family = match.group(1), match.group(2)
@@ -175,25 +194,30 @@ def pick_best_family_models(
     model_ids: list[str],
     excluded_families: set[str] | frozenset[str],
     strip_thinking_suffix: bool = True,
+    model_prefix: str = "",
 ) -> dict[str, str]:
     """Pick the highest-versioned upstream model name per Gemini codename family."""
-    best: dict[str, tuple[tuple[int, ...], int, str]] = {}
+    best: dict[str, tuple[tuple[int, ...], int, int, str]] = {}
     for mid in model_ids:
         parsed = extract_gemini_family(
             mid,
             excluded_families=excluded_families,
             strip_thinking_suffix=strip_thinking_suffix,
+            model_prefix=model_prefix,
         )
         if parsed is None:
             continue
         family, upstream_name, ver_tuple = parsed
-        # Prefer higher numeric version, then un-suffixed exact match over stripped suffix.
-        exact_bonus = 1 if upstream_name == mid.strip().lower() else 0
-        candidate = (ver_tuple, exact_bonus, upstream_name)
+        # Prefer higher numeric version, then unsuffixed exact match, then preferred thinking tier (-high > -medium > -low > -xhigh).
+        raw_lower = mid.strip().lower()
+        exact_bonus = 1 if upstream_name == raw_lower else 0
+        suffix_match = THINKING_SUFFIX_RE.search(raw_lower)
+        suffix_rank = THINKING_SUFFIX_PRIORITY.get(suffix_match.group(0) if suffix_match else "", 0)
+        candidate = (ver_tuple, exact_bonus, suffix_rank, upstream_name)
         prev = best.get(family)
-        if prev is None or (candidate[0], candidate[1]) > (prev[0], prev[1]):
+        if prev is None or (candidate[0], candidate[1], candidate[2]) > (prev[0], prev[1], prev[2]):
             best[family] = candidate
-    return {family: info[2] for family, info in sorted(best.items())}
+    return {family: info[3] for family, info in sorted(best.items())}
 
 
 def load_auto_pool_state(data_dir: Path) -> dict[str, Any]:
@@ -442,17 +466,46 @@ def merge_auto_pool_into_yaml(
         else DEFAULT_EXCLUDED_FAMILIES
     )
 
+    extra_compat_specs: dict[str, dict[str, Any]] = {}
+    for item in (auto_pool_config.get("extraCompatProviders") or []):
+        if isinstance(item, dict) and str(item.get("name") or "").strip():
+            pname = str(item["name"]).strip()
+            extra_compat_specs[pname] = {
+                "name": pname,
+                "modelPrefix": str(item.get("modelPrefix") or ""),
+                "stripThinkingSuffix": bool(item.get("stripThinkingSuffix", False)),
+                "thinkingLevels": [str(x) for x in (item.get("thinkingLevels") or []) if x],
+                "dedicatedAliasSuffix": item.get("dedicatedAliasSuffix"),
+                "isPrimary": False,
+            }
+
+    compat_specs: dict[str, dict[str, Any]] = {
+        compat_provider: {
+            "name": compat_provider,
+            "modelPrefix": "",
+            "stripThinkingSuffix": False,
+            "thinkingLevels": [],
+            "dedicatedAliasSuffix": compat_alias_suffix,
+            "isPrimary": True,
+        }
+    }
+    for pname, spec in extra_compat_specs.items():
+        if pname != compat_provider:
+            compat_specs[pname] = spec
+
     # Normalize discovered models per provider into {family: upstream_name}.
     by_provider: dict[str, dict[str, str]] = {}
-    all_providers = list(dict.fromkeys([*oauth_channels, compat_provider]))
+    all_providers = list(dict.fromkeys([*oauth_channels, *compat_specs.keys()]))
     for prov in all_providers:
         raw_ids = providers_state.get(prov)
         if isinstance(raw_ids, list):
             ids = [str(x) for x in raw_ids if isinstance(x, str)]
+            spec = compat_specs.get(prov)
             by_provider[prov] = pick_best_family_models(
                 ids,
                 excluded_families=excluded_families,
-                strip_thinking_suffix=(prov in oauth_channels),
+                strip_thinking_suffix=(prov in oauth_channels) if spec is None else bool(spec["stripThinkingSuffix"]),
+                model_prefix="" if spec is None else str(spec["modelPrefix"]),
             )
 
     # Determine which families exist across >= min_providers.
@@ -506,13 +559,19 @@ def merge_auto_pool_into_yaml(
                 if ch_settings:
                     settings[ch] = ch_settings
 
-    # Reconcile compat provider models (e.g. gemini-app2api) cleanly in deterministic order.
+    # Reconcile compat provider models (e.g. gemini-app2api, ecpa-antigravity-acp) cleanly in deterministic order.
     api_keys = result.get("api-keys")
     if isinstance(api_keys, dict):
         compat_list = api_keys.get("openai-compatibility")
         if isinstance(compat_list, list):
             for entry in compat_list:
-                if not isinstance(entry, dict) or entry.get("name") != compat_provider:
+                if not isinstance(entry, dict):
+                    continue
+                prov_name = str(entry.get("name") or "")
+                spec = compat_specs.get(prov_name)
+                if spec is None:
+                    continue
+                if not spec["isPrimary"] and entry.get("disabled") is True:
                     continue
                 existing_models = [
                     copy.deepcopy(m) for m in (entry.get("models") or []) if isinstance(m, dict)
@@ -532,19 +591,25 @@ def merge_auto_pool_into_yaml(
                         extra_aliased.setdefault(name, []).append(m)
 
                 # Append any newly discovered raw model IDs from compat provider state.
-                discovered_compat = providers_state.get(compat_provider)
+                discovered_compat = providers_state.get(prov_name)
                 if isinstance(discovered_compat, list):
                     for raw_id in discovered_compat:
                         if isinstance(raw_id, str) and raw_id and raw_id not in ordered_raw_names:
                             ordered_raw_names.append(raw_id)
 
-                compat_family_map = by_provider.get(compat_provider) or {}
+                compat_family_map = by_provider.get(prov_name) or {}
+                model_prefix = str(spec["modelPrefix"])
+                strip_suffix = bool(spec["stripThinkingSuffix"])
+                thinking_levels = list(spec["thinkingLevels"])
+                ded_suffix = spec["dedicatedAliasSuffix"]
+                is_primary = bool(spec["isPrimary"])
                 new_models: list[dict[str, Any]] = []
                 for raw_name in ordered_raw_names:
                     parsed = extract_gemini_family(
                         raw_name,
                         excluded_families=excluded_families,
-                        strip_thinking_suffix=False,
+                        strip_thinking_suffix=strip_suffix,
+                        model_prefix=model_prefix,
                     )
                     fam = parsed[0] if parsed else None
                     is_pooled_here = (
@@ -561,38 +626,60 @@ def merge_auto_pool_into_yaml(
                         pool_entry.setdefault("display-name", display)
                         pool_entry.setdefault("force-mapping", True)
                         pool_entry.setdefault("max-context-length", max_ctx)
+                        if thinking_levels:
+                            pool_entry["thinking"] = {"levels": list(thinking_levels)}
                         _merge_named_alias_entry(new_models, pool_entry, fill_defaults=True)
 
-                        dedicated_alias = family_app_aliases.get(
-                            fam, f"gemini-{fam}{compat_alias_suffix}"
-                        )
-                        dedicated_existing = existing_by_key.get((raw_name, dedicated_alias))
-                        if dedicated_existing is not None:
-                            dedicated_entry = copy.deepcopy(dedicated_existing)
-                            dedicated_entry.setdefault("display-name", f"{display} (app2api)")
-                            dedicated_entry.setdefault("max-context-length", max_ctx)
-                        else:
-                            dedicated_entry = {
-                                "name": raw_name,
-                                "alias": dedicated_alias,
-                                "display-name": f"{display} (app2api)",
-                                "force-mapping": True,
-                                "max-context-length": max_ctx,
-                            }
-                        _merge_named_alias_entry(new_models, dedicated_entry, fill_defaults=True)
+                        if is_primary:
+                            dedicated_alias = family_app_aliases.get(
+                                fam, f"gemini-{fam}{ded_suffix}"
+                            )
+                            dedicated_existing = existing_by_key.get((raw_name, dedicated_alias))
+                            if dedicated_existing is not None:
+                                dedicated_entry = copy.deepcopy(dedicated_existing)
+                                dedicated_entry.setdefault("display-name", f"{display} (app2api)")
+                                dedicated_entry.setdefault("max-context-length", max_ctx)
+                            else:
+                                dedicated_entry = {
+                                    "name": raw_name,
+                                    "alias": dedicated_alias,
+                                    "display-name": f"{display} (app2api)",
+                                    "force-mapping": True,
+                                    "max-context-length": max_ctx,
+                                }
+                            _merge_named_alias_entry(new_models, dedicated_entry, fill_defaults=True)
+                        elif isinstance(ded_suffix, str) and ded_suffix:
+                            dedicated_alias = f"gemini-{fam}{ded_suffix}"
+                            dedicated_existing = existing_by_key.get((raw_name, dedicated_alias))
+                            if dedicated_existing is not None:
+                                dedicated_entry = copy.deepcopy(dedicated_existing)
+                                dedicated_entry.setdefault("display-name", f"{display} ({prov_name})")
+                                dedicated_entry.setdefault("max-context-length", max_ctx)
+                            else:
+                                dedicated_entry = {
+                                    "name": raw_name,
+                                    "alias": dedicated_alias,
+                                    "display-name": f"{display} ({prov_name})",
+                                    "force-mapping": True,
+                                    "max-context-length": max_ctx,
+                                }
+                            if thinking_levels:
+                                dedicated_entry["thinking"] = {"levels": list(thinking_levels)}
+                            _merge_named_alias_entry(new_models, dedicated_entry, fill_defaults=True)
 
                         # Preserve any extra custom declarative aliases on this raw model.
                         for m in extra_aliased.get(raw_name, []):
                             _merge_named_alias_entry(new_models, m, fill_defaults=False)
 
                         raw_entry = copy.deepcopy(existing_by_key.get((raw_name, "")) or {"name": raw_name})
-                        raw_entry.setdefault("max-context-length", max_ctx)
+                        if is_primary:
+                            raw_entry.setdefault("max-context-length", max_ctx)
                         _merge_named_alias_entry(new_models, raw_entry, fill_defaults=True)
                     else:
                         for m in extra_aliased.get(raw_name, []):
                             _merge_named_alias_entry(new_models, m, fill_defaults=False)
                         raw_entry = copy.deepcopy(existing_by_key.get((raw_name, "")) or {"name": raw_name})
-                        if fam is not None:
+                        if fam is not None and is_primary:
                             raw_entry.setdefault("max-context-length", max_ctx)
                         _merge_named_alias_entry(new_models, raw_entry, fill_defaults=True)
                 entry["models"] = new_models

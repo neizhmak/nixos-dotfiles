@@ -583,5 +583,150 @@ class TestEasyCLIProxyAPIGeminiApiConsolidation(unittest.TestCase):
             self.assertTrue(any("/v1beta/models?pageSize=200" in u and h.get("x-goog-api-key") == "secret-key-1" for u, h in calls))
 
 
+    def test_merge_auto_pool_includes_acp_prefixed_models_with_thinking_levels(self):
+        existing = {
+            "api-keys": {
+                "openai-compatibility": [
+                    {
+                        "name": "ecpa-antigravity-acp",
+                        "base-url": "http://127.0.0.1:46397/v1",
+                        "disabled": False,
+                        "keys": [{"api-key": "acp-secret", "proxy-url": "direct"}],
+                        "models": [
+                            {"name": "acp/gemini-helium-low"},
+                            {"name": "acp/gemini-helium-medium"},
+                            {"name": "acp/gemini-helium-high"},
+                            {"name": "acp/gemini-helium-xhigh"},
+                            {"name": "acp/gemini-4-hydrogen-low"},
+                            {"name": "acp/gemini-4-hydrogen-high"},
+                        ],
+                    },
+                ]
+            },
+            "oauth": {"model-alias": {}, "settings": {}},
+        }
+        auto_pool_config = {
+            "enable": True,
+            "oauthChannels": ["aistudio2api"],
+            "compatProvider": "gemini-app2api",
+            "extraCompatProviders": [
+                {
+                    "name": "ecpa-antigravity-acp",
+                    "modelPrefix": "acp/",
+                    "stripThinkingSuffix": False,
+                    "thinkingLevels": ["low", "medium", "high"],
+                    "dedicatedAliasSuffix": None,
+                }
+            ],
+            "poolSuffix": "-pool",
+            "compatAliasSuffix": "-app2api",
+            "familyAppAliases": {"helium": "app"},
+            "maxContextLength": 1048576,
+            "minProviders": 2,
+        }
+        state = {
+            "providers": {
+                "aistudio2api": ["gemini-helium", "gemini-4-hydrogen", "gemini-5-xenon"],
+                "ecpa-antigravity-acp": [
+                    "acp/gemini-helium-low",
+                    "acp/gemini-helium-medium",
+                    "acp/gemini-helium-high",
+                    "acp/gemini-helium-xhigh",
+                    "acp/gemini-4-hydrogen-low",
+                    "acp/gemini-4-hydrogen-high",
+                    "acp/gemini-5-xenon-low",
+                    "acp/gemini-5-xenon-high",
+                    "acp/gemini-5-xenon-xhigh",
+                ],
+            }
+        }
+        out = self.rec.reconcile_yaml_data(
+            existing,
+            {"config-version": 8},
+            [],
+            {},
+            auto_pool_config=auto_pool_config,
+            auto_pool_state=state,
+        )
+        out2 = self.rec.reconcile_yaml_data(
+            out,
+            {"config-version": 8},
+            [],
+            {},
+            auto_pool_config=auto_pool_config,
+            auto_pool_state=state,
+        )
+        self.assertEqual(out, out2)
+
+        acp = out["api-keys"]["openai-compatibility"][0]
+        self.assertEqual(acp["keys"], [{"api-key": "acp-secret", "proxy-url": "direct"}])
+        by_key = {(m["name"], m.get("alias", "")): m for m in acp["models"]}
+        # Prefers -high over -xhigh/-medium/-low and skips dedicated selector aliases.
+        for name, alias, display in [
+            ("acp/gemini-helium-high", "gemini-helium-pool", "Gemini Helium"),
+            ("acp/gemini-4-hydrogen-high", "gemini-hydrogen-pool", "Gemini Hydrogen"),
+            ("acp/gemini-5-xenon-high", "gemini-xenon-pool", "Gemini Xenon"),
+        ]:
+            self.assertIn((name, alias), by_key)
+            entry = by_key[(name, alias)]
+            self.assertEqual(entry["display-name"], display)
+            self.assertTrue(entry["force-mapping"])
+            self.assertEqual(entry["max-context-length"], 1048576)
+            self.assertEqual(entry["thinking"], {"levels": ["low", "medium", "high"]})
+        # No alias on -low or -xhigh, and raw entries remain intact.
+        self.assertFalse(any(alias and name.endswith(("-low", "-xhigh")) for name, alias in by_key))
+        self.assertIn(("acp/gemini-helium-low", ""), by_key)
+        self.assertIn(("acp/gemini-helium-xhigh", ""), by_key)
+        # No extra dedicated alias created when dedicatedAliasSuffix is None.
+        self.assertFalse(any(alias and not alias.endswith("-pool") for _, alias in by_key))
+
+    def test_discover_providers_queries_extra_compat_and_skips_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            (data_dir / "cpa-core").mkdir(parents=True)
+            (data_dir / "cpa-core" / "config.yaml").write_text(
+                "api-keys:\n"
+                "  openai-compatibility:\n"
+                "    - name: gemini-app2api\n"
+                "      base-url: http://127.0.0.1:18989/v1\n"
+                "      keys: [{api-key: k-app}]\n"
+                "    - name: ecpa-antigravity-acp\n"
+                "      base-url: http://127.0.0.1:46397/v1\n"
+                "      disabled: false\n"
+                "      keys: [{api-key: k-acp}]\n"
+                "    - name: disabled-extra\n"
+                "      base-url: http://127.0.0.1:49999/v1\n"
+                "      disabled: true\n"
+                "      keys: [{api-key: k-off}]\n",
+                encoding="utf-8",
+            )
+            calls = []
+
+            def fake_fetch(url, headers, timeout):
+                calls.append((url, headers.get("Authorization")))
+                if "46397" in url:
+                    return {"data": [{"id": "acp/gemini-helium-high"}, {"id": "acp/gemini-helium-low"}]}
+                return {"data": [{"id": "gemini-helium"}]}
+
+            fetched, errors = self.ap.discover_providers(
+                data_dir=data_dir,
+                backend_core_port=18317,
+                oauth_channels=[],
+                compat_provider="gemini-app2api",
+                extra_compat_providers=["ecpa-antigravity-acp", "disabled-extra"],
+                fetcher=fake_fetch,
+            )
+            self.assertEqual(fetched["gemini-app2api"], ["gemini-helium"])
+            self.assertEqual(
+                fetched["ecpa-antigravity-acp"],
+                ["acp/gemini-helium-high", "acp/gemini-helium-low"],
+            )
+            self.assertNotIn("disabled-extra", fetched)
+            self.assertNotIn("gemini-app2api", errors)
+            self.assertNotIn("ecpa-antigravity-acp", errors)
+            self.assertNotIn("disabled-extra", errors)
+            self.assertEqual(len(calls), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
