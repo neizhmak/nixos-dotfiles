@@ -570,6 +570,19 @@ def merge_auto_pool_into_yaml(
                 prov_name = str(entry.get("name") or "")
                 spec = compat_specs.get(prov_name)
                 if spec is None:
+                    if prov_name == "ecpa-antigravity-acp" and isinstance(entry.get("models"), list):
+                        pool_alias_re = re.compile(rf"^gemini-[a-z0-9-]+{re.escape(pool_suffix)}$")
+                        cleaned = [
+                            m for m in entry["models"]
+                            if not (
+                                isinstance(m, dict)
+                                and m.get("force-mapping") is True
+                                and isinstance(m.get("alias"), str)
+                                and pool_alias_re.fullmatch(m["alias"])
+                            )
+                        ]
+                        if len(cleaned) != len(entry["models"]):
+                            entry["models"] = cleaned
                     continue
                 if not spec["isPrimary"] and entry.get("disabled") is True:
                     continue

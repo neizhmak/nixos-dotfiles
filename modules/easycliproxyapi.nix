@@ -268,6 +268,7 @@ let
       ECPA_PROXY_COOLDOWN_WAIT_MIN_SLEEP_MS = toString (ecfg.cooldownWait.minSleepSeconds * 1000);
       ECPA_PROXY_COOLDOWN_WAIT_MAX_SLEEP_MS = toString (ecfg.cooldownWait.maxSleepSeconds * 1000);
       ECPA_PROXY_COOLDOWN_WAIT_KEEPALIVE_MS = toString (ecfg.cooldownWait.keepaliveSeconds * 1000);
+      ECPA_PROXY_UPSTREAM_STREAM_502_RETRIES = toString ecfg.cooldownWait.upstreamStream502Retries;
     };
   };
 
@@ -620,16 +621,8 @@ in
             };
           };
         });
-        default = [
-          {
-            name = "ecpa-antigravity-acp";
-            modelPrefix = "acp/";
-            stripThinkingSuffix = false;
-            thinkingLevels = [ "low" "medium" "high" ];
-            dedicatedAliasSuffix = null;
-          }
-        ];
-        description = "Additional OpenAI-compatible providers pooled alongside oauthChannels and compatProvider.";
+        default = [];
+        description = "Additional OpenAI-compatible providers pooled alongside oauthChannels and compatProvider. Note: ecpa-antigravity-acp is excluded by default because its in-memory call_acp_* tool-call bridge rejects foreign call_* IDs from other pooled providers with HTTP 400.";
       };
       poolSuffix = lib.mkOption {
         type = lib.types.str;
@@ -769,6 +762,11 @@ in
         type = lib.types.int;
         default = 15;
         description = "Interval (seconds) for SSE ': waiting-for-quota' keepalive comments emitted to streaming clients during cooldown waits.";
+      };
+      upstreamStream502Retries = lib.mkOption {
+        type = lib.types.int;
+        default = 2;
+        description = "Maximum bounded retry attempts in the proxy when CLIProxyAPI converts a late upstream SSE error into HTTP 502 'upstream stream returned an error payload'.";
       };
     };
     webuiSettings = lib.mkOption {

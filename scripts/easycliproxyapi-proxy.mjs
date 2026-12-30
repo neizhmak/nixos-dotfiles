@@ -22,6 +22,8 @@ const COOLDOWN_WAIT_MAX_SLEEP_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT
 const COOLDOWN_WAIT_KEEPALIVE_MS = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_KEEPALIVE_MS || '15000', 10);
 const COOLDOWN_WAIT_MAX_BODY_BYTES = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_MAX_BODY_BYTES || String(64 * 1024 * 1024), 10);
 const COOLDOWN_WAIT_SSE_BOOTSTRAP_MAX_BYTES = parseInt(process.env.ECPA_PROXY_COOLDOWN_WAIT_SSE_BOOTSTRAP_MAX_BYTES || String(1024 * 1024), 10); // 1 MiB
+const COOLDOWN_WAIT_UPSTREAM_STREAM_502_RETRIES = parseInt(process.env.ECPA_PROXY_UPSTREAM_STREAM_502_RETRIES || '2', 10);
+const UPSTREAM_STREAM_502_RE = /upstream stream returned an error payload/i;
 
 function probeHttp(host, port, path, timeoutMs = 800) {
   return new Promise((resolve) => {
@@ -200,6 +202,11 @@ function isWaitablePool429(statusCode, rawHeaders, bodyText) {
   return true;
 }
 
+function isRetryableUpstreamStream502(statusCode, bodyText) {
+  if (statusCode !== 502) return false;
+  return UPSTREAM_STREAM_502_RE.test(String(bodyText || ''));
+}
+
 const SSE_BOOTSTRAP_EVENT_TYPES = new Set([
   'response.created',
   'response.in_progress',
@@ -370,7 +377,7 @@ function sleepAbortable(ms, isCancelled, onCancelRegister) {
   });
 }
 
-export { parseDurationPartsSec, parseCooldownWaitMs, isWaitablePool429, classifyBootstrapSseEvent };
+export { parseDurationPartsSec, parseCooldownWaitMs, isWaitablePool429, isRetryableUpstreamStream502, classifyBootstrapSseEvent };
 
 export function createEasyProxy({
   host = LISTEN_HOST,
@@ -389,6 +396,7 @@ export function createEasyProxy({
   cooldownWaitKeepaliveMs = COOLDOWN_WAIT_KEEPALIVE_MS,
   cooldownWaitMaxBodyBytes = COOLDOWN_WAIT_MAX_BODY_BYTES,
   cooldownWaitSseBootstrapMaxBytes = COOLDOWN_WAIT_SSE_BOOTSTRAP_MAX_BYTES,
+  cooldownWaitUpstreamStream502Retries = COOLDOWN_WAIT_UPSTREAM_STREAM_502_RETRIES,
 } = {}) {
   const coreAgent = new http.Agent({ keepAlive: true, maxSockets: 256, keepAliveMsecs: 15000 });
   const webAgent = new http.Agent({ keepAlive: true, maxSockets: 128, keepAliveMsecs: 15000 });
@@ -466,6 +474,7 @@ export function createEasyProxy({
     let bootstrapKeepaliveTimer = null;
     let sseKeepaliveStarted = false;
     let cooldownAttempts = 0;
+    let upstreamStream502Attempts = 0;
     let singleAcctInStreamAttempts = 0;
     let allCoolingInStreamAttempts = 0;
     const canWaitForCooldown = trackKind === 'core' && cooldownWaitEnabled && cooldownWaitMaxMs > 0 && isInferenceRequest(req.method, req.url);
@@ -655,6 +664,92 @@ export function createEasyProxy({
           // NOTE: CLIProxyAPI already exhausted all eligible providers/keys for this request
           // before emitting 429, so retrying after the cooldown window hits whichever provider
           // recovers first (and never pins to a single account).
+          if (
+            canWaitForCooldown
+            && outStatus === 502
+            && cooldownWaitUpstreamStream502Retries > 0
+            && !reqAborted
+            && !res.destroyed
+          ) {
+            const chunks = [];
+            proxyRes.on('data', (c) => chunks.push(c));
+            proxyRes.on('error', () => {
+              if (!reqAborted && !res.destroyed && !res.headersSent) {
+                res.writeHead(502, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Upstream 502 body read failed' }));
+              }
+              doneTracking();
+            });
+            proxyRes.on('end', async () => {
+              if (reqAborted || res.destroyed || settled) {
+                doneTracking();
+                return;
+              }
+              const bodyBuf = Buffer.concat(chunks);
+              const bodyText = bodyBuf.toString('utf8');
+              const elapsedMs = Date.now() - startTime;
+              const remainingBudgetMs = cooldownWaitMaxMs - elapsedMs;
+              const wantStream = sseKeepaliveStarted || (!bodyOverflow && detectClientWantsStream(req, Buffer.concat(bufferedChunks)));
+
+              if (activeUpstreamReq === proxyReq) activeUpstreamReq = null;
+              const retryable = (
+                reqEnded
+                && !bodyOverflow
+                && upstreamStream502Attempts < cooldownWaitUpstreamStream502Retries
+                && isRetryableUpstreamStream502(outStatus, bodyText)
+              );
+              if (retryable && remainingBudgetMs >= Math.min(cooldownWaitMinSleepMs, cooldownWaitMaxMs)) {
+                upstreamStream502Attempts++;
+                const computedSleepMs = Math.max(
+                  cooldownWaitMinSleepMs,
+                  Math.min(
+                    cooldownWaitMinSleepMs * (2 ** Math.min(Math.max(0, upstreamStream502Attempts - 1), 4)),
+                    cooldownWaitMaxSleepMs,
+                  ),
+                );
+                const sleepMs = Math.min(computedSleepMs, remainingBudgetMs);
+                if (sleepMs > 0) {
+                  if (wantStream) startSseKeepalive();
+                  setWaitingCooldown(true);
+                  const entry = activeCoreMap.get(reqId);
+                  if (entry) {
+                    entry.cooldownAttempts = cooldownAttempts + upstreamStream502Attempts;
+                    entry.nextRetryAt = Date.now() + sleepMs;
+                  }
+                  console.log(
+                    `[ecpa-proxy] upstream-stream 502 on ${req.url} ` +
+                    `(attempt=${upstreamStream502Attempts}/${cooldownWaitUpstreamStream502Retries}, ` +
+                    `wait=${Math.round(sleepMs / 1000)}s, elapsed=${Math.round(elapsedMs / 1000)}s/${Math.round(cooldownWaitMaxMs / 1000)}s, stream=${wantStream})`,
+                  );
+                  const ok = await sleepAbortable(sleepMs, () => reqAborted || res.destroyed || settled, (fn) => { cancelWait = fn; });
+                  setWaitingCooldown(false);
+                  if (!ok || reqAborted || res.destroyed || settled) {
+                    doneTracking();
+                    return;
+                  }
+                  attemptForward();
+                  return;
+                }
+              }
+
+              stopKeepalive();
+              if (sseKeepaliveStarted) {
+                try {
+                  res.end(buildSseErrorPayload(req.url, outStatus, bodyText));
+                } catch {}
+                doneTracking();
+                return;
+              }
+              const outHeaders = { ...proxyRes.headers };
+              delete outHeaders['content-length'];
+              delete outHeaders['transfer-encoding'];
+              res.writeHead(outStatus, outHeaders);
+              res.end(bodyBuf);
+              doneTracking();
+            });
+            return;
+          }
+
           if (canWaitForCooldown && outStatus === 429 && !reqAborted && !res.destroyed) {
             const chunks = [];
             proxyRes.on('data', (c) => chunks.push(c));

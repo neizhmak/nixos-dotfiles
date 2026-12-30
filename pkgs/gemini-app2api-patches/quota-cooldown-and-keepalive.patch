@@ -1,0 +1,243 @@
+diff -ruN a/src/gateway/pool.mjs b/src/gateway/pool.mjs
+--- a/src/gateway/pool.mjs	2026-12-30 21:52:34.146755607 +0000
++++ b/src/gateway/pool.mjs	2026-12-30 21:52:34.194087906 +0000
+@@ -85,6 +85,9 @@
+ const MIN_DEADLINE_HEADROOM_MS = 5000;
+ const QUOTA_FRESHNESS_MAX_AGE_MS = 30 * 60 * 1000;
+ const QUOTA_TOP_BAND_PERCENT = 5;
++export const DEFAULT_QUOTA_COOLDOWN_BASE_MS = 60_000;
++export const DEFAULT_QUOTA_COOLDOWN_MAX_MS = 300_000;
++export const DEFAULT_QUOTA_STRIKE_TTL_MS = 15 * 60_000;
+ 
+ function computeBackoffDelayMs(attemptIndex, scheduleMs, jitter, random = Math.random) {
+   const base = scheduleMs[Math.min(attemptIndex, scheduleMs.length - 1)] ?? 4000;
+@@ -215,6 +218,7 @@
+   #routingAccountIds;
+   #telemetry;
+   #pacing = new Map();
++  #quotaCooldowns = new Map();
+   #tierCursors = new Map();
+   #isAccountClearing;
+   constructor(accounts, {
+@@ -232,6 +236,9 @@
+     getDowngradeBackoffRetries = null,
+     downgradeBackoffScheduleMs = DEFAULT_DOWNGRADE_BACKOFF_SCHEDULE_MS,
+     downgradeBackoffJitter = DEFAULT_DOWNGRADE_BACKOFF_JITTER,
++    quotaCooldownBaseMs = DEFAULT_QUOTA_COOLDOWN_BASE_MS,
++    quotaCooldownMaxMs = DEFAULT_QUOTA_COOLDOWN_MAX_MS,
++    quotaStrikeTtlMs = DEFAULT_QUOTA_STRIKE_TTL_MS,
+     random = Math.random,
+     routingAccountIds = null, isAccountClearing = null, onFailover = () => {}, onCapacityChange = () => {},
+   } = {}) {
+@@ -260,6 +267,15 @@
+     this.downgradeBackoffJitter = Number.isFinite(downgradeBackoffJitter) && downgradeBackoffJitter >= 0
+       ? downgradeBackoffJitter
+       : DEFAULT_DOWNGRADE_BACKOFF_JITTER;
++    this.quotaCooldownBaseMs = Number.isFinite(quotaCooldownBaseMs) && quotaCooldownBaseMs >= 0
++      ? quotaCooldownBaseMs
++      : DEFAULT_QUOTA_COOLDOWN_BASE_MS;
++    this.quotaCooldownMaxMs = Number.isFinite(quotaCooldownMaxMs) && quotaCooldownMaxMs >= this.quotaCooldownBaseMs
++      ? quotaCooldownMaxMs
++      : Math.max(this.quotaCooldownBaseMs, DEFAULT_QUOTA_COOLDOWN_MAX_MS);
++    this.quotaStrikeTtlMs = Number.isFinite(quotaStrikeTtlMs) && quotaStrikeTtlMs >= 0
++      ? quotaStrikeTtlMs
++      : DEFAULT_QUOTA_STRIKE_TTL_MS;
+     this.random = random;
+     this.onFailover = onFailover;
+     this.onCapacityChange = onCapacityChange;
+@@ -334,7 +350,109 @@
+   #pacingKey(accountId, model) {
+     return `${accountId}\0${canonicalModel(model)}`;
+   }
++  #getQuotaCooldown(accountId, model, now = this.now()) {
++    if (this.#quotaCooldowns.size === 0) return null;
++    const key = this.#pacingKey(accountId, model);
++    const entry = this.#quotaCooldowns.get(key);
++    if (!entry) return null;
++    if (now >= entry.expiresAt) {
++      if (entry.timer) clearTimeout(entry.timer);
++      if (entry.gcTimer) clearTimeout(entry.gcTimer);
++      this.#quotaCooldowns.delete(key);
++      return null;
++    }
++    if (now >= entry.until) {
++      if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
++      return null;
++    }
++    return entry;
++  }
++  #setQuotaCooldown(accountId, model, error) {
++    if (this.quotaCooldownBaseMs <= 0) return;
++    const key = this.#pacingKey(accountId, model);
++    const now = this.now();
++    let prev = this.#quotaCooldowns.get(key);
++    if (prev && now >= prev.expiresAt) {
++      if (prev.timer) clearTimeout(prev.timer);
++      if (prev.gcTimer) clearTimeout(prev.gcTimer);
++      this.#quotaCooldowns.delete(key);
++      prev = null;
++    }
++    if (prev && now < prev.until) {
++      prev.errorCode = typeof error?.code === "string" && error.code ? error.code : prev.errorCode;
++      return;
++    }
++    const strikes = prev ? Math.min(prev.strikes + 1, 8) : 1;
++    const computedMs = Math.min(
++      this.quotaCooldownMaxMs,
++      Math.round(this.quotaCooldownBaseMs * (2 ** Math.min(strikes - 1, 4))),
++    );
++    const until = now + computedMs;
++    const strikeTtlMs = Math.max(this.quotaStrikeTtlMs, this.quotaCooldownMaxMs * 3);
++    const expiresAt = until + strikeTtlMs;
++    if (prev?.timer) clearTimeout(prev.timer);
++    if (prev?.gcTimer) clearTimeout(prev.gcTimer);
++    const entry = {
++      until,
++      expiresAt,
++      strikes,
++      errorCode: typeof error?.code === "string" && error.code ? error.code : "NATIVE_QUOTA_INSUFFICIENT",
++      timer: null,
++      gcTimer: null,
++    };
++    entry.timer = setTimeout(() => {
++      if (this.#quotaCooldowns.get(key) === entry) {
++        entry.timer = null;
++        this.onCapacityChange();
++      }
++    }, computedMs);
++    entry.timer.unref?.();
++    if (strikeTtlMs > 0) {
++      entry.gcTimer = setTimeout(() => {
++        if (this.#quotaCooldowns.get(key) === entry && this.now() >= entry.expiresAt) {
++          this.#quotaCooldowns.delete(key);
++        }
++      }, computedMs + strikeTtlMs);
++      entry.gcTimer.unref?.();
++    }
++    this.#quotaCooldowns.set(key, entry);
++  }
++  #clearQuotaCooldown(accountId, model) {
++    if (this.#quotaCooldowns.size === 0) return;
++    const key = this.#pacingKey(accountId, model);
++    const entry = this.#quotaCooldowns.get(key);
++    if (!entry) return;
++    if (entry.timer) clearTimeout(entry.timer);
++    if (entry.gcTimer) clearTimeout(entry.gcTimer);
++    this.#quotaCooldowns.delete(key);
++  }
++  #quotaCooldownFault(model, eligibility = undefined) {
++    if (this.#quotaCooldowns.size === 0) return null;
++    const now = this.now();
++    const eligible = this.accounts.list().filter(a => this.#isStructurallyEligible(a, model, eligibility));
++    if (!eligible.length) return null;
++    const excludeClearing = eligibility?.excludeClearing !== false;
++    let earliest = null;
++    let sawCooled = false;
++    for (const a of eligible) {
++      if (excludeClearing && this.#isAccountClearing(a.id)) continue;
++      const cd = this.#getQuotaCooldown(a.id, model, now);
++      if (!cd) return null;
++      sawCooled = true;
++      if (!earliest || cd.until < earliest.until) earliest = cd;
++    }
++    if (!sawCooled || !earliest) return null;
++    const retryAfterSeconds = Math.max(1, Math.min(300, Math.ceil((earliest.until - now) / 1000)));
++    return Object.assign(fault(earliest.errorCode || "NATIVE_QUOTA_INSUFFICIENT", 429), { retryAfterSeconds });
++  }
++  #quotaRetryAfterSeconds(model, eligibility = undefined) {
++    const cdFault = this.#quotaCooldownFault(model, eligibility);
++    if (cdFault?.retryAfterSeconds) return cdFault.retryAfterSeconds;
++    const baseSec = Math.ceil(this.quotaCooldownBaseMs / 1000);
++    return baseSec > 0 ? Math.min(300, baseSec) : null;
++  }
+   #isPaced(accountId, model, now = this.now()) {
++    if (this.#getQuotaCooldown(accountId, model, now)) return true;
+     if (this.#pacing.size === 0) return false;
+     const key = this.#pacingKey(accountId, model);
+     const entry = this.#pacing.get(key);
+@@ -371,10 +489,22 @@
+         this.#pacing.delete(key);
+       }
+     }
++    for (const [key, entry] of this.#quotaCooldowns) {
++      if (key.startsWith(prefix)) {
++        if (entry.timer) clearTimeout(entry.timer);
++        if (entry.gcTimer) clearTimeout(entry.gcTimer);
++        this.#quotaCooldowns.delete(key);
++      }
++    }
+   }
+   close() {
+     for (const entry of this.#pacing.values()) clearTimeout(entry.timer);
+     this.#pacing.clear();
++    for (const entry of this.#quotaCooldowns.values()) {
++      if (entry.timer) clearTimeout(entry.timer);
++      if (entry.gcTimer) clearTimeout(entry.gcTimer);
++    }
++    this.#quotaCooldowns.clear();
+   }
+   #isStructurallyEligible(account, model, { excludeConfirmedFree = false, requireConfirmedHighResImageTier = false, publishedModel = null } = {}) {
+     return (
+@@ -433,6 +563,8 @@
+           return fault("ACCOUNT_CLEAR_IN_PROGRESS", 503);
+         }
+       }
++      const cdFault = this.#quotaCooldownFault(canonical, eligibility);
++      if (cdFault) return cdFault;
+     }
+     return fault("NO_AVAILABLE_ACCOUNTS", 503);
+   }
+@@ -814,6 +946,7 @@
+             ...(effectivePreferTierOrder === 'high_first' && subscriptionPolicy(account).skipImageUpscale ? { skipImageUpscale: true } : {}),
+             failover: previous !== null, failoverReason: previous?.reason ?? null, recoveryCode: formatRecoveryCode, recoveryReason: formatRecoveryReason });
+           stat.successes++;
++          this.#clearQuotaCooldown(account.id, model);
+           this.#telemetry.succeed(account.id, model, result);
+           outcome = { accountId: account.id, model, lastFailure: null };
+           session.turns++;
+@@ -830,6 +963,7 @@
+           }
+           const kind = classifyFailure(error);
+           if (kind === "auth") this.accounts.invalidate?.(account.id);
++          if (kind === "quota") this.#setQuotaCooldown(account.id, model, error);
+           const rawAutomaticKind = this.allowAutomaticRecovery ? automaticRecoveryKind(error, model) : null;
+           const recoveryKind = rawAutomaticKind ?? kind;
+           const promptTriggeredToolRejection = isTextChatUnsupportedNativeToolError(error);
+@@ -869,6 +1003,10 @@
+           );
+           if (decision.action === 'stop') {
+             quotaFailures += decision.quotaFailuresDelta ?? 0;
++            if (kind === "quota" && !(Number.isInteger(error?.retryAfterSeconds) && error.retryAfterSeconds > 0)) {
++              const retryAfterSeconds = this.#quotaRetryAfterSeconds(model, eligibility);
++              if (retryAfterSeconds) error.retryAfterSeconds = retryAfterSeconds;
++            }
+             throw error;
+           }
+           if (decision.action === 'retry_same' && decision.isDowngradeBackoff) {
+diff -ruN a/src/gateway-server.mjs b/src/gateway-server.mjs
+--- a/src/gateway-server.mjs	2026-12-30 21:52:34.149777924 +0000
++++ b/src/gateway-server.mjs	2026-12-30 21:52:34.194337885 +0000
+@@ -63,6 +63,15 @@
+   const emptyResponseFailoverDefault = parseEmptyResponseFailoverEnv(process.env.GATEWAY_EMPTY_RESPONSE_FAILOVER);
+   const automaticRecoveryDefault = parseAutomaticRecoveryEnv(process.env.GATEWAY_AUTOMATIC_RECOVERY);
+   const chatStreamThoughtsDefault = parseChatStreamThoughtsEnv(process.env.GATEWAY_CHAT_STREAM_THOUGHTS);
++  const rawKeepaliveHeadersDelayMs = process.env.GATEWAY_KEEPALIVE_HEADERS_DELAY_MS;
++  let keepaliveHeadersDelayMs = undefined;
++  if (rawKeepaliveHeadersDelayMs !== undefined && rawKeepaliveHeadersDelayMs !== "") {
++    const parsedKeepalive = Number(rawKeepaliveHeadersDelayMs);
++    if (!Number.isSafeInteger(parsedKeepalive) || parsedKeepalive < 0 || parsedKeepalive > 600000) {
++      throw fault("INVALID_KEEPALIVE_HEADERS_DELAY_MS");
++    }
++    keepaliveHeadersDelayMs = parsedKeepalive;
++  }
+   const nativeSearchMaxPromptBytes = resolveNativeSearchMaxPromptBytes(process.env.GATEWAY_NATIVE_SEARCH_MAX_PROMPT_BYTES);
+   const toolLimits = resolvePromptToolLimitsEnv(process.env);
+   store = new StateStore({
+@@ -154,6 +163,7 @@
+     probeHosts,
+     callbackPort,
+     callbackHost,
++    ...(keepaliveHeadersDelayMs === undefined ? {} : { keepaliveHeadersDelayMs }),
+     nativeSearchMaxPromptBytes,
+     chatStreamThoughts: chatStreamThoughtsDefault,
+     prefixCacheLimits,

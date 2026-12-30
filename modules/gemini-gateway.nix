@@ -64,6 +64,11 @@ in {
       default = "/home/${cfg.user}/.gemini-app2api";
       description = "State directory for gemini-app2api gateway.";
     };
+    keepaliveHeadersDelayMs = lib.mkOption {
+      type = lib.types.int;
+      default = 240000;
+      description = "Delay (ms) before emitting early SSE 200 keepalive headers so late NATIVE_QUOTA_* failures return real HTTP 429 with Retry-After instead of 200->502.";
+    };
     proxyUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -177,6 +182,7 @@ in {
           "GATEWAY_QUOTA_FAILOVER=1"
           "GATEWAY_EMPTY_RESPONSE_FAILOVER=1"
           "GATEWAY_PREFIX_CACHE=1"
+          "GATEWAY_KEEPALIVE_HEADERS_DELAY_MS=${toString gcfg.keepaliveHeadersDelayMs}"
         ] ++ lib.optionals (gcfg.proxyUrl != null) [
           "HTTPS_PROXY=${gcfg.proxyUrl}"
           "HTTP_PROXY=${gcfg.proxyUrl}"

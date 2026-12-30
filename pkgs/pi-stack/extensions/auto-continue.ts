@@ -87,6 +87,8 @@ const HARD_PERMANENT_FAILURE_PATTERNS = [
   // Balancer already waited its full cooldown budget; surface error instead of multiplying waits
   "\\bcooldown wait budget exhausted\\b",
   "\\bis not available on the Google AI Ultra plan\\b",
+  // Stateful ACP bridge lost or rejected a tool-call ID; retrying the same turn will always return 400
+  "\\bunknown or expired acp tool call\\b",
   // Explicit cancellation
   "\\baborted\\b",
   "\\bcancell?ed\\b",
@@ -114,14 +116,17 @@ const TRANSIENT_FAILURE = new RegExp(
     "\\bNATIVE_IMAGE_UPLOAD_RESET\\b",
     "\\bNO_PROVIDER_AVAILABLE\\b",
     "\\bGATEWAY_BUSY\\b",
+    "\\bINVALID_TOOL_JSON\\b",
     "\\bserver_busy\\b",
     "\\bservers are currently busy\\b",
     "\\bmodel is at capacity\\b",
+    "\\bexperiencing high demand\\b",
     "\\badmission ceiling\\b",
     "\\bunable to forward upstream\\b",
     "\\bexceeded request buffer limit\\b",
     // Stream & SSE drops (also covered by pi-cliproxyapi-provider, duplicated for load-order safety)
     "\\bclosed network connection\\b",
+    "\\bunexpected EOF\\b",
     "\\bstream closed before response\\.completed\\b",
     "\\bstream disconnected before completion\\b",
     "\\binvalid SSE data JSON\\b",

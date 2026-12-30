@@ -7,14 +7,18 @@
 
 stdenv.mkDerivation rec {
   pname = "gemini-app2api";
-  version = "1.21.0";
+  version = "1.23.0";
 
   src = fetchFromGitHub {
     owner = "ShawTim";
     repo = "gemini-app2api";
     rev = "v${version}";
-    hash = "sha256-XyaI7/M5kMBF5V7SNptCfsSQ0F8sWdHi38ft0KFX+4o=";
+    hash = "sha256-9S5eq7+qkCliTnCOE86q23zQ1ttEfwTQwBFnrGiY3kQ=";
   };
+
+  patches = [
+    ./gemini-app2api-patches/quota-cooldown-and-keepalive.patch
+  ];
 
   postPatch = ''
     substituteInPlace src/openai-contract.mjs \

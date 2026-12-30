@@ -727,6 +727,72 @@ class TestEasyCLIProxyAPIGeminiApiConsolidation(unittest.TestCase):
             self.assertNotIn("disabled-extra", errors)
             self.assertEqual(len(calls), 2)
 
+    def test_reconcile_strips_stale_pool_aliases_from_unpooled_acp_provider(self):
+        existing = {
+            "api-keys": {
+                "openai-compatibility": [
+                    {
+                        "name": "ecpa-antigravity-acp",
+                        "base-url": "http://127.0.0.1:46397/v1",
+                        "disabled": False,
+                        "keys": [{"api-key": "acp-secret", "proxy-url": "direct"}],
+                        "models": [
+                            {
+                                "name": "acp/gemini-helium-high",
+                                "alias": "gemini-helium-pool",
+                                "display-name": "Gemini Helium",
+                                "force-mapping": True,
+                                "max-context-length": 1048576,
+                            },
+                            {"name": "acp/gemini-helium-high"},
+                            {
+                                "name": "acp/gemini-4-hydrogen-high",
+                                "alias": "gemini-hydrogen-pool",
+                                "display-name": "Gemini Hydrogen",
+                                "force-mapping": True,
+                                "max-context-length": 1048576,
+                            },
+                            {"name": "acp/gemini-4-hydrogen-high"},
+                            {
+                                "name": "acp/gemini-helium-low",
+                                "alias": "my-custom-acp",
+                                "force-mapping": True,
+                            },
+                        ],
+                    }
+                ]
+            },
+            "oauth": {"model-alias": {}, "settings": {}},
+        }
+        auto_pool_config = {
+            "enable": True,
+            "oauthChannels": ["aistudio2api"],
+            "compatProvider": "gemini-app2api",
+            "extraCompatProviders": [],
+            "poolSuffix": "-pool",
+            "compatAliasSuffix": "-app2api",
+            "familyAppAliases": {"helium": "app"},
+            "maxContextLength": 1048576,
+            "minProviders": 2,
+        }
+        out = self.rec.reconcile_yaml_data(
+            existing,
+            {"config-version": 8},
+            [],
+            {},
+            auto_pool_config=auto_pool_config,
+            auto_pool_state={"providers": {"aistudio2api": ["gemini-helium"]}},
+        )
+        acp_models = out["api-keys"]["openai-compatibility"][0]["models"]
+        self.assertEqual(
+            acp_models,
+            [
+                {"name": "acp/gemini-helium-high"},
+                {"name": "acp/gemini-4-hydrogen-high"},
+                {"name": "acp/gemini-helium-low", "alias": "my-custom-acp", "force-mapping": True},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -599,6 +599,111 @@ class EasyCLIProxyApiProxyTests(unittest.TestCase):
         res = subprocess.run([NODE_BIN, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
 
+    def test_cooldown_wait_retries_upstream_stream_502_with_bounded_cap(self):
+        script = (ROOT / "scripts" / "easycliproxyapi-proxy.mjs").as_uri()
+        js = f"""
+        import assert from 'node:assert/strict';
+        import http from 'node:http';
+        import {{ createEasyProxy, isRetryableUpstreamStream502 }} from {json.dumps(script)};
+
+        assert.equal(isRetryableUpstreamStream502(502, '{{"error":"upstream stream returned an error payload"}}'), true);
+        assert.equal(isRetryableUpstreamStream502(502, 'Bad Gateway'), false);
+        assert.equal(isRetryableUpstreamStream502(500, 'upstream stream returned an error payload'), false);
+
+        const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(srv.address().port)));
+        const closeSrv = (srv) => new Promise((r) => srv.close(() => r()));
+
+        let mode = 'recover_on_3';
+        let calls = 0;
+
+        const core = http.createServer((req, res) => {{
+          req.resume();
+          req.on('end', () => {{
+            calls++;
+            if (mode === 'recover_on_3' && calls <= 2) {{
+              res.writeHead(502, {{ 'Content-Type': 'application/json' }});
+              res.end(JSON.stringify({{ error: {{ message: 'upstream stream returned an error payload' }} }}));
+              return;
+            }}
+            if (mode === 'always_502') {{
+              res.writeHead(502, {{ 'Content-Type': 'application/json' }});
+              res.end(JSON.stringify({{ error: {{ message: 'upstream stream returned an error payload' }} }}));
+              return;
+            }}
+            if (mode === 'plain_502') {{
+              res.writeHead(502, {{ 'Content-Type': 'application/json' }});
+              res.end(JSON.stringify({{ error: {{ message: 'Bad Gateway' }} }}));
+              return;
+            }}
+            res.writeHead(200, {{ 'Content-Type': 'text/event-stream' }});
+            res.end('event: response.completed\\ndata: {{"type":"response.completed"}}\\n\\n');
+          }});
+        }});
+        const web = http.createServer((_, res) => {{ res.writeHead(200); res.end('ok'); }});
+
+        const coreTargetPort = await listen(core);
+        const webTargetPort = await listen(web);
+        const proxy = createEasyProxy({{
+          coreListenPort: 0,
+          coreTargetPort,
+          webListenPort: 0,
+          webTargetPort,
+          controlListenPort: 0,
+          cooldownWaitEnabled: true,
+          cooldownWaitMaxMs: 2000,
+          cooldownWaitMinSleepMs: 30,
+          cooldownWaitMaxSleepMs: 60,
+          cooldownWaitKeepaliveMs: 20,
+          cooldownWaitUpstreamStream502Retries: 2,
+        }});
+        const ports = await proxy.listen({{ reusePort: false }});
+
+        const post = (path, payload) => new Promise((resolve, reject) => {{
+          const data = JSON.stringify(payload);
+          const r = http.request({{
+            host: '127.0.0.1', port: ports.corePort, path, method: 'POST',
+            headers: {{ 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }},
+          }}, (res) => {{
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve({{ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }}));
+          }});
+          r.on('error', reject);
+          r.end(data);
+        }});
+
+        try {{
+          // 1. Two 502 upstream-stream errors then 200 SSE recovers seamlessly
+          mode = 'recover_on_3';
+          calls = 0;
+          const r1 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r1.status, 200);
+          assert.equal(calls, 3);
+          assert.ok(r1.body.includes(': waiting-for-quota'), r1.body);
+          assert.ok(r1.body.includes('event: response.completed'), r1.body);
+
+          // 2. Repeated 502 upstream-stream errors stop after 2 retries (3 total calls)
+          mode = 'always_502';
+          calls = 0;
+          const r2 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r2.status, 200);
+          assert.equal(calls, 3);
+          assert.ok(r2.body.includes('upstream stream returned an error payload'), r2.body);
+
+          // 3. Unrelated 502 is NOT retried
+          mode = 'plain_502';
+          calls = 0;
+          const r3 = await post('/backend-api/codex/responses', {{ model: 'gemini-helium-pool', stream: true }});
+          assert.equal(r3.status, 502);
+          assert.equal(calls, 1);
+        }} finally {{
+          proxy.close();
+          await Promise.all([closeSrv(core), closeSrv(web)]);
+        }}
+        """
+        res = subprocess.run([NODE_BIN, "--input-type=module", "-e", js], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+
 
 import importlib.util
 import tempfile
