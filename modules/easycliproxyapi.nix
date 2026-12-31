@@ -621,8 +621,16 @@ in
             };
           };
         });
-        default = [];
-        description = "Additional OpenAI-compatible providers pooled alongside oauthChannels and compatProvider. Note: ecpa-antigravity-acp is excluded by default because its in-memory call_acp_* tool-call bridge rejects foreign call_* IDs from other pooled providers with HTTP 400.";
+        default = [
+          {
+            name = "ecpa-antigravity-acp";
+            modelPrefix = "acp/";
+            stripThinkingSuffix = false;
+            thinkingLevels = [ "low" "medium" "high" ];
+            dedicatedAliasSuffix = null;
+          }
+        ];
+        description = "Additional OpenAI-compatible providers pooled alongside oauthChannels and compatProvider. ecpa-antigravity-acp is safe to pool with the cliproxyapi-core acp-tool-transition-guard patch.";
       };
       poolSuffix = lib.mkOption {
         type = lib.types.str;

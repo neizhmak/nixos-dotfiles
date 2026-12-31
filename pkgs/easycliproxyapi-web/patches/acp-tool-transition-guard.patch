@@ -1,0 +1,643 @@
+--- a/internal/runtime/executor/openai_compat_executor.go
++++ b/internal/runtime/executor/openai_compat_executor.go
+@@ -187,22 +187,34 @@
+ 	}
+ 	url := strings.TrimSuffix(baseURL, "/") + endpoint
+ 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
++	acpCompat := endpoint == "/chat/completions" && isECPAAntigravityACPProvider(compat, auth, e.Identifier())
++	acpTailNoteAppended := false
++	if acpCompat {
++		_, acpTailNoteAppended = normalizeACPToolTransitionDoc(doc)
++	}
+ 	translated = doc.Bytes()
+ 	reporter.SetTranslatedReasoningEffort(translated, to.String())
+-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
+-	if err != nil {
+-		return resp, err
+-	}
+-	httpReq.Header.Set("Content-Type", "application/json")
+-	if apiKey != "" {
+-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+-	}
+-	ensureOpenAICompatUserAgent(httpReq, opts.Headers)
+ 	var attrs map[string]string
+ 	if auth != nil {
+ 		attrs = auth.Attributes
+ 	}
+-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
++	buildHTTPReq := func(payload []byte) (*http.Request, error) {
++		reqItem, errNew := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
++		if errNew != nil {
++			return nil, errNew
++		}
++		reqItem.Header.Set("Content-Type", "application/json")
++		if apiKey != "" {
++			reqItem.Header.Set("Authorization", "Bearer "+apiKey)
++		}
++		ensureOpenAICompatUserAgent(reqItem, opts.Headers)
++		util.ApplyCustomHeadersFromAttrs(reqItem, attrs, opts.Headers)
++		return reqItem, nil
++	}
++	httpReq, err := buildHTTPReq(translated)
++	if err != nil {
++		return resp, err
++	}
+ 	var authID, authLabel, authType, authValue string
+ 	if auth != nil {
+ 		authID = auth.ID
+@@ -228,6 +240,24 @@
+ 		helps.RecordAPIResponseError(ctx, e.cfg, err)
+ 		return resp, err
+ 	}
++	if acpCompat && !acpTailNoteAppended && httpResp.StatusCode == http.StatusBadRequest {
++		nextResp, preReadBody, preReadErr, retried, errRetry := e.maybeRetryACPToolTransition(ctx, auth, httpClient, doc, url, buildHTTPReq, httpResp)
++		if errRetry != nil {
++			return resp, errRetry
++		}
++		if !retried {
++			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
++			helps.AppendAPIResponseChunk(ctx, e.cfg, preReadBody)
++			if preReadErr != nil {
++				helps.RecordAPIResponseError(ctx, e.cfg, preReadErr)
++			}
++			helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), preReadBody))
++			err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, preReadBody)
++			return resp, err
++		}
++		httpResp = nextResp
++		translated = doc.Bytes()
++	}
+ 	defer func() {
+ 		if errClose := httpResp.Body.Close(); errClose != nil {
+ 			log.Errorf("openai compat executor: close response body error: %v", errClose)
+@@ -439,24 +469,36 @@
+ 
+ 	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
+ 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
++	acpCompat := isECPAAntigravityACPProvider(compat, auth, e.Identifier())
++	acpTailNoteAppended := false
++	if acpCompat {
++		_, acpTailNoteAppended = normalizeACPToolTransitionDoc(doc)
++	}
+ 	translated = doc.Bytes()
+ 	reporter.SetTranslatedReasoningEffort(translated, to.String())
+-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
+-	if err != nil {
+-		return nil, err
+-	}
+-	httpReq.Header.Set("Content-Type", "application/json")
+-	if apiKey != "" {
+-		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+-	}
+-	ensureOpenAICompatUserAgent(httpReq, opts.Headers)
+ 	var attrs map[string]string
+ 	if auth != nil {
+ 		attrs = auth.Attributes
+ 	}
+-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
+-	httpReq.Header.Set("Accept", "text/event-stream")
+-	httpReq.Header.Set("Cache-Control", "no-cache")
++	buildHTTPReq := func(payload []byte) (*http.Request, error) {
++		reqItem, errNew := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
++		if errNew != nil {
++			return nil, errNew
++		}
++		reqItem.Header.Set("Content-Type", "application/json")
++		if apiKey != "" {
++			reqItem.Header.Set("Authorization", "Bearer "+apiKey)
++		}
++		ensureOpenAICompatUserAgent(reqItem, opts.Headers)
++		util.ApplyCustomHeadersFromAttrs(reqItem, attrs, opts.Headers)
++		reqItem.Header.Set("Accept", "text/event-stream")
++		reqItem.Header.Set("Cache-Control", "no-cache")
++		return reqItem, nil
++	}
++	httpReq, err := buildHTTPReq(translated)
++	if err != nil {
++		return nil, err
++	}
+ 	var authID, authLabel, authType, authValue string
+ 	if auth != nil {
+ 		authID = auth.ID
+@@ -483,6 +525,24 @@
+ 		helps.RecordAPIResponseError(ctx, e.cfg, err)
+ 		return nil, err
+ 	}
++	if acpCompat && !acpTailNoteAppended && httpResp.StatusCode == http.StatusBadRequest {
++		nextResp, preReadBody, preReadErr, retried, errRetry := e.maybeRetryACPToolTransition(ctx, auth, httpClient, doc, url, buildHTTPReq, httpResp)
++		if errRetry != nil {
++			return nil, errRetry
++		}
++		if !retried {
++			helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
++			helps.AppendAPIResponseChunk(ctx, e.cfg, preReadBody)
++			if preReadErr != nil {
++				helps.RecordAPIResponseError(ctx, e.cfg, preReadErr)
++			}
++			helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), preReadBody))
++			err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, preReadBody)
++			return nil, err
++		}
++		httpResp = nextResp
++		translated = doc.Bytes()
++	}
+ 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+ 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+ 		b, errRead := io.ReadAll(httpResp.Body)
+--- a/internal/runtime/executor/openai_compat_acp_transition.go
++++ b/internal/runtime/executor/openai_compat_acp_transition.go
+@@ -0,0 +1,234 @@
++package executor
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"strings"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	ecpaAntigravityACPProviderName = "ecpa-antigravity-acp"
++	acpToolCallIDPrefix            = "call_acp_"
++	acpTransitionUserMessageJSON   = `{"role":"user","content":"The tool result(s) above were already produced by the preceding step. Continue the task using those result(s)."}`
++)
++
++func isECPAAntigravityACPProvider(compat *config.OpenAICompatibility, auth *cliproxyauth.Auth, executorID string) bool {
++	if compat != nil && strings.EqualFold(strings.TrimSpace(compat.Name), ecpaAntigravityACPProviderName) {
++		return true
++	}
++	if auth != nil {
++		if auth.Attributes != nil {
++			if strings.EqualFold(strings.TrimSpace(auth.Attributes["compat_name"]), ecpaAntigravityACPProviderName) ||
++				strings.EqualFold(strings.TrimSpace(auth.Attributes["provider_key"]), ecpaAntigravityACPProviderName) {
++				return true
++			}
++		}
++		if strings.EqualFold(strings.TrimSpace(auth.Provider), ecpaAntigravityACPProviderName) {
++			return true
++		}
++	}
++	return strings.EqualFold(strings.TrimSpace(executorID), ecpaAntigravityACPProviderName)
++}
++
++func assistantHasACPToolCall(msg ojson.Result) bool {
++	toolCalls := msg.Get("tool_calls")
++	if !toolCalls.Exists() || !toolCalls.IsArray() {
++		return false
++	}
++	found := false
++	toolCalls.ForEach(func(_, tc ojson.Result) bool {
++		id := strings.TrimSpace(tc.Get("id").String())
++		if strings.HasPrefix(id, acpToolCallIDPrefix) {
++			found = true
++			return false
++		}
++		return true
++	})
++	return found
++}
++
++// normalizeACPToolTransitionDoc prepares OpenAI Chat Completions messages for the
++// stateful EasyCLIProxyAPI-web Antigravity ACP bridge (ecpa-antigravity-acp) when a
++// pooled request switches from another provider into ACP within a pending tool turn:
++//  1. Within the trailing assistant/tool segment (after the last non-assistant/tool
++//     message), re-inserts the synthetic user transition note between a contiguous
++//     tool block containing foreign (non-call_acp_*) IDs and a following assistant
++//     message carrying call_acp_* tool calls, preserving live ACP continuation.
++//  2. If the message list ends with a contiguous tool block containing any non-empty
++//     non-call_acp_* tool_call_id, appends the synthetic user transition note at the
++//     tail so ACP accepts the foreign tool results without HTTP 400.
++//
++// It returns (modified, tailNoteAppended).
++func normalizeACPToolTransitionDoc(doc *ojson.Doc) (bool, bool) {
++	if doc == nil || doc.Len() == 0 {
++		return false, false
++	}
++	messages := doc.Get("messages")
++	if !messages.Exists() || !messages.IsArray() {
++		return false, false
++	}
++	msgs := messages.Array()
++	if len(msgs) == 0 {
++		return false, false
++	}
++
++	turnStart := len(msgs)
++	for turnStart > 0 {
++		role := strings.TrimSpace(msgs[turnStart-1].Get("role").String())
++		if role != "tool" && role != "assistant" {
++			break
++		}
++		turnStart--
++	}
++	if turnStart >= len(msgs) {
++		return false, false
++	}
++
++	outItems := make([][]byte, 0, len(msgs)+2)
++	for i := 0; i < turnStart; i++ {
++		outItems = append(outItems, []byte(msgs[i].Raw))
++	}
++
++	modified := false
++	tailNoteAppended := false
++	inToolBlock := false
++	toolBlockHasForeign := false
++	toolBlockHasEmpty := false
++
++	for i := turnStart; i < len(msgs); i++ {
++		msg := msgs[i]
++		role := strings.TrimSpace(msg.Get("role").String())
++		switch role {
++		case "tool":
++			cid := strings.TrimSpace(msg.Get("tool_call_id").String())
++			if cid == "" {
++				toolBlockHasEmpty = true
++			} else if !strings.HasPrefix(cid, acpToolCallIDPrefix) {
++				toolBlockHasForeign = true
++			}
++			inToolBlock = true
++		case "assistant":
++			if inToolBlock && toolBlockHasForeign && !toolBlockHasEmpty && assistantHasACPToolCall(msg) {
++				outItems = append(outItems, []byte(acpTransitionUserMessageJSON))
++				modified = true
++			}
++			inToolBlock = false
++			toolBlockHasForeign = false
++			toolBlockHasEmpty = false
++		}
++		outItems = append(outItems, []byte(msg.Raw))
++	}
++
++	if inToolBlock && toolBlockHasForeign && !toolBlockHasEmpty {
++		outItems = append(outItems, []byte(acpTransitionUserMessageJSON))
++		modified = true
++		tailNoteAppended = true
++	}
++
++	if !modified {
++		return false, false
++	}
++	if errSet := doc.SetRawBytes("messages", helps.JoinRawJSONArray(outItems)); errSet != nil {
++		return false, false
++	}
++	return true, tailNoteAppended
++}
++
++func hasTrailingACPToolMessage(doc *ojson.Doc) bool {
++	if doc == nil || doc.Len() == 0 {
++		return false
++	}
++	messages := doc.Get("messages")
++	if !messages.Exists() || !messages.IsArray() {
++		return false
++	}
++	msgs := messages.Array()
++	if len(msgs) == 0 {
++		return false
++	}
++	last := msgs[len(msgs)-1]
++	if strings.TrimSpace(last.Get("role").String()) != "tool" {
++		return false
++	}
++	cid := strings.TrimSpace(last.Get("tool_call_id").String())
++	return strings.HasPrefix(cid, acpToolCallIDPrefix)
++}
++
++func appendACPToolTransitionTailDoc(doc *ojson.Doc) bool {
++	if !hasTrailingACPToolMessage(doc) {
++		return false
++	}
++	msgs := doc.Get("messages").Array()
++	outItems := make([][]byte, 0, len(msgs)+1)
++	for i := 0; i < len(msgs); i++ {
++		outItems = append(outItems, []byte(msgs[i].Raw))
++	}
++	outItems = append(outItems, []byte(acpTransitionUserMessageJSON))
++	return doc.SetRawBytes("messages", helps.JoinRawJSONArray(outItems)) == nil
++}
++
++func shouldRetryACPToolTransition(body []byte) bool {
++	if len(body) == 0 {
++		return false
++	}
++	lower := strings.ToLower(string(body))
++	return strings.Contains(lower, "unknown or expired acp tool call") ||
++		strings.Contains(lower, "acp tool result history does not match")
++}
++
++func (e *OpenAICompatExecutor) maybeRetryACPToolTransition(
++	ctx context.Context,
++	auth *cliproxyauth.Auth,
++	httpClient *http.Client,
++	doc *ojson.Doc,
++	url string,
++	buildReq func([]byte) (*http.Request, error),
++	httpResp *http.Response,
++) (*http.Response, []byte, error, bool, error) {
++	b, errRead := io.ReadAll(httpResp.Body)
++	if errClose := httpResp.Body.Close(); errClose != nil {
++		log.Errorf("openai compat executor: close response body error: %v", errClose)
++	}
++	if errRead != nil || !shouldRetryACPToolTransition(b) {
++		return httpResp, b, errRead, false, nil
++	}
++	if !appendACPToolTransitionTailDoc(doc) {
++		return httpResp, b, nil, false, nil
++	}
++	retryPayload := doc.Bytes()
++	retryReq, errBuild := buildReq(retryPayload)
++	if errBuild != nil {
++		return httpResp, b, nil, false, nil
++	}
++	var authID, authLabel, authType, authValue string
++	if auth != nil {
++		authID = auth.ID
++		authLabel = auth.Label
++		authType, authValue = auth.AccountInfo()
++	}
++	helps.LogWithRequestID(ctx).Debugf("openai compat executor: retrying %s once with synthetic user transition note after ACP 400", ecpaAntigravityACPProviderName)
++	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
++		URL:       url,
++		Method:    http.MethodPost,
++		Headers:   retryReq.Header.Clone(),
++		Body:      retryPayload,
++		Provider:  e.Identifier(),
++		AuthID:    authID,
++		AuthLabel: authLabel,
++		AuthType:  authType,
++		AuthValue: authValue,
++	})
++	retryResp, errRetry := httpClient.Do(retryReq)
++	if errRetry != nil {
++		helps.RecordAPIResponseError(ctx, e.cfg, errRetry)
++		return nil, nil, nil, true, errRetry
++	}
++	return retryResp, nil, nil, true, nil
++}
+--- a/internal/runtime/executor/openai_compat_acp_transition_test.go
++++ b/internal/runtime/executor/openai_compat_acp_transition_test.go
+@@ -0,0 +1,257 @@
++package executor
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++func newACPTestExecutor(compatName string) (*OpenAICompatExecutor, *cliproxyauth.Auth, string) {
++	exec := NewOpenAICompatExecutor("openai-compatibility", &config.Config{
++		OpenAICompatibility: []config.OpenAICompatibility{{
++			Name: compatName,
++			Models: []config.OpenAICompatibilityModel{{
++				Name:  "acp/gemini-helium-high",
++				Alias: "gemini-helium-pool",
++			}},
++		}},
++	})
++	auth := &cliproxyauth.Auth{
++		Provider: "openai-compatibility",
++		Attributes: map[string]string{
++			"api_key":      "test",
++			"compat_name":  compatName,
++			"provider_key": compatName,
++		},
++	}
++	return exec, auth, "acp/gemini-helium-high"
++}
++
++func TestOpenAICompatExecutorACPTransitionForeignTail(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		compatName string
++		stream     bool
++		wantNote   bool
++	}{
++		{name: "acp non-stream appends note", compatName: "ecpa-antigravity-acp", stream: false, wantNote: true},
++		{name: "acp stream appends note", compatName: "ecpa-antigravity-acp", stream: true, wantNote: true},
++		{name: "other provider untouched", compatName: "gemini-app2api", stream: false, wantNote: false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var gotBody []byte
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				gotBody, _ = io.ReadAll(r.Body)
++				if tc.stream {
++					w.Header().Set("Content-Type", "text/event-stream")
++					_, _ = w.Write([]byte("data: [DONE]\n\n"))
++					return
++				}
++				w.Header().Set("Content-Type", "application/json")
++				_, _ = w.Write([]byte(`{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
++			}))
++			defer srv.Close()
++
++			exec, auth, model := newACPTestExecutor(tc.compatName)
++			auth.Attributes["base_url"] = srv.URL + "/v1"
++			payload := []byte(`{"model":"gemini-helium-pool","messages":[{"role":"user","content":"read x"},{"role":"assistant","content":"","tool_calls":[{"id":"call_foreign_1","type":"function","function":{"name":"read_file","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_foreign_1","content":"val"}]}`)
++			req := cliproxyexecutor.Request{Model: model, Payload: payload}
++			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI, Stream: tc.stream}
++
++			if tc.stream {
++				res, err := exec.ExecuteStream(context.Background(), auth, req, opts)
++				if err != nil {
++					t.Fatalf("ExecuteStream error: %v", err)
++				}
++				for ch := range res.Chunks {
++					if ch.Err != nil {
++						t.Fatalf("chunk err: %v", ch.Err)
++					}
++				}
++			} else if _, err := exec.Execute(context.Background(), auth, req, opts); err != nil {
++				t.Fatalf("Execute error: %v", err)
++			}
++
++			msgs := ojson.GetBytes(gotBody, "messages").Array()
++			if tc.wantNote {
++				if len(msgs) != 4 || msgs[3].Get("role").String() != "user" {
++					t.Fatalf("expected appended user transition note, got %s", string(gotBody))
++				}
++			} else if len(msgs) != 3 {
++				t.Fatalf("expected untouched messages (len 3), got %d: %s", len(msgs), string(gotBody))
++			}
++		})
++	}
++}
++
++func TestOpenAICompatExecutorACPTransitionReinsertsInteriorAndPreservesLiveTail(t *testing.T) {
++	var gotBody []byte
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotBody, _ = io.ReadAll(r.Body)
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write([]byte(`{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"FIN"},"finish_reason":"stop"}]}`))
++	}))
++	defer srv.Close()
++
++	exec, auth, model := newACPTestExecutor("ecpa-antigravity-acp")
++	auth.Attributes["base_url"] = srv.URL + "/v1"
++	payload := []byte(`{"model":"gemini-helium-pool","messages":[` +
++		`{"role":"user","content":"old"},` +
++		`{"role":"assistant","content":"","tool_calls":[{"id":"call_old_foreign","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
++		`{"role":"tool","tool_call_id":"call_old_foreign","content":"v0"},` +
++		`{"role":"assistant","content":"","tool_calls":[{"id":"call_acp_old","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
++		`{"role":"tool","tool_call_id":"call_acp_old","content":"v1"},` +
++		`{"role":"assistant","content":"done old"},` +
++		`{"role":"user","content":"new"},` +
++		`{"role":"assistant","content":"","tool_calls":[{"id":"call_foreign_1","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
++		`{"role":"tool","tool_call_id":"call_foreign_1","content":"v2"},` +
++		`{"role":"assistant","content":"","tool_calls":[{"id":"call_acp_1","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
++		`{"role":"tool","tool_call_id":"call_acp_1","content":"v3"},` +
++		`{"role":"assistant","content":"","tool_calls":[{"id":"call_acp_2","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
++		`{"role":"tool","tool_call_id":"call_acp_2","content":"v4"}]}`)
++
++	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: payload}, cliproxyexecutor.Options{
++		SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI,
++	})
++	if err != nil {
++		t.Fatalf("Execute error: %v", err)
++	}
++	msgs := ojson.GetBytes(gotBody, "messages").Array()
++	if len(msgs) != 14 {
++		t.Fatalf("expected 14 messages, got %d: %s", len(msgs), string(gotBody))
++	}
++	if msgs[3].Get("role").String() != "assistant" {
++		t.Fatalf("historical completed turn should remain untouched, got role %q at idx 3", msgs[3].Get("role").String())
++	}
++	if msgs[9].Get("role").String() != "user" || msgs[10].Get("tool_calls.0.id").String() != "call_acp_1" {
++		t.Fatalf("expected synthetic user note inserted at idx 9 before call_acp_1, got idx9=%s idx10=%s", msgs[9].Raw, msgs[10].Raw)
++	}
++	if msgs[13].Get("role").String() != "tool" || msgs[13].Get("tool_call_id").String() != "call_acp_2" {
++		t.Fatalf("live call_acp_2 tail should not receive trailing note, got idx13=%s", msgs[13].Raw)
++	}
++}
++
++func TestOpenAICompatExecutorACPRetryExpiredAndMismatchOnce(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		stream  bool
++		errBody string
++		wantTry int32
++		wantErr bool
++	}{
++		{name: "expired acp non-stream retries once", stream: false, errBody: `{"error":{"message":"Unknown or expired ACP tool call; restart this agent turn","type":"invalid_request_error"}}`, wantTry: 2, wantErr: false},
++		{name: "expired acp stream retries once", stream: true, errBody: `{"error":{"message":"Unknown or expired ACP tool call; restart this agent turn","type":"invalid_request_error"}}`, wantTry: 2, wantErr: false},
++		{name: "mismatch history retries once", stream: false, errBody: `{"error":{"message":"ACP tool result history does not match the pending agent turn","type":"invalid_request_error"}}`, wantTry: 2, wantErr: false},
++		{name: "unrelated 400 does not retry", stream: false, errBody: `{"error":{"message":"Tool call id required","type":"invalid_request_error"}}`, wantTry: 1, wantErr: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var attempts atomic.Int32
++			var lastBody []byte
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				lastBody, _ = io.ReadAll(r.Body)
++				n := attempts.Add(1)
++				if n == 1 {
++					w.Header().Set("Content-Type", "application/json")
++					w.WriteHeader(http.StatusBadRequest)
++					_, _ = w.Write([]byte(tc.errBody))
++					return
++				}
++				if tc.stream {
++					w.Header().Set("Content-Type", "text/event-stream")
++					_, _ = w.Write([]byte("data: [DONE]\n\n"))
++					return
++				}
++				w.Header().Set("Content-Type", "application/json")
++				_, _ = w.Write([]byte(`{"id":"chatcmpl_2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}]}`))
++			}))
++			defer srv.Close()
++
++			exec, auth, model := newACPTestExecutor("ecpa-antigravity-acp")
++			auth.Attributes["base_url"] = srv.URL + "/v1"
++			payload := []byte(`{"model":"gemini-helium-pool","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_acp_dead","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_acp_dead","content":"ok"}]}`)
++			req := cliproxyexecutor.Request{Model: model, Payload: payload}
++			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI, Stream: tc.stream}
++
++			var err error
++			if tc.stream {
++				var res *cliproxyexecutor.StreamResult
++				res, err = exec.ExecuteStream(context.Background(), auth, req, opts)
++				if err == nil {
++					for ch := range res.Chunks {
++						if ch.Err != nil {
++							err = ch.Err
++						}
++					}
++				}
++			} else {
++				_, err = exec.Execute(context.Background(), auth, req, opts)
++			}
++			if tc.wantErr && err == nil {
++				t.Fatalf("expected error, got nil")
++			}
++			if !tc.wantErr && err != nil {
++				t.Fatalf("unexpected error: %v", err)
++			}
++			if got := attempts.Load(); got != tc.wantTry {
++				t.Fatalf("attempts = %d, want %d", got, tc.wantTry)
++			}
++			if tc.wantTry == 2 {
++				msgs := ojson.GetBytes(lastBody, "messages").Array()
++				if len(msgs) != 4 || msgs[3].Get("role").String() != "user" {
++					t.Fatalf("retry request missing appended user note: %s", string(lastBody))
++				}
++			}
++		})
++	}
++}
++
++func TestOpenAICompatExecutorACPDoesNotLoopOrTouchEmptyCallID(t *testing.T) {
++	var attempts atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		attempts.Add(1)
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusBadRequest)
++		_, _ = w.Write([]byte(`{"error":{"message":"Unknown or expired ACP tool call; restart this agent turn","type":"invalid_request_error"}}`))
++	}))
++	defer srv.Close()
++
++	exec, auth, model := newACPTestExecutor("ecpa-antigravity-acp")
++	auth.Attributes["base_url"] = srv.URL + "/v1"
++
++	// Trailing foreign tool already received tail note -> must not retry on 400.
++	payloadForeign := []byte(`{"model":"gemini-helium-pool","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"call_foreign_1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_foreign_1","content":"ok"}]}`)
++	_, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: payloadForeign}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI})
++	if err == nil || !strings.Contains(err.Error(), "Unknown or expired ACP tool call") {
++		t.Fatalf("expected 400 error, got %v", err)
++	}
++	if got := attempts.Load(); got != 1 {
++			t.Fatalf("expected 1 attempt for pre-noted foreign tail, got %d", got)
++	}
++
++	// Empty tool_call_id -> must not inject synthetic user note.
++	attempts.Store(0)
++	var gotEmpty []byte
++	srvEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		gotEmpty, _ = io.ReadAll(r.Body)
++		w.Header().Set("Content-Type", "application/json")
++		w.WriteHeader(http.StatusBadRequest)
++		_, _ = w.Write([]byte(`{"error":{"message":"Tool call id required","type":"invalid_request_error"}}`))
++	}))
++	defer srvEmpty.Close()
++	auth.Attributes["base_url"] = srvEmpty.URL + "/v1"
++	payloadEmpty := []byte(`{"model":"gemini-helium-pool","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"","content":"ok"}]}`)
++	_, _ = exec.Execute(context.Background(), auth, cliproxyexecutor.Request{Model: model, Payload: payloadEmpty}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, ResponseFormat: sdktranslator.FormatOpenAI})
++	if len(ojson.GetBytes(gotEmpty, "messages").Array()) != 3 {
++		t.Fatalf("empty tool_call_id should not be modified, got %s", string(gotEmpty))
++	}
++}

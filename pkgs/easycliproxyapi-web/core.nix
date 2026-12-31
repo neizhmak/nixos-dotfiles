@@ -12,6 +12,10 @@
 #   Removes the 1-hop Antigravity cross-account failover refusal at
 #   sdk/cliproxy/auth/selector.go:2283,2352 while keeping rebindNeverForModel
 #   and CrossAccountFailoverMetadataKey (thinking signature scrubbing) intact.
+# Patch: ./patches/acp-tool-transition-guard.patch
+#   For ecpa-antigravity-acp OpenAI-compatible requests only, inserts a synthetic
+#   user transition note after foreign (non-call_acp_*) tool result blocks when
+#   switching into ACP (and retries once on expired/mismatched ACP tool-call 400s).
 buildGoModule rec {
   pname = "cliproxyapi-core";
   version = "8.1.38";
@@ -27,6 +31,7 @@ buildGoModule rec {
 
   patches = [
     ./patches/antigravity-allow-multi-failover.patch
+    ./patches/acp-tool-transition-guard.patch
   ];
 
   # CGO_ENABLED=1 is required to load native .so plugins (aistudio2api)
