@@ -1,7 +1,9 @@
 { lib
 , writeShellScriptBin
+, writeText
 , symlinkJoin
 , jq
+, python3
 , piStack
 , appendBriefExtension ? ./extensions/append-brief.ts
 , defaultTimeoutExtension ? ./extensions/default-timeout.ts
@@ -23,10 +25,15 @@
       provider = { timeoutMs = 3600000; };
     };
   }
+, managedSettings ? {
+    compaction = { enabled = false; };
+  }
+, settingsHelper ? ../../scripts/pi-stack-settings.py
 }:
 
 let
-  defaultSettingsJson = builtins.toJSON defaultSettings;
+  defaultSettingsFile = writeText "pi-stack-default-settings.json" (builtins.toJSON defaultSettings);
+  managedSettingsFile = writeText "pi-stack-managed-settings.json" (builtins.toJSON managedSettings);
   syncEnv = ''
     export PI_CODING_AGENT_DIR="''${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 
@@ -82,11 +89,11 @@ let
       chmod 0600 "$PI_CODING_AGENT_DIR/optchat-memory.json"
     fi
 
-    # Seed settings.json if missing
-    if [ ! -e "$PI_CODING_AGENT_DIR/settings.json" ]; then
-      ${jq}/bin/jq -n ${lib.escapeShellArg defaultSettingsJson} > "$PI_CODING_AGENT_DIR/settings.json"
-      chmod 0600 "$PI_CODING_AGENT_DIR/settings.json"
-    fi
+    # Seed defaults if missing and declaratively reconcile managed settings
+    ${python3}/bin/python3 ${settingsHelper} \
+      --path "$PI_CODING_AGENT_DIR/settings.json" \
+      --defaults ${defaultSettingsFile} \
+      --managed ${managedSettingsFile}
 
     # Seed optional external config files if missing
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: srcPath: ''

@@ -65,12 +65,19 @@ PYEOF
     };
   };
 
+  settingsHelper = ../../scripts/pi-stack-settings.py;
+  effectiveDefaultSettings = lib.recursiveUpdate (lib.recursiveUpdate baseDefaultSettings cfg.defaultSettings) cfg.managedSettings;
+  defaultSettingsFile = pkgs.writeText "pi-stack-default-settings.json" (builtins.toJSON effectiveDefaultSettings);
+  managedSettingsFile = pkgs.writeText "pi-stack-managed-settings.json" (builtins.toJSON cfg.managedSettings);
+
   defaultBasePackage = pkgs.callPackage ./. {};
   defaultWrappedPackage = pkgs.callPackage ./wrapped.nix {
     piStack = cfg.package;
     extraExtensions = cfg.extraExtensions;
     extraConfigFiles = cfg.extraConfigFiles;
-    defaultSettings = lib.recursiveUpdate baseDefaultSettings cfg.defaultSettings;
+    defaultSettings = effectiveDefaultSettings;
+    managedSettings = cfg.managedSettings;
+    inherit settingsHelper;
     appendBriefExtension =
       if builtins.pathExists ./extensions/append-brief.ts
       then ./extensions/append-brief.ts
@@ -217,6 +224,16 @@ in {
       description = "Extra defaults merged into ~/.pi/agent/settings.json when seeding a fresh install.";
     };
 
+    managedSettings = mkOption {
+      type = types.attrs;
+      default = {
+        compaction = {
+          enabled = false;
+        };
+      };
+      description = "Declarative settings recursively merged into ~/.pi/agent/settings.json on activation and startup (preserving unrelated user keys).";
+    };
+
     defaultModel = mkOption {
       type = types.str;
       default = "";
@@ -304,6 +321,21 @@ in {
         AccuracySec = "10s";
         Unit = "pi-stack-rollover.service";
       };
+    };
+
+    system.activationScripts.piStackManagedSettings = {
+      deps = [ "users" ];
+      supportsDryActivation = false;
+      text = ''
+        home=${lib.escapeShellArg config.users.users.${cfg.user}.home}
+        agent_dir="$home/.pi/agent"
+        ${pkgs.coreutils}/bin/install -d -m 0700 -o ${lib.escapeShellArg cfg.user} -g ${lib.escapeShellArg cfg.group} "$agent_dir"
+        ${pkgs.util-linux}/bin/runuser -u ${lib.escapeShellArg cfg.user} -- \
+          ${pkgs.python3}/bin/python3 ${settingsHelper} \
+            --path "$agent_dir/settings.json" \
+            --defaults ${defaultSettingsFile} \
+            --managed ${managedSettingsFile}
+      '';
     };
 
     system.activationScripts.piStackRollover = {
