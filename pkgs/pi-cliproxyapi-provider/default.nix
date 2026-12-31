@@ -75,6 +75,61 @@ replacement_lines = [
 p.write_text(src.replace(anchor, "\n".join(replacement_lines), 1), encoding="utf-8")
 PY_PATCH
 
+    # Skip proactive compaction (and avoid calling ctx.getContextUsage() on raw
+    # transcripts) when compaction is disabled or OptChat branch memory is active.
+    # OptChat replaces the sent context with a compact summary tree while keeping
+    # the full raw branch in SessionManager, so zero-usage responses (e.g. ACP)
+    # after context_edit would otherwise synthesize fake context_length_exceeded errors.
+    python3 - "$destRoot/@router-for-me/pi-cliproxyapi-provider/extensions/auto-compact.ts" << 'PY_AUTO_COMPACT_PATCH'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+src = p.read_text(encoding="utf-8")
+
+helper_anchor = 'export { resolveSessionId as resolveCompactionSessionId } from "./lib.ts";\n'
+assert src.count(helper_anchor) == 1, "helper anchor not found in auto-compact.ts"
+
+helper_code = helper_anchor + r"""
+const OPTCHAT_MEMORY_SOURCE_PATTERN = /(?:^|[\/])(?:optchat-branch-memory|pi-optchat(?:-branch-memory)?)(?:[\/]|$)/i;
+
+export function hasActiveOptChatMemory(pi: Pick<ExtensionAPI, "getAllTools"> | undefined): boolean {
+	if (!pi || typeof pi.getAllTools !== "function") {
+		return false;
+	}
+	try {
+		return pi.getAllTools().some((tool) => {
+			const sourcePath = (tool as { sourceInfo?: { path?: unknown } })?.sourceInfo?.path;
+			return typeof sourcePath === "string" && OPTCHAT_MEMORY_SOURCE_PATTERN.test(sourcePath);
+		});
+	} catch {
+		return false;
+	}
+}
+"""
+
+check_anchor = (
+    "\t\t\tconst settings = refreshedSettings ?? this.cachedCompactionSettings;\n"
+    "\t\t\tif (!settings) {\n"
+    "\t\t\t\treturn;\n"
+    "\t\t\t}\n"
+    "\t\t\tconst contextTokens = ctx.getContextUsage()?.tokens;\n"
+)
+assert src.count(check_anchor) == 1, "turn_end check anchor not found in auto-compact.ts"
+
+check_replacement = (
+    "\t\t\tconst settings = refreshedSettings ?? this.cachedCompactionSettings;\n"
+    "\t\t\tif (!settings || !settings.enabled || hasActiveOptChatMemory(pi)) {\n"
+    "\t\t\t\tthis.pending = undefined;\n"
+    "\t\t\t\treturn;\n"
+    "\t\t\t}\n"
+    "\t\t\tconst contextTokens = ctx.getContextUsage()?.tokens;\n"
+)
+
+src = src.replace(helper_anchor, helper_code, 1).replace(check_anchor, check_replacement, 1)
+p.write_text(src, encoding="utf-8")
+PY_AUTO_COMPACT_PATCH
+
     runHook postInstall
   '';
 

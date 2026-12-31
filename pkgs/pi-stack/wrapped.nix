@@ -14,6 +14,7 @@
     transport = "sse";
     defaultTools = [ "bash" "date" "zoom" ];
     codemode = { mode = "off"; };
+    compaction = { enabled = false; };
     retry = {
       enabled = false;
       maxRetries = 0;
