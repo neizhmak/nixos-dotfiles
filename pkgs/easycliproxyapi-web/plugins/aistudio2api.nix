@@ -8,11 +8,11 @@
 
 stdenv.mkDerivation rec {
   pname = "cpa-plugin-aistudio2api";
-  version = "1.3.8";
+  version = "1.5.0";
 
   src = fetchurl {
     url = "https://github.com/jianli9158/cpa-plugin-aistudio2api/releases/download/v${version}/aistudio2api_${version}_linux_amd64.zip";
-    hash = "sha256-Sh4W4TmEPDeSfYIO++kTUHblieNgZQtuVn7UZ6XgKik=";
+    hash = "sha256-Tk+S2YtGmLClEYRnv81PgOVQ6d18m24OshWMWUKoTl4=";
   };
 
   nativeBuildInputs = [

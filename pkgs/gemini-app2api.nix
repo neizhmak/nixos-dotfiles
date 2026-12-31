@@ -7,13 +7,13 @@
 
 stdenv.mkDerivation rec {
   pname = "gemini-app2api";
-  version = "1.23.0";
+  version = "1.24.0";
 
   src = fetchFromGitHub {
     owner = "ShawTim";
     repo = "gemini-app2api";
     rev = "v${version}";
-    hash = "sha256-9S5eq7+qkCliTnCOE86q23zQ1ttEfwTQwBFnrGiY3kQ=";
+    hash = "sha256-m91FNaEpUwjSnRR7g1ziCCGOy1462Gpk6J9sB6F+t6g=";
   };
 
   patches = [

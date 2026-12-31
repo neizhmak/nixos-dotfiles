@@ -7,11 +7,11 @@
 
 stdenv.mkDerivation rec {
   pname = "pi-optchat";
-  version = "0.16.1";
+  version = "0.16.2";
 
   src = fetchurl {
     url = "https://registry.npmjs.org/pi-optchat/-/pi-optchat-${version}.tgz";
-    hash = "sha256-49yLBXcCBTl1TqOkQ3ItoP6JurM9BJASqr3evin6hoY=";
+    hash = "sha256-p8mKKtB30eSBMpYtYeydcwsj0dC+UbAnFZ1w6de4ll4=";
   };
 
   nativeBuildInputs = [ gnutar ];

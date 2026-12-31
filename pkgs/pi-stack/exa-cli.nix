@@ -11,11 +11,11 @@
 
 stdenvNoCC.mkDerivation rec {
   pname = "exa-cli";
-  version = "0.2.0";
+  version = "0.2.1";
 
   src = fetchurl {
     url = "https://github.com/iamnikolie/exa-cli/releases/download/v${version}/exa-cli_${version}_linux_amd64.tar.gz";
-    hash = "sha256-ZZWoErpThCVIRHbED0v31cNK5mxW5i9340GBzkWyMPg=";
+    hash = "sha256-w6hjVTZE95l62JjR37bUTYOuRza4QKJ6nfGDlPQhOVg=";
   };
 
   nativeBuildInputs = [ gnutar gzip python3 ];
