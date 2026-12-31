@@ -1,0 +1,659 @@
+--- a/internal/runtime/executor/openai_compat_acp_quota.go
++++ b/internal/runtime/executor/openai_compat_acp_quota.go
+@@ -0,0 +1,287 @@
++package executor
++
++import (
++	"bufio"
++	"bytes"
++	"encoding/json"
++	"math"
++	"net/http"
++	"regexp"
++	"strconv"
++	"strings"
++	"time"
++	"unicode"
++
++	"github.com/MoeForge/moego/ojson"
++)
++
++const (
++	acpQuotaPrefixMaxBytes     = 512
++	acpQuotaPrefixMaxLines     = 64
++	acpQuotaFallbackRetryAfter = time.Minute
++	acpQuotaMaxRetryAfter      = 7 * 24 * time.Hour
++	acpQuotaWarningMarker      = "⚠"
++)
++
++type acpQuotaPrefixState uint8
++
++const (
++	acpQuotaPrefixReject acpQuotaPrefixState = iota
++	acpQuotaPrefixPending
++	acpQuotaPrefixMatch
++)
++
++var (
++	acpQuotaErrorPhrases = []string{
++		"individual quota reached",
++		"resource_exhausted",
++		"quota exceeded",
++		"quota exhausted",
++		"rate limit exceeded",
++	}
++	acpQuotaResetInRe   = regexp.MustCompile(`(?i)\bresets\s+in\s+((?:\d+\s*[dhms]\s*)+)`)
++	acpQuotaResetPartRe = regexp.MustCompile(`(?i)(\d+)\s*([dhms])`)
++)
++
++func classifyACPQuotaPrefix(raw string) acpQuotaPrefixState {
++	trimmed := strings.TrimLeftFunc(raw, unicode.IsSpace)
++	if trimmed == "" {
++		return acpQuotaPrefixPending
++	}
++	if !strings.HasPrefix(trimmed, acpQuotaWarningMarker) {
++		// Handle multi-byte UTF-8 marker split across SSE chunks.
++		if strings.HasPrefix(acpQuotaWarningMarker, trimmed) {
++			return acpQuotaPrefixPending
++		}
++		return acpQuotaPrefixReject
++	}
++	after := strings.TrimPrefix(trimmed, acpQuotaWarningMarker)
++	if after == "" {
++		return acpQuotaPrefixPending
++	}
++	first := []rune(after)[0]
++	if !unicode.IsSpace(first) {
++		return acpQuotaPrefixReject
++	}
++	body := strings.ToLower(strings.TrimLeftFunc(after, unicode.IsSpace))
++	if body == "" {
++		return acpQuotaPrefixPending
++	}
++	if len(trimmed) > acpQuotaPrefixMaxBytes {
++		return acpQuotaPrefixReject
++	}
++	for _, phrase := range acpQuotaErrorPhrases {
++		if strings.HasPrefix(body, phrase) {
++			return acpQuotaPrefixMatch
++		}
++	}
++	for _, phrase := range acpQuotaErrorPhrases {
++		if strings.HasPrefix(phrase, body) {
++			return acpQuotaPrefixPending
++		}
++	}
++	return acpQuotaPrefixReject
++}
++
++func parseACPQuotaRetryAfter(text string) *time.Duration {
++	m := acpQuotaResetInRe.FindStringSubmatch(text)
++	if len(m) >= 2 {
++		parts := acpQuotaResetPartRe.FindAllStringSubmatch(m[1], -1)
++		var total time.Duration
++		for _, part := range parts {
++			if len(part) < 3 {
++				continue
++			}
++			val, err := strconv.ParseInt(part[1], 10, 64)
++			if err != nil || val < 0 {
++				continue
++			}
++			var unit time.Duration
++			switch strings.ToLower(part[2]) {
++			case "d":
++				unit = 24 * time.Hour
++			case "h":
++				unit = time.Hour
++			case "m":
++				unit = time.Minute
++			case "s":
++				unit = time.Second
++			default:
++				continue
++			}
++			if val > int64(math.MaxInt64/unit) {
++				total = acpQuotaMaxRetryAfter
++				break
++			}
++			add := time.Duration(val) * unit
++			if add > acpQuotaMaxRetryAfter-total {
++				total = acpQuotaMaxRetryAfter
++				break
++			}
++			total += add
++		}
++		if total > 0 {
++			return &total
++		}
++	}
++	fallback := acpQuotaFallbackRetryAfter
++	return &fallback
++}
++
++func newACPQuotaStatusError(rawText string) statusErr {
++	msgText := strings.TrimSpace(rawText)
++	retryAfter := parseACPQuotaRetryAfter(msgText)
++	errBody := map[string]any{
++		"message": msgText,
++		"type":    "rate_limit_error",
++		"code":    "rate_limit_exceeded",
++	}
++	if retryAfter != nil && *retryAfter > 0 {
++		errBody["retry_after_seconds"] = int64(retryAfter.Seconds())
++	}
++	payload, _ := json.Marshal(map[string]any{"error": errBody})
++	return statusErr{
++		code:       http.StatusTooManyRequests,
++		msg:        string(payload),
++		retryAfter: retryAfter,
++	}
++}
++
++func acpQuotaErrorFromResponseBody(body []byte) (statusErr, bool) {
++	if ojson.GetBytesNoCopy(body, "choices.#").Int() == 0 {
++		return statusErr{}, false
++	}
++	if ojson.GetBytesNoCopy(body, "choices.0.message.tool_calls.#").Int() > 0 {
++		return statusErr{}, false
++	}
++	finish := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(body, "choices.0.finish_reason").String()))
++	if finish != "" && finish != "stop" {
++		return statusErr{}, false
++	}
++	content := ojson.GetBytesNoCopy(body, "choices.0.message.content").String()
++	if classifyACPQuotaPrefix(content) != acpQuotaPrefixMatch {
++		return statusErr{}, false
++	}
++	return newACPQuotaStatusError(content), true
++}
++
++// peekACPQuotaStream buffers only the leading SSE lines of an ecpa-antigravity-acp
++// stream while the accumulated content could still be an ACP "⚠ <quota>" warning.
++// Normal responses reject on the very first non-matching content chunk so buffered
++// lines are replayed with virtually zero added latency.
++func peekACPQuotaStream(scanner *bufio.Scanner) (buffered [][]byte, quotaErr statusErr, isQuota bool) {
++	var upstreamEvent string
++	var frameData [][]byte
++	var contentBuf strings.Builder
++	var matched bool
++	var rejected bool
++	var sawDone bool
++	var sawStopFinish bool
++
++	processFrame := func() (stop bool) {
++		eventName := upstreamEvent
++		upstreamEvent = ""
++		dataLines := frameData
++		frameData = nil
++		if len(dataLines) == 0 {
++			if openAICompatErrorEvent(eventName) {
++				rejected = true
++				return true
++			}
++			return false
++		}
++		if len(dataLines) > 1 {
++			for _, dataLine := range dataLines {
++				if bytes.Equal(bytes.TrimSpace(dataLine), []byte("[DONE]")) {
++					rejected = true
++					return true
++				}
++			}
++		}
++		dataPayload := bytes.TrimSpace(bytes.Join(dataLines, []byte("\n")))
++		if bytes.Equal(dataPayload, []byte("[DONE]")) {
++			sawDone = true
++			return true
++		}
++		if openAICompatErrorEvent(eventName) || !json.Valid(dataPayload) {
++			rejected = true
++			return true
++		}
++		if _, isErr := openAICompatStreamDataError(dataPayload, eventName); isErr {
++			rejected = true
++			return true
++		}
++		if ojson.GetBytesNoCopy(dataPayload, "choices.0.delta.tool_calls.#").Int() > 0 {
++			rejected = true
++			return true
++		}
++		if ojson.GetBytesNoCopy(dataPayload, "choices.0.delta.reasoning_content").String() != "" {
++			rejected = true
++			return true
++		}
++		finish := strings.ToLower(strings.TrimSpace(ojson.GetBytesNoCopy(dataPayload, "choices.0.finish_reason").String()))
++		if finish != "" {
++			if finish != "stop" {
++				rejected = true
++				return true
++			}
++			sawStopFinish = true
++		}
++		delta := ojson.GetBytesNoCopy(dataPayload, "choices.0.delta.content").String()
++		if delta != "" {
++			contentBuf.WriteString(delta)
++			switch classifyACPQuotaPrefix(contentBuf.String()) {
++			case acpQuotaPrefixReject:
++				rejected = true
++				return true
++			case acpQuotaPrefixMatch:
++				matched = true
++			case acpQuotaPrefixPending:
++				// Wait for more text or terminal frame.
++			}
++		}
++		if sawStopFinish {
++			return true
++		}
++		return false
++	}
++
++	for scanner.Scan() {
++		line := bytes.Clone(scanner.Bytes())
++		buffered = append(buffered, line)
++		trimmedLine := bytes.TrimSpace(line)
++		if len(trimmedLine) == 0 {
++			if processFrame() {
++				break
++			}
++			if len(buffered) >= acpQuotaPrefixMaxLines || contentBuf.Len() > acpQuotaPrefixMaxBytes {
++				break
++			}
++			continue
++		}
++		if bytes.HasPrefix(trimmedLine, []byte("data:")) {
++			frameData = append(frameData, bytes.Clone(bytes.TrimSpace(trimmedLine[len("data:"):])))
++			continue
++		}
++		if bytes.HasPrefix(trimmedLine, []byte("event:")) {
++			upstreamEvent = strings.TrimSpace(string(trimmedLine[len("event:"):]))
++			continue
++		}
++		if bytes.HasPrefix(trimmedLine, []byte(":")) || bytes.HasPrefix(trimmedLine, []byte("id:")) || bytes.HasPrefix(trimmedLine, []byte("retry:")) {
++			continue
++		}
++		if bytes.HasPrefix(trimmedLine, []byte("{")) || bytes.HasPrefix(trimmedLine, []byte("[")) {
++			rejected = true
++			break
++		}
++	}
++
++	if scanner.Err() == nil && !rejected && !sawDone && !sawStopFinish && len(frameData) > 0 {
++		_ = processFrame()
++	}
++
++	if !rejected && matched && classifyACPQuotaPrefix(contentBuf.String()) == acpQuotaPrefixMatch {
++		return buffered, newACPQuotaStatusError(contentBuf.String()), true
++	}
++	return buffered, statusErr{}, false
++}
+--- a/internal/runtime/executor/openai_compat_acp_quota_test.go
++++ b/internal/runtime/executor/openai_compat_acp_quota_test.go
+@@ -0,0 +1,288 @@
++package executor
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
++)
++
++func TestACPQuotaParseRetryAfter(t *testing.T) {
++	cases := []struct {
++		name string
++		text string
++		want time.Duration
++	}{
++		{
++			name: "hms",
++			text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h19m59s.",
++			want: time.Hour + 19*time.Minute + 59*time.Second,
++		},
++		{
++			name: "dhms",
++			text: "⚠ Quota exceeded. Resets in 1d 2h 3m 4s.",
++			want: 26*time.Hour + 3*time.Minute + 4*time.Second,
++		},
++		{
++			name: "minutes_seconds",
++			text: "⚠ Individual quota reached. Resets in 32m38s.",
++			want: 32*time.Minute + 38*time.Second,
++		},
++		{
++			name: "seconds_only",
++			text: "⚠ Rate limit exceeded. Resets in 45s.",
++			want: 45 * time.Second,
++		},
++		{
++			name: "missing_fallback",
++			text: "⚠ Individual quota reached. Please upgrade your subscription.",
++			want: acpQuotaFallbackRetryAfter,
++		},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			got := parseACPQuotaRetryAfter(tc.text)
++			if got == nil || *got != tc.want {
++				t.Fatalf("parseACPQuotaRetryAfter(%q) = %v, want %v", tc.text, got, tc.want)
++			}
++		})
++	}
++}
++
++func TestACPQuotaClassifyPrefix(t *testing.T) {
++	cases := []struct {
++		raw  string
++		want acpQuotaPrefixState
++	}{
++		{"", acpQuotaPrefixPending},
++		{"\n  ", acpQuotaPrefixPending},
++		{"\xe2", acpQuotaPrefixPending},
++		{"\xe2\x9a", acpQuotaPrefixPending},
++		{"\n⚠", acpQuotaPrefixPending},
++		{"\n⚠ ", acpQuotaPrefixPending},
++		{"\n⚠ Individual ", acpQuotaPrefixPending},
++		{"\n⚠ Individual quota reached. Resets in 1h19m59s.\n", acpQuotaPrefixMatch},
++		{"⚠ RESOURCE_EXHAUSTED (code 429): limit", acpQuotaPrefixMatch},
++		{"⚠ Quota exceeded. Resets in 10m.", acpQuotaPrefixMatch},
++		{"⚠ Важное замечание про квоту", acpQuotaPrefixReject},
++		{"Hello world", acpQuotaPrefixReject},
++		{"The response was ⚠ Individual quota reached.", acpQuotaPrefixReject},
++	}
++	for _, tc := range cases {
++		got := classifyACPQuotaPrefix(tc.raw)
++		if got != tc.want {
++			t.Fatalf("classifyACPQuotaPrefix(%q) = %d, want %d", tc.raw, got, tc.want)
++		}
++	}
++}
++
++func TestACPQuotaPeekStream(t *testing.T) {
++	t.Run("split_quota_warning", func(t *testing.T) {
++		raw := strings.Join([]string{
++			`data: {"id":"chatcmpl-acp-1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
++			``,
++			`data: {"id":"chatcmpl-acp-1","choices":[{"index":0,"delta":{"content":"\n⚠ "}}]}`,
++			``,
++			`data: {"id":"chatcmpl-acp-1","choices":[{"index":0,"delta":{"content":"Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h19m59s.\n"}}]}`,
++			``,
++			`data: {"id":"chatcmpl-acp-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
++			``,
++			`data: [DONE]`,
++			``,
++		}, "\n")
++		scanner := bufio.NewScanner(strings.NewReader(raw))
++		_, errQuota, isQuota := peekACPQuotaStream(scanner)
++		if !isQuota {
++			t.Fatalf("expected isQuota=true")
++		}
++		if errQuota.StatusCode() != http.StatusTooManyRequests {
++			t.Fatalf("status=%d, want 429", errQuota.StatusCode())
++		}
++		want := time.Hour + 19*time.Minute + 59*time.Second
++		if errQuota.RetryAfter() == nil || *errQuota.RetryAfter() != want {
++			t.Fatalf("retryAfter=%v, want %v", errQuota.RetryAfter(), want)
++		}
++		if !strings.Contains(errQuota.Error(), `"code":"rate_limit_exceeded"`) {
++			t.Fatalf("unexpected error body: %s", errQuota.Error())
++		}
++	})
++
++	t.Run("normal_warning_flushes_immediately", func(t *testing.T) {
++		raw := strings.Join([]string{
++			`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"⚠ Check your config"}}]}`,
++			``,
++			`data: {"id":"c1","choices":[{"index":0,"delta":{"content":" before restarting."}}]}`,
++			``,
++			`data: [DONE]`,
++			``,
++		}, "\n")
++		scanner := bufio.NewScanner(strings.NewReader(raw))
++		buffered, _, isQuota := peekACPQuotaStream(scanner)
++		if isQuota {
++			t.Fatalf("expected isQuota=false for normal warning")
++		}
++		if len(buffered) != 2 {
++			t.Fatalf("expected immediate stop after first frame (2 lines), got %d", len(buffered))
++		}
++	})
++
++	t.Run("tool_calls_never_treated_as_quota", func(t *testing.T) {
++		raw := strings.Join([]string{
++			`data: {"id":"c2","choices":[{"index":0,"delta":{"content":"⚠ Individual quota reached."}}]}`,
++			``,
++			`data: {"id":"c2","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"bash","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`,
++			``,
++			`data: [DONE]`,
++			``,
++		}, "\n")
++		scanner := bufio.NewScanner(strings.NewReader(raw))
++		_, _, isQuota := peekACPQuotaStream(scanner)
++		if isQuota {
++			t.Fatalf("expected isQuota=false when tool_calls are present")
++		}
++	})
++}
++
++func TestOpenAICompatACPQuotaEndToEnd(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		switch r.URL.Path {
++		case "/stream-quota/chat/completions":
++			w.Header().Set("Content-Type", "text/event-stream")
++			_, _ = fmt.Fprint(w, strings.Join([]string{
++				`data: {"id":"chatcmpl-acp-1","object":"chat.completion.chunk","model":"acp/gemini-helium-low","choices":[{"index":0,"delta":{"content":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m30s.\n"},"finish_reason":"stop"}]}`,
++				``,
++				`data: [DONE]`,
++				``,
++			}, "\n"))
++		case "/stream-normal/chat/completions":
++			w.Header().Set("Content-Type", "text/event-stream")
++			_, _ = fmt.Fprint(w, strings.Join([]string{
++				`data: {"id":"chatcmpl-acp-2","object":"chat.completion.chunk","model":"acp/gemini-helium-low","choices":[{"index":0,"delta":{"content":"Hello "}}]}`,
++				``,
++				`data: {"id":"chatcmpl-acp-2","object":"chat.completion.chunk","model":"acp/gemini-helium-low","choices":[{"index":0,"delta":{"content":"world!"},"finish_reason":"stop"}]}`,
++				``,
++				`data: [DONE]`,
++				``,
++			}, "\n"))
++		case "/stream-normal-warn/chat/completions":
++			w.Header().Set("Content-Type", "text/event-stream")
++			_, _ = fmt.Fprint(w, strings.Join([]string{
++				`data: {"id":"chatcmpl-acp-5","object":"chat.completion.chunk","model":"acp/gemini-helium-low","choices":[{"index":0,"delta":{"content":"⚠ Note: "}}]}`,
++				``,
++				`data: {"id":"chatcmpl-acp-5","object":"chat.completion.chunk","model":"acp/gemini-helium-low","choices":[{"index":0,"delta":{"content":"all good."},"finish_reason":"stop"}]}`,
++				``,
++				`data: [DONE]`,
++				``,
++			}, "\n"))
++		default:
++			w.Header().Set("Content-Type", "application/json")
++			_, _ = fmt.Fprint(w, `{"id":"chatcmpl-acp-3","object":"chat.completion","model":"acp/gemini-helium-low","choices":[{"index":0,"message":{"role":"assistant","content":"\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 45m10s.\n"},"finish_reason":"stop"}]}`)
++		}
++	}))
++	defer srv.Close()
++
++	cfg := &config.Config{}
++	acpExec := NewOpenAICompatExecutor("ecpa-antigravity-acp", cfg)
++	otherExec := NewOpenAICompatExecutor("other-compat", cfg)
++	makeAuth := func(provider, base string) *cliproxyauth.Auth {
++		return &cliproxyauth.Auth{
++			ID:       provider + "-1",
++			Provider: provider,
++			Attributes: map[string]string{
++				"base_url":    base,
++				"compat_name": provider,
++			},
++		}
++	}
++	baseReq := cliproxyexecutor.Request{
++		Model:   "acp/gemini-helium-low",
++		Payload: []byte(`{"model":"acp/gemini-helium-low","messages":[{"role":"user","content":"hi"}]}`),
++	}
++
++	t.Run("nonstream_quota_returns_429", func(t *testing.T) {
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
++		_, err := acpExec.Execute(context.Background(), makeAuth("ecpa-antigravity-acp", srv.URL+"/nonstream-quota"), baseReq, opts)
++		sErr, ok := err.(statusErr)
++		if !ok || sErr.StatusCode() != http.StatusTooManyRequests {
++			t.Fatalf("expected statusErr 429, got %T: %v", err, err)
++		}
++		want := 45*time.Minute + 10*time.Second
++		if sErr.RetryAfter() == nil || *sErr.RetryAfter() != want {
++			t.Fatalf("retryAfter=%v, want %v", sErr.RetryAfter(), want)
++		}
++	})
++
++	t.Run("stream_quota_returns_sync_429", func(t *testing.T) {
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: true}
++		res, err := acpExec.ExecuteStream(context.Background(), makeAuth("ecpa-antigravity-acp", srv.URL+"/stream-quota"), baseReq, opts)
++		if res != nil {
++			t.Fatalf("expected nil StreamResult on quota error")
++		}
++		sErr, ok := err.(statusErr)
++		if !ok || sErr.StatusCode() != http.StatusTooManyRequests {
++			t.Fatalf("expected statusErr 429, got %T: %v", err, err)
++		}
++		want := 2*time.Hour + 3*time.Minute + 30*time.Second
++		if sErr.RetryAfter() == nil || *sErr.RetryAfter() != want {
++			t.Fatalf("retryAfter=%v, want %v", sErr.RetryAfter(), want)
++		}
++	})
++
++	t.Run("stream_normal_replays_all_chunks", func(t *testing.T) {
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: true}
++		res, err := acpExec.ExecuteStream(context.Background(), makeAuth("ecpa-antigravity-acp", srv.URL+"/stream-normal"), baseReq, opts)
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		var sb strings.Builder
++		for ch := range res.Chunks {
++			if ch.Err != nil {
++				t.Fatalf("unexpected chunk err: %v", ch.Err)
++			}
++			sb.Write(ch.Payload)
++		}
++		out := sb.String()
++		if !strings.Contains(out, "Hello ") || !strings.Contains(out, "world!") {
++			t.Fatalf("replayed stream missing content: %q", out)
++		}
++	})
++
++	t.Run("stream_normal_warning_replays_all_chunks", func(t *testing.T) {
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: true}
++		res, err := acpExec.ExecuteStream(context.Background(), makeAuth("ecpa-antigravity-acp", srv.URL+"/stream-normal-warn"), baseReq, opts)
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		var sb strings.Builder
++		for ch := range res.Chunks {
++			if ch.Err != nil {
++				t.Fatalf("unexpected chunk err: %v", ch.Err)
++			}
++			sb.Write(ch.Payload)
++		}
++		out := sb.String()
++		if !strings.Contains(out, "⚠ Note: ") || !strings.Contains(out, "all good.") {
++			t.Fatalf("replayed warning stream missing content: %q", out)
++		}
++	})
++
++	t.Run("other_provider_untouched", func(t *testing.T) {
++		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
++		resp, err := otherExec.Execute(context.Background(), makeAuth("other-compat", srv.URL+"/other"), baseReq, opts)
++		if err != nil {
++			t.Fatalf("unexpected error for non-ACP provider: %v", err)
++		}
++		if !strings.Contains(string(resp.Payload), "Individual quota reached") {
++			t.Fatalf("expected raw response preserved for non-ACP provider, got: %s", string(resp.Payload))
++		}
++	})
++}
+--- a/internal/runtime/executor/openai_compat_executor.go
++++ b/internal/runtime/executor/openai_compat_executor.go
+@@ -280,6 +280,13 @@
+ 		helps.RecordAPIResponseError(ctx, e.cfg, err)
+ 		return resp, err
+ 	}
++	if acpCompat {
++		if acpQuotaErr, isACPQuota := acpQuotaErrorFromResponseBody(body); isACPQuota {
++			helps.RecordAPIResponseError(ctx, e.cfg, acpQuotaErr)
++			err = acpQuotaErr
++			return resp, err
++		}
++	}
+ 	reporter.ObserveResponseModel(body)
+ 	// Ensure we at least record the request even if upstream doesn't return usage
+ 	// Translate response back to source format when needed
+@@ -557,6 +564,25 @@
+ 		err = newOpenAICompatStatusError(httpResp.StatusCode, httpResp.Header, b)
+ 		return nil, err
+ 	}
++	scanner := bufio.NewScanner(httpResp.Body)
++	scanner.Buffer(nil, 52_428_800) // 50MB
++	var acpBufferedLines [][]byte
++	if acpCompat {
++		var acpQuotaErr statusErr
++		var isACPQuota bool
++		acpBufferedLines, acpQuotaErr, isACPQuota = peekACPQuotaStream(scanner)
++		if isACPQuota {
++			for _, bufferedLine := range acpBufferedLines {
++				helps.AppendAPIResponseChunk(ctx, e.cfg, bufferedLine)
++			}
++			if errClose := httpResp.Body.Close(); errClose != nil {
++				log.Errorf("openai compat executor: close response body error: %v", errClose)
++			}
++			helps.RecordAPIResponseError(ctx, e.cfg, acpQuotaErr)
++			err = acpQuotaErr
++			return nil, err
++		}
++	}
+ 	out := make(chan cliproxyexecutor.StreamChunk)
+ 	go func() {
+ 		defer close(out)
+@@ -565,8 +591,6 @@
+ 				log.Errorf("openai compat executor: close response body error: %v", errClose)
+ 			}
+ 		}()
+-		scanner := bufio.NewScanner(httpResp.Body)
+-		scanner.Buffer(nil, 52_428_800) // 50MB
+ 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+ 		var param any
+ 		var patch helps.OpenAICompatApplyPatch
+@@ -693,9 +717,24 @@
+ 			return false
+ 		}
+ 
++		bufferedIdx := 0
++		scanNext := func() ([]byte, bool) {
++			if bufferedIdx < len(acpBufferedLines) {
++				b := acpBufferedLines[bufferedIdx]
++				bufferedIdx++
++				return b, true
++			}
++			if scanner.Scan() {
++				return scanner.Bytes(), true
++			}
++			return nil, false
++		}
+ 	scanLoop:
+-		for scanner.Scan() {
+-			line := scanner.Bytes()
++		for {
++			line, okLine := scanNext()
++			if !okLine {
++				break
++			}
+ 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+ 			streamUsage.ObserveOpenAIStream(line)
+ 			trimmedLine := bytes.TrimSpace(line)

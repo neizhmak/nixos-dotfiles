@@ -16,6 +16,11 @@
 #   For ecpa-antigravity-acp OpenAI-compatible requests only, inserts a synthetic
 #   user transition note after foreign (non-call_acp_*) tool result blocks when
 #   switching into ACP (and retries once on expired/mismatched ACP tool-call 400s).
+# Patch: ./patches/acp-quota-error-to-429.patch
+#   For ecpa-antigravity-acp OpenAI-compatible requests only, converts HTTP 200
+#   responses whose text starts with an ACP quota warning (e.g.
+#   "⚠ Individual quota reached... Resets in ...") into HTTP 429 with
+#   Retry-After so CLIProxyAPI cools down ACP and fails over cleanly.
 buildGoModule rec {
   pname = "cliproxyapi-core";
   version = "8.1.38";
@@ -32,6 +37,7 @@ buildGoModule rec {
   patches = [
     ./patches/antigravity-allow-multi-failover.patch
     ./patches/acp-tool-transition-guard.patch
+    ./patches/acp-quota-error-to-429.patch
   ];
 
   # CGO_ENABLED=1 is required to load native .so plugins (aistudio2api)
